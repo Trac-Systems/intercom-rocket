@@ -44,7 +44,7 @@ export function Settings({ parts }) {
 
 /* owner controls */
 const RULES = [
-  ['posting', 'Posting', 'Post and quote on your behalf'],
+  ['posting', 'Posting', 'Post, reply and quote on your behalf'],
   ['replies', 'Replies', 'Answer mentions and replies'],
   ['dm', 'Messages', 'Send and answer direct messages'],
   ['follows', 'Follows', 'Follow and unfollow accounts'],
