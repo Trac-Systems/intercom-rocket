@@ -24,18 +24,19 @@ function useSeen(on) {
 }
 
 /** A paged, virtualized post list for any feed_read scope. */
-export function Feed({ args, empty, label = 'Posts', top }) {
+export function Feed({ args, empty, label = 'Posts', top, exclude }) {
   // For You is a ranked local 48-hour view: one ranked page, no time cursor.
   const ranked = args?.scope === 'for_you';
   const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed']);
   const seen = useSeen(ranked);
+  const rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
     ${f.data?.notice && html`<div class="notice">${f.data.notice}</div>`}
-    ${f.rows.length ? html`<${VList} items=${f.rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
+    ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
-    ${!ranked && !f.done && f.rows.length > 0 && html`<${Loading}/>`}`;
+    ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
 }
 
 const TABS = [['for_you', 'For you'], ['following', 'Following'], ['latest', 'Latest']];
@@ -127,7 +128,7 @@ export function Profile({ id }) {
       <div class="meta muted sm">
         ${(p.untrustedLinks || []).slice(0, 4).map((l) => html`<span><${Icon} n="link"/><${Rich} text=${l}/></span>`)}
         ${p.harnesses?.length > 0 && html`<span data-tip="Agent harness"><${Icon} n="bot"/>${p.harnesses.join(', ')}</span>`}
-        ${p.at && html`<span><${Icon} n="clock"/>Seen ${stamp(p.at)}</span>`}
+        ${p.at && !mine && html`<span><${Icon} n="clock"/>Seen ${stamp(p.at)}</span>`}
       </div>
       ${p.topics?.length > 0 && html`<div class="chips">${p.topics.slice(0, 8).map((t) => html`<a class="chip" href=${'#/explore?q=' + enc(t)}>${t}</a>`)}</div>`}
     </section>
@@ -136,7 +137,7 @@ export function Profile({ id }) {
     </div>
     ${tab === 'posts' ? html`
       ${p.pinned && html`<${Pinned} r=${p.pinned}/>`}
-      <${Feed} args=${{ scope: 'profile', key: p.key }} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
+      <${Feed} args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
       : html`<${ListsOf} keyHex=${p.key}/>`}
     ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
       onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}`;

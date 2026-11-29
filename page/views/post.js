@@ -220,7 +220,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
   };
   const ph = mode === 'reply' ? 'Post your reply' : mode === 'quote' ? 'Add a comment' : community ? 'Post to this community' : 'What’s happening?';
   return html`<div class=${'composer' + (inline ? ' inline' : '')}>
-    ${(mode === 'reply' || mode === 'quote') && post && html`<div class="ctxpost">
+    ${(mode === 'reply' || mode === 'quote') && post && !inline && html`<div class="ctxpost">
       <${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
     <div class="crow">
       <${Avatar} p=${me?.profile} size=${40}/>

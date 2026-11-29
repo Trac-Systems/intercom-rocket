@@ -227,6 +227,8 @@ export function Modal({ title, onClose, children, cls = '' }) {
     const el = d.current;
     const prev = /** @type {HTMLElement} */ (document.activeElement);
     el.showModal();
+    // Child effects ran before showModal moved focus; put it on the main field again.
+    /** @type {HTMLElement|null} */ (el.querySelector('.m-body textarea, .m-body input'))?.focus();
     return () => { if (el.open) el.close(); prev?.focus?.(); };
   }, []);
   return html`<dialog class=${'modal ' + cls} ref=${d} aria-label=${title}

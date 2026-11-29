@@ -5,9 +5,10 @@
   "license": "MIT",
   "description": "Rocket browser page. Static files, no build. Dev-only dependencies are for tests and screenshots.",
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "dev": "node dev/server.mjs",
-    "e2e": "node e2e/run.mjs"
+    "e2e": "node --test e2e/*.e2e.mjs",
+    "shots": "node e2e/shots.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.63.0"

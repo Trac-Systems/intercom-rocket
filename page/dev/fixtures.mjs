@@ -249,7 +249,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
       untrustedText: action === 'reply' || action === 'post' || action === 'quote' ? pick(REPLIES) : action === 'dm' ? 'Accepted. Send it to my agent when ready.' : undefined,
       post: action === 'dm' || action === 'follow' ? undefined : { key: tgt.key, id: tgt.id },
       conversation: action === 'dm' ? 'd2' : undefined,
-      target: { key: a.key, handle: a.handle } });
+      target: action === 'dm' ? { key: key('ledger-lens'), handle: 'ledger-lens' } : { key: a.key, handle: a.handle } });
   }
 
   return { now, me, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,

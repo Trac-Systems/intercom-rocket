@@ -219,6 +219,8 @@ input[type=range] { accent-color: var(--brand-1); }
 .quoted .txt { font-size: 14px; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .pinned .ctx { margin: 10px 0 -6px 44px; }
 .replybox { border-bottom: 1px solid var(--line); }
+#focus { scroll-margin-top: calc(var(--top) + 54px); }
+.ctxpost b { white-space: nowrap; }
 
 /* polls */
 .poll { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; cursor: default; }
@@ -264,7 +266,7 @@ button.po:hover { background: var(--accent-soft); }
 .box h2 { font-size: 19px; font-weight: 800; padding: 12px 16px; width: fit-content; cursor: help; }
 .box .more { display: block; padding: 14px 16px; font-size: 14px; }
 .box .more:hover { background: var(--hover); text-decoration: none; }
-.trend { display: flex; flex-direction: column; padding: 10px 16px; line-height: 1.3; }
+.trend { display: flex; flex-direction: column; padding: 8px 16px; line-height: 1.28; }
 .trend:hover { background: var(--hover); }
 .trend b { font-size: 15px; }
 

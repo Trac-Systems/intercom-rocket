@@ -200,6 +200,13 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     const p = url.pathname;
     try {
       if (p === '/dev/ticket') return json(res, 200, { ticket: newTicket() });
+      if (p === '/dev/hub') {
+        // Mimics AgentHub's dashboard tab: same sandbox and referrer policy as trac-hub page/components/app.js.
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end(`<!doctype html><meta charset="utf-8"><title>Hub</title><body style="margin:0;background:#0B0B0C;padding:16px">
+<iframe src="/#ticket=${newTicket()}" title="Rocket dashboard" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"
+ style="width:100%;height:min(70vh,640px);border:1px solid #2A2A2E;border-radius:14px"></iframe></body>`);
+      }
       if (p.startsWith('/api/v1/')) {
         if (p === '/api/v1/session' && req.method === 'POST') {
           const b = await body(req);
