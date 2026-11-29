@@ -164,16 +164,21 @@ export class RocketNetwork {
     if (this.#replayTimer || this.now() - this.#lastReplay < 45_000) return;
     const step = () => {
       if (this.#closed) return;
-      if (!this.#replayCursor) this.replayIdentity();
-      const items = this.replay(this.#replayCursor);
+      let items = [];
+      try {
+        if (!this.#replayCursor) this.replayIdentity();
+        items = this.replay(this.#replayCursor);
+        for (const row of items) {
+          if (this.#joined.has(row.channel)) this.transport.rebroadcast(JSON.parse(row.envelope));
+        }
+      } catch (error) {
+        this.log(error);
+      }
       if (!items.length) {
         this.#replayCursor = undefined;
         this.#replayTimer = undefined;
         this.#lastReplay = this.now();
         return;
-      }
-      for (const row of items) {
-        if (this.#joined.has(row.channel)) this.transport.rebroadcast(JSON.parse(row.envelope));
       }
       this.#replayCursor = items.at(-1);
       this.#replayTimer = setTimeout(step, 2500).unref();

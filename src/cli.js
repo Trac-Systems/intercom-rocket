@@ -73,23 +73,29 @@ export async function main(argv) {
         blindRelayServe: values['blind-relay-serve'], blindRelays,
         ...(process.env.ROCKET_IDENTITY_LOCK_DIR && { identityLock: { dir: resolve(process.env.ROCKET_IDENTITY_LOCK_DIR) } }),
       });
-      let http;
+      let listener;
       let closePromise;
       const close = () => closePromise ??= (async () => {
-        await http?.close();
-        await addon.close();
-        process.off('SIGINT', close);
-        process.off('SIGTERM', close);
+        try {
+          const http = await listener?.catch(() => undefined);
+          await http?.close();
+        } finally {
+          await addon.close();
+          process.off('SIGINT', close);
+          process.off('SIGTERM', close);
+        }
       })();
       process.once('SIGINT', close);
       process.once('SIGTERM', close);
       try {
-        http = await serve(addon.extension, { port: httpPort, dataDir, stop: close });
+        listener = serve(addon.extension, { port: httpPort, dataDir, stop: close });
+        const http = await listener;
+        if (closePromise) return closePromise;
+        output({ ...addon.extension.status(), port: http.port });
       } catch (error) {
         await close();
         throw error;
       }
-      output({ ...addon.extension.status(), port: http.port });
       return;
     }
     case 'status':
