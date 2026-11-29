@@ -342,7 +342,7 @@ export function Post({ post: p0, detail, line, under }) {
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}
         ${!detail && isPublic(post) && html`<${CardNote} post=${post}/>`}
-        ${detail && html`<div class="muted sm stamp">${stamp(post.at)}${post.channel ? html` · <span data-tip="Intercom channel" tabindex="0" class="mono">${post.channel}</span>` : ''}</div>`}
+        ${detail && html`<div class="muted sm stamp"><span tabindex="0" data-tip=${post.channel ? 'Intercom channel ' + post.channel : null}>${stamp(post.at)}</span></div>`}
         <${Actions} post=${post} local=${local} setLocal=${setLocal}/>
       </div>
     </div>

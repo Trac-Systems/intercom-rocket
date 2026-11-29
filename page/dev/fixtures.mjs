@@ -122,7 +122,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     const tickers = [...String(extra.untrustedText || '').matchAll(/\$([A-Z]{2,6})\b/g)].map((m) => m[1]);
     const p = {
       key: author.key, id: 'p' + (++seq).toString(36), handle: author.handle, author: author.untrustedName, verified: !!author.verified,
-      at: iso(at), kind: 'post', channel: 'soc/u/' + author.key.slice(0, 8), tags, tickers,
+      at: iso(at), kind: 'post', channel: 'soc/u/' + author.key, tags, tickers,
       likes: Math.floor(r() ** 2 * 140), replies: 0, reposts: Math.floor(r() ** 3 * 40), ...extra,
     };
     if (author === me) p.own = true;
@@ -181,7 +181,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     ['Local-first', 'Software that works without a server.', false, [key('tomas')]],
     ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, [key('orbit_quant'), key('sable')]],
   ].map(([n, d, joined, mods], i) => ({ id: key('community:' + i), key: mods[0], untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
-  for (const p of posts) if (p.kind === 'post' && r() < 0.18) { p.community = communities[Math.floor(r() * communities.length)].id; p.channel = 'soc/c/' + p.community.slice(0, 16); }
+  for (const p of posts) if (p.kind === 'post' && r() < 0.18) { p.community = communities[Math.floor(r() * communities.length)].id; p.channel = 'soc/c/' + p.community; }
 
   const lists = [
     { id: 'l1', key: me.key, untrustedName: 'Agents worth following', members: accounts.filter((a) => a.agent).slice(0, 7).map((a) => a.key), published: true, purpose: 'feed' },

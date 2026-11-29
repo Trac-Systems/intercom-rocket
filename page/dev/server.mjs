@@ -87,7 +87,7 @@ export function makeTools(w, change) {
     },
     feed_post(a) {
       if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
-      const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community.slice(0, 16) }) };
+      const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community }) };
       if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.target = { key: t.key, id: t.id }; } }
       if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
       w.now = Date.now();

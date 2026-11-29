@@ -34,10 +34,10 @@ function Ranked({ controls }) {
   const rows = (f.data?.posts || []).filter((p) => p.ranking && (p.ranking.label || p.ranking.summary || p.ranking.agentAdjustment))
     .map((p) => ({ id: p.key + '/' + p.id, at: p.at, action: 'rank', agent: p.ranking.label || 'Ranked', untrustedText: p.untrustedText,
       untrustedReason: p.ranking.summary, post: { key: p.key, id: p.id }, target: { key: p.key, handle: p.handle }, adj: p.ranking.agentAdjustment }));
-  return html`<${Head} title="Agent activity" sub="Ranking" right=${controls}/>
+  return html`<${Head} title="Agent activity" right=${controls}/>
     ${f.loading ? html`<${Loading}/>` : f.error ? html`<${Err} e=${f.error} retry=${f.reload}/>`
       : rows.length ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${110} label="Ranked by your agent" row=${(x) => html`<${Act} x=${x}/>`}/>`
-      : html`<${Empty} title="Your agent has not ranked anything yet"/>`}`;
+      : html`<${Empty} title="Nothing from your agent yet"/>`}`;
 }
 
 function Act({ x }) {

@@ -118,7 +118,7 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
   await pg.evaluate(() => { location.hash = '#/p/@mint_sentinel'; }); await settle(pg);
   await pg.getByRole('tab', { name: 'Lists' }).click(); await settle(pg);
-  await pg.getByRole('button', { name: 'Subscribe' }).click();
+  await pg.getByRole('button', { name: 'Subscribe', exact: true }).click();
   await pg.evaluate(() => { location.hash = '#/lists'; }); await settle(pg);
   await pg.getByRole('button', { name: 'New list' }).click();
   await pg.getByRole('radio', { name: 'Mute list' }).click();

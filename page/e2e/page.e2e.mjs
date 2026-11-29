@@ -222,7 +222,7 @@ test('reports are signed; mute lists can be made and subscribed; trust seeds cha
   await row.getByRole('button', { name: 'Subscribed' }).click();
   await pg.waitForFunction(() => [...document.querySelectorAll('.rowlink button')].some((b) => b.textContent === 'Subscribe'));
   assert.equal(w.muteSubs.length, 0);
-  await row.getByRole('button', { name: 'Subscribe' }).click();
+  await row.getByRole('button', { name: 'Subscribe', exact: true }).click();
   await pg.waitForFunction(() => [...document.querySelectorAll('.rowlink button')].some((b) => b.textContent === 'Subscribed'));
   assert.equal(w.muteSubs.length, 1);
   // Their list opens with its accounts.

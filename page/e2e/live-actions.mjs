@@ -49,7 +49,7 @@ try {
   // B subscribes to A's published mute list from A's profile.
   await b.go('p/' + A.key);
   await b.getByRole('tab', { name: 'Lists' }).click(); await settle(b);
-  const sub = b.locator('.rowlink').filter({ hasText: 'Fee spam' }).getByRole('button', { name: 'Subscribe' });
+  const sub = b.locator('.rowlink').filter({ hasText: 'Fee spam' }).getByRole('button', { name: 'Subscribe', exact: true });
   const seen = await until(async () => (await tool('b', 'lists', { key: A.key })).items.some((l) => l.purpose === 'mute'));
   if (seen) { await b.go('p/' + A.key); await b.getByRole('tab', { name: 'Lists' }).click(); await settle(b); }
   if (await sub.count()) { await sub.click(); await b.waitForTimeout(500); }
@@ -60,8 +60,9 @@ try {
   check('B trusts @mara', (await tool('b', 'ranking_settings')).trustSeeds.includes(A.key));
   // A posts, edits, B sees it live.
   await a.go('');
+  await a.waitForSelector('dialog[open]', { state: 'detached' }).catch(() => {});
   await a.keyboard.press('n');
-  await a.locator('dialog[open] textarea').fill('Posted from the page on a real node #rocket');
+  await a.locator('dialog[open] textarea').fill('Posted from the page on a real node ' + new Date().toISOString().slice(11, 19) + ' #rocket');
   await a.locator('dialog[open] button.primary').click();
   await a.waitForTimeout(500);
   const mine = (await tool('a', 'feed_read', { scope: 'profile', key: A.key, limit: 5 })).posts.find((p) => /from the page/.test(p.untrustedText));
