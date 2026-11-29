@@ -1,7 +1,7 @@
 // Behaviour tests against the fixture server in chrome-headless-shell.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, open, go, settle, DESKTOP, PHONE } from './lib.mjs';
+import { setup, open, go, settle, DESKTOP, PHONE, R } from './lib.mjs';
 
 let env;
 before(async () => { env = await setup(); });
@@ -80,7 +80,7 @@ test('like, bookmark and why-this-post', async () => {
 });
 
 test('DM send shows delivery state; requests can be accepted', async () => {
-  const pg = await page({ route: 'messages/d3' });
+  const pg = await page({ route: R.dm('mara') });
   await pg.fill('#dm-in', 'Ping from e2e');
   await pg.keyboard.press('Enter');
   await pg.waitForFunction(() => [...document.querySelectorAll('.bub-row.mine')].some((r) => r.textContent.includes('Ping from e2e') && /Queued|Delivered/.test(r.textContent)));
@@ -111,11 +111,11 @@ test('keyboard: skip link, shortcuts and dialogs', async () => {
 
 test('settings change owner controls, muted words and ranking', async () => {
   const pg = await page({ route: 'settings/agents' });
-  const sw = pg.getByRole('switch', { name: 'claude-code Follows' });
+  const sw = pg.getByRole('switch', { name: 'claude-code Messages' });
   assert.equal(await sw.getAttribute('aria-checked'), 'false');
   await sw.click();
-  await pg.waitForFunction(() => document.querySelector('[aria-label="claude-code Follows"]').getAttribute('aria-checked') === 'true');
-  assert.equal(env.server.world.owner.agents['claude-code'].follows, true);
+  await pg.waitForFunction(() => document.querySelector('[aria-label="claude-code Messages"]').getAttribute('aria-checked') === 'true');
+  assert.equal(env.server.world.owner.agents['claude-code'].dm, true);
   await go(pg, 'settings/feed');
   await pg.fill('#mw', 'moon');
   await pg.getByRole('button', { name: 'Mute', exact: true }).click();
@@ -131,7 +131,7 @@ test('phone layout has no horizontal scroll and uses the bottom bar', async () =
   const pg = await page({ device: PHONE });
   assert.ok(await pg.locator('.bottombar').isVisible());
   assert.ok(!(await pg.locator('.nav').isVisible()));
-  for (const r of ['', 'messages/d1', 'p/@relay-scout', 'settings/feed', 'agent', 'explore?q=trac']) {
+  for (const r of ['', R.dm('trac_oracle'), 'p/@relay_scout', 'settings/feed', 'agent', 'explore?q=trac']) {
     await go(pg, r);
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, r);
   }

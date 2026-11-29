@@ -2,6 +2,15 @@
 import { chromium } from 'playwright-core';
 import { existsSync } from 'node:fs';
 import { startServer } from '../dev/server.mjs';
+import { createWorld } from '../dev/fixtures.mjs';
+
+// Fixture ids are deterministic hashes; these build routes to known conversations and communities.
+const W = createWorld();
+export const R = {
+  dm: (handle) => 'messages/' + W.ids.dm(handle),
+  group: 'messages/' + W.ids.group,
+  community: (i) => 'communities/' + W.ids.community(i),
+};
 
 export const SHELL = process.env.ROCKET_HEADLESS_SHELL ||
   '/Users/muffin/Library/Caches/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell';

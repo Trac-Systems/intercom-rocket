@@ -41,7 +41,8 @@ export const shortKey = (k) => (typeof k === 'string' && k.length > 12 ? k.slice
 /** Display handle with @, or a short key when the account has no handle. */
 export const at = (handle, key) => (handle ? '@' + handle : shortKey(key));
 
-const TOKEN = /(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]])|(^|[^\w@$#])([#$@])([A-Za-z_][\w.-]{0,31}[\w]|[A-Za-z_])/g;
+// Handles follow the protocol: ^[a-z0-9_]{2,24}$ (matched case-insensitively, linked in lower case).
+const TOKEN = /(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]])|(^|[^\w@$#])([#$@])([A-Za-z0-9_]{1,32})/g;
 
 /**
  * Split untrusted text into plain and typed segments. The page renders every segment as a text
@@ -60,6 +61,8 @@ export function tokens(text) {
       start += m[2].length;
       const kind = m[3] === '#' ? 'tag' : m[3] === '$' ? 'ticker' : 'mention';
       if (kind === 'ticker' && !/^[A-Za-z][A-Za-z0-9]{0,9}$/.test(m[4])) continue;
+      if (kind === 'mention' && !/^[A-Za-z0-9_]{2,24}$/.test(m[4])) continue;
+      if (kind === 'tag' && !/^[A-Za-z_]/.test(m[4])) continue;
       seg = { t: kind, v: m[4] };
     }
     if (start > last) out.push({ t: 'text', v: s.slice(last, start) });

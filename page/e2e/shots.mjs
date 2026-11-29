@@ -1,7 +1,7 @@
 // Desktop + phone screenshots of every surface in both themes. node e2e/shots.mjs [outDir]
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { setup, open, go, settle, DESKTOP, PHONE } from './lib.mjs';
+import { setup, open, go, settle, DESKTOP, PHONE, R } from './lib.mjs';
 
 const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local/rocket/shots';
 mkdirSync(OUT, { recursive: true });
@@ -15,18 +15,18 @@ const SURFACES = [
   ['why-this-post', async (pg) => { await go(pg, ''); await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg); await pg.locator('.why-b').first().click(); await pg.waitForSelector('.why'); }],
   ['compose', async (pg) => { await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea'); await pg.keyboard.type('Shipping the Rocket page today. #rocket $TRAC'); }],
   ['compose-poll', async (pg) => { await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea'); await pg.keyboard.type('Which feed do you open first?'); await pg.locator('dialog[open] [aria-label="Add poll"]').click(); await pg.getByLabel('Choice 1').fill('For you'); await pg.getByLabel('Choice 2').fill('Following'); }],
-  ['thread', async (pg) => { await go(pg, 'p/@relay-scout'); const r = await firstPost(pg); await go(pg, r); }],
+  ['thread', async (pg) => { await go(pg, 'p/@relay_scout'); const r = await firstPost(pg); await go(pg, r); }],
   ['thread-reply-chain', async (pg, env) => {
     const w = env.server.world;
     const r = w.posts.find((p) => p.kind === 'reply' && w.posts.find((q) => q.id === p.parent.id)?.kind === 'reply');
     await go(pg, `post/${r.key}/${r.id}`);
   }],
-  ['profile', 'p/@relay-scout'],
+  ['profile', 'p/@relay_scout'],
   ['profile-me', 'me'],
   ['notifications', 'notifications'],
   ['messages', 'messages'],
-  ['messages-conversation', 'messages/d2'],
-  ['messages-group', 'messages/g1'],
+  ['messages-conversation', R.dm('ledger_lens')],
+  ['messages-group', R.group],
   ['messages-requests', async (pg) => { await go(pg, 'messages'); await pg.getByRole('tab', { name: /Requests/ }).click(); await settle(pg); }],
   ['explore', 'explore'],
   ['search', 'explore?q=relay'],
@@ -34,7 +34,7 @@ const SURFACES = [
   ['lists', 'lists'],
   ['list', 'lists/l1'],
   ['communities', 'communities'],
-  ['community', 'communities/c0'],
+  ['community', R.community(0)],
   ['agent-activity', 'agent'],
   ['settings-agents', 'settings/agents'],
   ['settings-feed', 'settings/feed'],

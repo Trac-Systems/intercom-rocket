@@ -39,18 +39,19 @@ test('API errors keep status and code', async () => {
   await assert.rejects(api2.status(), (e) => e.code === 'unreachable' && e.status === 0);
 });
 
-test('events map change and reset to areas', () => {
+test('events map change and reset to areas; the first reset is a baseline', () => {
   const listeners = {};
   class ES { constructor(url) { this.url = url; ES.last = this; } addEventListener(t, f) { listeners[t] = f; } close() { this.closed = true; } }
   const got = [];
   const api = createApi({ EventSource: ES, base: '/api/v1' });
   const stop = api.events((a) => got.push(a));
   assert.equal(ES.last.url, '/api/v1/events');
+  listeners.reset({ data: '{"revision":2}' });
   listeners.change({ data: JSON.stringify({ areas: ['feed', 'dm'], revision: 3 }) });
   listeners.reset({ data: '{"revision":4}' });
   listeners.change({ data: 'not json' });
-  ES.last.onopen(); ES.last.onopen();
-  assert.deepEqual(got, [['feed', 'dm'], ['*'], ['*']]);
+  ES.last.onopen();
+  assert.deepEqual(got, [['feed', 'dm'], ['*']]);
   stop();
   assert.equal(ES.last.closed, true);
 });

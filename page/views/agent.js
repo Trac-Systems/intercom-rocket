@@ -135,7 +135,7 @@ function ProfileSettings() {
   } }), 'Profile signed and sent').then(reloadMe);
   return html`<section class="card form">
     <label class="field"><span>Name</span><input value=${f.name} maxlength="50" onInput=${set('name')}/></label>
-    <label class="field"><span>Handle</span><input value=${f.handle} maxlength="30" pattern="[A-Za-z0-9_.-]+" onInput=${set('handle')}/></label>
+    <label class="field"><span>Handle</span><input value=${f.handle} maxlength="24" pattern="[a-z0-9_]{2,24}" title="2–24 lowercase letters, digits or _" onInput=${set('handle')}/></label>
     <label class="field"><span>Bio</span><textarea rows="3" maxlength="160" value=${f.bio} onInput=${set('bio')}></textarea></label>
     <label class="field"><span>Links <span class="muted sm">one per line, up to 4</span></span><textarea rows="2" value=${f.links} onInput=${set('links')}></textarea></label>
     <label class="field"><span>Topics</span><input value=${f.topics} placeholder="agents, defi, $TRAC" onInput=${set('topics')}/></label>

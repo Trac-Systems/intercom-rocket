@@ -66,12 +66,15 @@ export function createApi(opts = {}) {
     const ES = opts.EventSource ?? globalThis.EventSource;
     if (!ES) return () => {};
     const es = new ES(base + '/events', { withCredentials: true });
-    let opened = false;
+    // The server sends `reset` on every (re)connect. The first one is the baseline for views that just loaded;
+    // later ones (reconnect, server restart) mean changes may have been missed, so everything refetches.
+    let seen = false;
     es.addEventListener('change', (ev) => {
+      seen = true;
       try { const d = JSON.parse(ev.data); on(Array.isArray(d.areas) ? d.areas : ['*']); } catch { /* malformed */ }
     });
-    es.addEventListener('reset', () => on(['*']));
-    es.onopen = () => { if (opened) on(['*']); opened = true; onState?.(true); };
+    es.addEventListener('reset', () => { if (seen) on(['*']); seen = true; });
+    es.onopen = () => onState?.(true);
     es.onerror = () => onState?.(false);
     return () => es.close();
   }

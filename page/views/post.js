@@ -15,7 +15,7 @@ export function Rich({ text }) {
       const u = safeUrl(s.v);
       return u ? html`<a key=${i} class="lnk" href=${u} target="_blank" rel="noopener noreferrer nofollow" data-tip=${u}>${urlLabel(s.v)}</a>` : s.v;
     }
-    if (s.t === 'mention') return html`<a key=${i} class="lnk" href=${'#/p/@' + enc(s.v)}>@${s.v}</a>`;
+    if (s.t === 'mention') return html`<a key=${i} class="lnk" href=${'#/p/@' + enc(s.v.toLowerCase())}>@${s.v}</a>`;
     const q = (s.t === 'tag' ? '#' : '$') + s.v;
     return html`<a key=${i} class="lnk" href=${'#/explore?q=' + enc(q)}>${q}</a>`;
   });
@@ -100,6 +100,7 @@ function More({ post }) {
     } else {
       list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
       list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
+      list.push(['Report', 'flag', run(() => setAsk('report')), true]);
     }
     if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
     list.push(['Copy link', 'copy', run(() => { navigator.clipboard?.writeText(location.origin + location.pathname + postHref(post)).then(() => toast('Copied'), () => {}); })]);
@@ -112,7 +113,9 @@ function More({ post }) {
   ${ask === 'delete' && html`<${Confirm} title="Delete post?" body="Other nodes may keep copies they already have." action="Delete" danger
      onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted')} onClose=${() => setAsk(null)}/>`}
   ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
-     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}`;
+     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}
+  ${ask === 'report' && html`<${Confirm} title="Report post?" body="Pushes it and similar posts far down your For You feed. The report stays on your node." action="Report" danger
+     onYes=${() => act(() => api.tool('feed_signal', { ...ref, action: 'report' }), 'Reported')} onClose=${() => setAsk(null)}/>`}`;
 }
 
 function Actions({ post, local, setLocal }) {

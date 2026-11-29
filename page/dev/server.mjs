@@ -14,15 +14,11 @@ const PUBLIC = /^\/(index\.html|app\.js|styles\.css|theme-boot\.js|(lib|views|ve
 // Same extension allow-list as Rocket's real server (src/server.js), so a file type it would not serve fails here too.
 const SERVED = new Set(['.html', '.js', '.css', '.svg', '.png', '.webp', '.jpeg', '.jpg', '.woff', '.woff2', '.ico', '.webmanifest']);
 
-export function startServer({ port = 59950, live = false, now } = {}) {
-  const w = createWorld({ now });
-  const tickets = new Set(), sessions = new Set(), streams = new Set();
-  let revision = 1;
-  const change = (...areas) => { revision++; for (const s of streams) s.write(`id: ${revision}\nevent: change\ndata: ${JSON.stringify({ areas, revision })}\n\n`); };
-  const newTicket = () => { const t = randomBytes(16).toString('hex'); tickets.add(t); return t; };
+const E = (status, code, message) => Object.assign(new Error(message), { status, code });
 
+/** Fixture tool handlers over a world; `change(...areas)` is called after mutations. */
+export function makeTools(w, change) {
   /* ---------- helpers ---------- */
-  const E = (status, code, message) => Object.assign(new Error(message), { status, code });
   const ms = (x) => Date.parse(x);
   const lim = (a) => Math.max(1, Math.min(100, a.limit || 20));
   const page = (rows, a, at = (x) => x.at) => rows.filter((x) => !a.before || ms(at(x)) < a.before).slice(0, lim(a));
@@ -53,7 +49,6 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     return { score: +s.toFixed(3), source, engagement: +eng.toFixed(2), affinity: +affinity.toFixed(2), trust: +trust.toFixed(2), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment };
   }
 
-  /* ---------- tools ---------- */
   const T = {
     feed_read(a) {
       const scope = a.scope || 'following';
@@ -112,6 +107,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     poll_vote(a) { const t = find(a.key, a.id); if (!t?.poll) throw E(404, 'not_found', 'Poll not found'); const o = t.poll.options.find((x) => x.id === a.option); if (!o) throw E(400, 'invalid_argument', 'Unknown option'); if (t.poll.myVote == null) { o.votes++; t.poll.myVote = o.id; } change('feed'); return { sent: true }; },
     why_post(a) { const r = T.feed_read({ scope: 'for_you', limit: 100 }).posts.find((p) => p.key === a.key && p.id === a.id); if (!r) throw E(404, 'not_found', 'Not in your For You view'); return { ranking: r.ranking }; },
     feed_seen(a) { return { marked: (a.posts || []).length }; },
+    feed_signal(a) { (w.signals ||= []).push(a); return { recorded: true }; },
     feed_rerank(a) { return { saved: (a.posts || []).length }; },
     ranking_settings(a) { if (a.weights) { w.weights = { ...w.weights, ...a.weights }; change('settings', 'feed'); } return { weights: w.weights, trustSeeds: [w.me.key] }; },
     profile(a) {
@@ -160,7 +156,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     dm_send(a) {
       let c = a.conversation && w.conversations.find((x) => x.id === a.conversation);
       if (!c && a.key) c = w.conversations.find((x) => x.members.length === 2 && x.members.includes(a.key));
-      if (!c) { if (!a.key) throw E(400, 'invalid_argument', 'key or conversation required'); c = { id: 'd' + (w.conversations.length + 1), members: [w.me.key, a.key], request: false, unread: 0, lastAt: '' }; w.conversations.push(c); w.messages.set(c.id, []); }
+      if (!c) { if (!a.key) throw E(400, 'invalid_argument', 'key or conversation required'); c = { id: w.key('dm:new:' + a.key), members: [w.me.key, a.key], request: false, unread: 0, lastAt: '' }; w.conversations.push(c); w.messages.set(c.id, []); }
       if (c.request) throw E(409, 'conflict', 'Accept the request first');
       const at = new Date().toISOString();
       const online = !c.members.some((k) => k.charCodeAt(0) % 3 === 0 && k !== w.me.key);
@@ -168,7 +164,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
       w.messages.get(c.id).push(d); c.lastAt = at; change('dm');
       return { conversation: c.id, id: d.id, delivery: d.delivery };
     },
-    dm_group_create(a) { const c = { id: 'g' + (w.conversations.length + 1), members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() }; w.conversations.push(c); w.messages.set(c.id, []); change('dm'); return { conversation: c }; },
+    dm_group_create(a) { const c = { id: w.key('dm:group:' + w.conversations.length), members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() }; w.conversations.push(c); w.messages.set(c.id, []); change('dm'); return { conversation: c }; },
     dm_request(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (!c) throw E(404, 'not_found', 'Conversation not found'); if (a.accept) c.request = false; else w.conversations.splice(w.conversations.indexOf(c), 1); change('dm'); return { request: a.accept ? 'accepted' : 'declined' }; },
     dm_read(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (c) c.unread = 0; change('dm'); return { marked: 1 }; },
     lists(a) { return { notice: '', items: w.lists.filter((l) => (a.key ? l.key === a.key && l.published : true)).slice(0, lim(a)) }; },
@@ -180,7 +176,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
       change('lists'); return { list: l };
     },
     communities(a) { return { notice: '', items: w.communities.slice(0, lim(a)) }; },
-    community_create(a) { const c = { id: 'c' + (w.communities.length + 10), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true }; w.communities.push(c); change('communities'); return { community: c }; },
+    community_create(a) { const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true }; w.communities.push(c); change('communities'); return { community: c }; },
     community_join(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
     community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
     node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },
@@ -191,6 +187,18 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     // Proposed (not yet in docs/API.md): what the local agents did, with their stated reason.
     agent_activity(a) { return { notice: '', items: page(w.activity, a) }; },
   };
+
+  return T;
+}
+
+export function startServer({ port = 59950, live = false, now } = {}) {
+  const w = createWorld({ now });
+  const tickets = new Set(), sessions = new Set(), streams = new Set();
+  let revision = 1;
+  const change = (...areas) => { revision++; for (const s of streams) s.write(`id: ${revision}\nevent: change\ndata: ${JSON.stringify({ areas, revision })}\n\n`); };
+  const newTicket = () => { const t = randomBytes(16).toString('hex'); tickets.add(t); return t; };
+
+  const T = makeTools(w, change);
 
   /* ---------- http ---------- */
   const json = (res, status, body, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(body)); };
@@ -223,7 +231,8 @@ export function startServer({ port = 59950, live = false, now } = {}) {
         if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
         if (p === '/api/v1/events') {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-          res.write(': hello\n\n'); streams.add(res);
+          // Like src/server.js: every connection starts with a reset carrying the current revision.
+          res.write(`id: ${revision}\nevent: reset\ndata: ${JSON.stringify({ revision })}\n\n`); streams.add(res);
           const hb = setInterval(() => res.write(': hb\n\n'), 15000);
           req.on('close', () => { clearInterval(hb); streams.delete(res); });
           return;

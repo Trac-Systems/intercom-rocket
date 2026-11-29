@@ -75,7 +75,13 @@ export function Thread({ keyHex, id }) {
   const focus = posts[i];
   const before = i > 0 ? posts.slice(0, i) : [];
   const after = i >= 0 ? posts.slice(i + 1) : posts;
-  useEffect(() => { if (focus) document.getElementById('focus')?.scrollIntoView({ block: 'start' }); }, [!!focus]);
+  const { api } = useApp();
+  useEffect(() => {
+    if (!focus) return;
+    document.getElementById('focus')?.scrollIntoView({ block: 'start' });
+    // Opening a post is a click signal for local ranking (stays on this node).
+    if (!focus.own) api.tool('feed_signal', { key: focus.key, id: focus.id, action: 'click' }).catch(() => {});
+  }, [!!focus]);
   return html`<${Head} title="Post" back/>
     ${t.loading ? html`<${Loading}/>` : t.error ? html`<${Err} e=${t.error} retry=${t.reload}/>` : !focus ? html`<${Empty} title="Post not found" sub="Your node has not seen it, or it was deleted."/>` : html`
       ${before.map((p) => html`<${Post} key=${pkey(p)} post=${p} line/>`)}
