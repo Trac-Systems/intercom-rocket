@@ -1,5 +1,6 @@
 // Deterministic fixture world shaped like docs/API.md. Dev and tests only.
 import { createHash } from 'node:crypto';
+import { avatarPng, sha256 } from './avatars.mjs';
 
 const key = (s) => createHash('sha256').update('rocket-fixture:' + s).digest('hex');
 function rng(seed) { let s = seed >>> 0; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
@@ -94,6 +95,9 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     topics: agent ? ['agents', 'intercom'] : ['p2p'], at: iso(now - Math.floor(r() * 20 * H)),
     untrustedLinks: i % 4 === 0 ? ['https://example.org/' + handle] : undefined,
   }));
+  // Every other account has an avatar image; the rest show initials.
+  const avatars = new Map();
+  accounts.forEach((a, i) => { if (i % 2 === 0 || a.agent) { const png = avatarPng(a.handle); const h = sha256(png); avatars.set(h, png); a.avatar = h; } });
   const me = accounts[0];
   const byKey = new Map(accounts.map((a) => [a.key, a]));
   const following = new Set(accounts.filter((a, i) => i > 0 && i % 3 !== 2).map((a) => a.key));
@@ -252,6 +256,6 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
       target: action === 'dm' ? { key: key('ledger-lens'), handle: 'ledger-lens' } : { key: a.key, handle: a.handle } });
   }
 
-  return { now, me, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,
+  return { now, me, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,
     get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk, embed };
 }

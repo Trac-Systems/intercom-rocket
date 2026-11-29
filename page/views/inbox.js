@@ -3,6 +3,7 @@ import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Av
 import { Head } from './feeds.js';
 import { AgentBadge, isAgent } from './post.js';
 import { ago, at, stamp, shortKey, ms } from '../lib/format.js';
+import { groupNotes } from '../lib/group.js';
 
 /* ---------- notifications ---------- */
 const KIND = {
@@ -10,17 +11,24 @@ const KIND = {
   like: ['like', 'liked your post'], repost: ['repost', 'reposted your post'], follow: ['user', 'followed you'], dm: ['mail', 'sent you a message'],
 };
 
+const VERB_MANY = { like: 'liked your post', repost: 'reposted your post', follow: 'followed you' };
+
 function Note({ n }) {
   const { profiles } = useApp();
-  const p = { key: n.key, ...(profiles.get(n.key) || {}), ...(n.actor || {}) };
+  const people = n.keys.map((k) => ({ key: k, ...(profiles.get(k) || {}) }));
+  const p = people[0];
   const [icon, verb] = KIND[n.kind] || ['bell', n.kind];
-  const href = n.kind === 'dm' && n.conversation ? '#/messages/' + enc(n.conversation) : n.post ? postHref(n.post) : profileHref(n.key);
+  const href = n.kind === 'dm' && n.conversation ? '#/messages/' + enc(n.conversation) : n.post ? postHref(n.post) : n.kind === 'follow' && people.length > 1 ? '#/explore?tab=people' : profileHref(n.key || p.key);
+  const name = (x) => x.untrustedName || at(x.handle, x.key);
+  const others = people.length - 1;
+  const showText = n.post?.untrustedText && (n.kind === 'reply' || n.kind === 'mention' || n.kind === 'quote' || n.kind === 'like' || n.kind === 'repost');
   return html`<a class=${'note k-' + n.kind + (n.read ? '' : ' unread')} href=${href}>
     <span class="nk"><${Icon} n=${icon}/></span>
     <div class="nm-m">
-      <div class="row gap-s"><${Avatar} p=${p} size=${28}/>${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
-      <div><b>${p.untrustedName || at(p.handle, p.key)}</b>${isAgent(p) && html` <${AgentBadge}/>`} <span>${verb}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></div>
-      ${n.post?.untrustedText && html`<div class="muted clamp2">${n.post.untrustedText}</div>`}
+      <div class="row gap-s">${people.slice(0, 6).map((x) => html`<${Avatar} key=${x.key} p=${x} size=${28}/>`)}${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
+      <div><b>${name(p)}</b>${people.length === 1 && isAgent(p) && html` <${AgentBadge}/>`}${others > 0 && html` and ${others === 1 ? html`<b>${name(people[1])}</b>` : others + ' others'}`}
+        <span> ${others > 0 ? VERB_MANY[n.kind] || verb : verb}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></div>
+      ${showText && html`<div class="muted clamp2">${n.post.untrustedText}</div>`}
     </div></a>`;
 }
 
@@ -28,7 +36,7 @@ export function Notifications() {
   const { api } = useApp();
   const [tab, setTab] = useState('all');
   const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
-  const rows = tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows;
+  const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows);
   const unread = n.data?.unread || 0;
   return html`<${Head} title="Notifications"
       right=${unread > 0 && html`<button class="btn ghost sm" onClick=${() => act(() => api.tool('notifications_read', { all: true }))}>Mark all read</button>`}

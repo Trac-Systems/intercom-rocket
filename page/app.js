@@ -65,6 +65,8 @@ function App({ me0 }) {
   }, []);
   useEffect(() => { setMore(false); scrollTo(0, 0); }, [route.name, route.parts.join('/')]);
 
+  const status = useTool('node_status', {}, ['status']);
+  const peers = status.data?.network?.peers;
   const notes = useTool('notifications', { limit: 1, unread: true }, ['notifications']);
   const dms = useTool('dm_conversations', { limit: 1 }, ['dm']);
   const badge = { notifications: notes.data?.unread || 0, messages: dms.data?.unread || 0 };
@@ -100,7 +102,7 @@ function App({ me0 }) {
         <button class="btn primary post-btn" onClick=${() => setCompose({ mode: 'post' })} aria-label="New post" data-tip="New post (N)"><${Icon} n="feather"/><span class="nl">Post</span></button>
         <a class="me-card" href="#/me">
           <${Avatar} p=${me?.profile} size=${36}/><span class="nl"><b class="clamp">${me?.profile?.untrustedName || 'You'}</b><span class="muted sm clamp">${at(me?.profile?.handle, me?.key)}</span></span>
-          <span class=${'live' + (live ? ' on' : '')} data-tip=${live ? 'Live' : 'Reconnecting to your node'} role="status" aria-label=${live ? 'Live' : 'Reconnecting'}></span>
+          <span class=${'live' + (live ? ' on' : '')} data-tip=${live ? 'Live' + (peers != null ? ` · ${peers} ${peers === 1 ? 'peer' : 'peers'}` : '') : 'Reconnecting to your node'} role="status" aria-label=${live ? 'Live' : 'Reconnecting'}></span>
         </a>
       </nav>
       <header class="topbar">

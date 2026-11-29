@@ -216,6 +216,8 @@ export function startServer({ port = 59950, live = false, now } = {}) {
         }
         if (!sessions.has(cookie(req))) throw E(401, 'unauthorized', 'Not signed in');
         if (p === '/api/v1/session/end') { sessions.delete(cookie(req)); return json(res, 200, { ok: true, data: {} }, { 'set-cookie': 'rocket_session=; Max-Age=0; Path=/' }); }
+        const av = /^\/api\/v1\/avatars\/([0-9a-f]{64})$/.exec(p);
+        if (av) { const png = w.avatars.get(av[1]); if (!png) throw E(404, 'not_found', 'No avatar'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(png); }
         if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
         if (p === '/api/v1/events') {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
