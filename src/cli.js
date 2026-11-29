@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
 import { importIdentity } from '../packages/social-addon/src/identity.js';
 import { serveMcp } from '../packages/social-addon/src/mcp.js';
+import { openFts5Database } from '../packages/store/src/fts5.js';
 import { startRocket } from './rocket.js';
 import { client } from './client.js';
 import { serve } from './server.js';
@@ -147,8 +148,7 @@ export async function main(argv) {
       return;
     }
     case 'verify': {
-      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-      const db = new DatabaseSync(':memory:');
+      const db = openFts5Database(':memory:');
       try { db.exec('CREATE VIRTUAL TABLE supported USING fts5(text)'); } finally { db.close(); }
       const manifest = JSON.parse(readFileSync(new URL('../agenthub.json', import.meta.url), 'utf8'));
       if (manifest.spec !== 1 || manifest.id !== 'intercom-rocket' || manifest.version !== version || manifest.toolPrefix !== 'rocket') {

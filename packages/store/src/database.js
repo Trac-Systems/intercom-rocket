@@ -3,6 +3,7 @@ import { availableParallelism, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { detectProfile, limitsFor } from './profile.js';
+import { openFts5Database } from './fts5.js';
 
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 /** @typedef {ReturnType<typeof openDatabase>} StoreDatabase */
@@ -82,7 +83,7 @@ export function retirePriceIndexes(db) {
 
 /** @param {{file: string, profile?: string, migrations?: Migration[]}} options
  *  @param {Migration[]} storeMigrations */
-export function openDatabase({ file, profile, migrations = [], segmented = false, pageBytes }, storeMigrations) {
+export function openDatabase({ file, profile, migrations = [], segmented = false, pageBytes, fts5 = false }, storeMigrations) {
   if (typeof file !== 'string' || !file) throw new TypeError('Expected a database filename');
   // Private SQLite memory databases cannot share WAL snapshots across connections.
   const temporary = file === ':memory:' ? mkdtempSync(join(tmpdir(), 'gator-store-')) : null;
@@ -106,7 +107,8 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     const limits = limitsFor(profile);
     // Profile-only commands do not load SQLite. On open, Node owns its warning stream.
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-    writer = new DatabaseSync(file);
+    const open = fts5 ? openFts5Database : (path, options = {}) => new DatabaseSync(path, options);
+    writer = open(file);
     if (pageBytes !== undefined) {
       if (![1024, 2048, 4096].includes(pageBytes)) throw new TypeError('Invalid database page size');
       writer.exec('PRAGMA page_size = ' + pageBytes);
@@ -126,8 +128,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     migrate(writer, tx.transaction, [...storeMigrations, ...migrations]);
     // The daemon reader can maintain a bounded attached memory table. The URI
     // still opens the main database read-only, including with query_only off.
-    reader = segmented ? new DatabaseSync(pathToFileURL(file).href + '?mode=ro') :
-      new DatabaseSync(file, { readOnly: true });
+    reader = segmented ? open(pathToFileURL(file).href + '?mode=ro') : open(file, { readOnly: true });
     reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON');
     return { writer, reader, profile, limits, ...tx, file, fileBytes: () => statSync(file).size, close };
   } catch (error) {

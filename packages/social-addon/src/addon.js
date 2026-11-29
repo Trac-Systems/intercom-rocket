@@ -87,7 +87,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
     }
     const ownEcho = mode !== 'bridge';
     const store = openStore({ file: join(dataDir, 'social.db'), profile, migrations: [...migrations, ...extraMigrations],
-      ...(product === 'rocket' && { pageBytes: 2048 }) });
+      ...(product === 'rocket' && { pageBytes: 2048, fts5: true }) });
     cleanup.push(() => store.close());
     const social = new Social({ transport, db: store, rootKey, product: product === 'rocket' ? ['gator', 'dex', 'reset', 'dmw'] : product,
       dataDir, clock, proofs, batchMs, limits, legacyFiles: product !== 'rocket', coalesceReceipts: product === 'rocket' });

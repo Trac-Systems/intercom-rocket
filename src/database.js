@@ -53,7 +53,6 @@ export const rocketMigrations = [{
       );
       CREATE INDEX rocket_extensions_time ON rocket_extensions(ts);
       CREATE INDEX rocket_extensions_author ON rocket_extensions(key,ts DESC,id DESC);
-      CREATE INDEX rocket_extensions_channel ON rocket_extensions(channel,ts DESC,id DESC,key DESC);
       CREATE INDEX rocket_extensions_author_channel ON rocket_extensions(key,channel,ts DESC,id DESC);
       CREATE TABLE rocket_edits (
         key TEXT NOT NULL,id TEXT NOT NULL,text TEXT NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,
@@ -90,7 +89,6 @@ export const rocketMigrations = [{
         key TEXT NOT NULL,id TEXT NOT NULL,channel TEXT NOT NULL,text TEXT NOT NULL,ts INTEGER NOT NULL,parent_key TEXT,parent_id TEXT,
         PRIMARY KEY(key,id),FOREIGN KEY(key,id) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
       );
-      CREATE INDEX rocket_extra_posts_time ON rocket_extra_posts(ts DESC,id DESC,key DESC);
       CREATE INDEX rocket_extra_posts_channel ON rocket_extra_posts(channel,ts DESC,id DESC,key DESC);
       CREATE INDEX rocket_extra_posts_parent ON rocket_extra_posts(parent_key,parent_id,ts,id,key);
       CREATE TABLE rocket_community_reactions (
@@ -152,7 +150,7 @@ export const rocketMigrations = [{
             (t.key=p.key AND t.id=p.id) OR (t.key=p.target_key AND t.id=p.target_id));
 
       CREATE TABLE rocket_dm_conversations (
-        id TEXT PRIMARY KEY,members TEXT NOT NULL,title TEXT,request INTEGER NOT NULL,
+        id TEXT PRIMARY KEY,members TEXT NOT NULL,request INTEGER NOT NULL,
         rejected INTEGER NOT NULL DEFAULT 0,last_at INTEGER NOT NULL,unread INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX rocket_dm_conversation_time ON rocket_dm_conversations(last_at DESC,id DESC);
@@ -173,14 +171,21 @@ export const rocketMigrations = [{
     `);
     const add = db.prepare('INSERT INTO rocket_search(body,kind,key,id) VALUES(?,?,?,?)');
     const link = db.prepare('INSERT INTO rocket_search_ids VALUES(?,?,?,?)');
-    const posts = db.prepare(`SELECT key,id,text||' '||coalesce(json_extract(envelope,'$.message.tags'),'')||' '||
-      coalesce(json_extract(envelope,'$.message.tickers'),'') AS body FROM posts WHERE text<>''`);
-    for (const row of posts.iterate()) link.run('post', row.key, row.id, add.run(row.body, 'post', row.key, row.id).lastInsertRowid);
-    const people = db.prepare('SELECT key,handle,card FROM profiles');
-    for (const row of people.iterate()) {
-      const { name = '', bio = '' } = JSON.parse(row.card);
-      const doc = add.run([row.handle, name, bio].join(' '), 'person', row.key, '').lastInsertRowid;
-      link.run('person', row.key, '', doc);
+    const posts = db.prepare(`SELECT rowid,key,id,text||' '||coalesce(json_extract(envelope,'$.message.tags'),'')||' '||
+      coalesce(json_extract(envelope,'$.message.tickers'),'') AS body FROM posts WHERE rowid>? AND text<>''
+      ORDER BY rowid LIMIT 256`);
+    const people = db.prepare('SELECT rowid,key,handle,card FROM profiles WHERE rowid>? ORDER BY rowid LIMIT 256');
+    for (const [kind, source] of [['post', posts], ['person', people]]) {
+      let cursor = 0;
+      for (let rows = source.all(cursor); rows.length; rows = source.all(cursor)) {
+        for (const row of rows) {
+          const { name = '', bio = '' } = row.card ? JSON.parse(row.card) : {};
+          const body = row.body ?? [row.handle, name, bio].join(' ');
+          const id = row.id ?? '';
+          link.run(kind, row.key, id, add.run(body, kind, row.key, id).lastInsertRowid);
+        }
+        cursor = rows.at(-1).rowid;
+      }
     }
   },
 }];

@@ -179,7 +179,7 @@ export class FeedStore {
     this.trimDirectory();
   }
   refreshAnnounce(e, now) {
-    this.sql('UPDATE directory SET last_seen=?1 WHERE key=?2 AND id=?3 AND last_seen<?4')
+    this.sql('UPDATE directory SET last_seen=? WHERE key=? AND id=? AND last_seen<?')
       .run(now, e.from, e.id, now - (this.coalesceReceipts ? 60_000 : 0));
   }
   trimDirectory() {

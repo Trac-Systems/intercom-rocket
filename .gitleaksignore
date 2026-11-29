@@ -1,0 +1,5 @@
+# Public SQLite C API identifiers and a constant from the pinned FTS5 source.
+vendor/sqlite-fts5/source/sqlite3ext.h:generic-api-key:422
+vendor/sqlite-fts5/source/sqlite3ext.h:generic-api-key:578
+vendor/sqlite-fts5/source/sqlite3ext.h:generic-api-key:670
+vendor/sqlite-fts5/source/fts5.c:generic-api-key:18268
