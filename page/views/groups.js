@@ -11,14 +11,14 @@ export function Lists({ parts }) {
 }
 
 function ListIndex() {
-  const { me } = useApp();
+  const { me, profiles } = useApp();
   const l = useTool('lists', {}, ['lists']);
   const [edit, setEdit] = useState(null);
   const items = l.data?.items || [];
   return html`<${Head} title="Lists" right=${html`<button class="btn ghost sm" onClick=${() => setEdit({})}><${Icon} n="plus"/>New list</button>`}/>
     ${l.loading ? html`<${Loading}/>` : l.error ? html`<${Err} e=${l.error} retry=${l.reload}/>` : items.length ? items.map((x) => html`
       <a class="rowlink" key=${x.id} href=${'#/lists/' + enc(x.id)}><span class="tile"><${Icon} n="list"/></span>
-        <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${x.members.length} members${x.key !== me?.key ? ' · by ' + at(null, x.key) : ''}</div></div>
+        <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${x.members.length} members${x.key !== me?.key ? ' · by ' + at(profiles.get(x.key)?.handle, x.key) : ''}</div></div>
         ${x.published && html`<span class="badge" data-tip="Signed and shared on your channel">Published</span>`}</a>`)
       : html`<${Empty} title="No lists yet" sub="Group accounts into a timeline of their own."/>`}
     ${edit && html`<${ListEdit} list=${edit} onClose=${() => setEdit(null)}/>`}`;

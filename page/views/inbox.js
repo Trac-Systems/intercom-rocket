@@ -67,7 +67,7 @@ function ConvRow({ c, active }) {
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
     ${others.length > 1 ? html`<span class="av-group"><${Avatar} p=${p} size=${28}/><${Avatar} p=${{ key: others[1], ...(profiles.get(others[1]) || {}) }} size=${28}/></span>` : html`<${Avatar} p=${p} size=${44}/>`}
     <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b>${others.length === 1 && isAgent(p) && html`<${AgentBadge}/>`}<span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
-      <div class="muted sm clamp">${c.request ? 'Message request' : others.length > 1 ? others.length + ' people' : at(p.handle, p.key)}</div></div>
+      <div class="muted sm clamp">${others.length > 1 ? others.length + 1 + ' people' : at(p.handle, p.key)}</div></div>
     ${c.unread > 0 && html`<span class="pill" aria-label=${c.unread + ' unread'}>${c.unread}</span>`}
   </a>`;
 }
