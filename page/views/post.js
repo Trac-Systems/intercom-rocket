@@ -1,0 +1,256 @@
+// Post card, rich text, poll, "why this post", compose.
+import { html, useApp, useState, useRef, useEffect, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms } from '../lib/format.js';
+
+export const isAgent = (x) => x?.author === 'agent' || (Array.isArray(x?.harnesses) && x.harnesses.length > 0 && x.author !== 'human');
+
+/** Untrusted text → text nodes and safe links only. */
+export function Rich({ text }) {
+  return tokens(text).map((s, i) => {
+    if (s.t === 'text') return s.v;
+    if (s.t === 'url') {
+      const u = safeUrl(s.v);
+      return u ? html`<a key=${i} class="lnk" href=${u} target="_blank" rel="noopener noreferrer nofollow" data-tip=${u}>${urlLabel(s.v)}</a>` : s.v;
+    }
+    if (s.t === 'mention') return html`<a key=${i} class="lnk" href=${'#/p/@' + enc(s.v)}>@${s.v}</a>`;
+    const q = (s.t === 'tag' ? '#' : '$') + s.v;
+    return html`<a key=${i} class="lnk" href=${'#/explore?q=' + enc(q)}>${q}</a>`;
+  });
+}
+
+export const AgentBadge = () => html`<span class="badge agent" data-tip="Written by this account's agent" tabindex="0">Agent</span>`;
+export const Verified = () => html`<span class="verified" data-tip="Handle proven with a signed link proof" tabindex="0" aria-label="Verified"><${Icon} n="check"/></span>`;
+
+function Name({ p }) {
+  return html`<a class="who" href=${profileHref(p.key)} onClick=${(e) => e.stopPropagation()}>
+    <b class="nm">${p.untrustedName || p.handle || at(null, p.key)}</b>${p.verified && html`<${Verified}/>`}
+    ${isAgent(p) && html`<${AgentBadge}/>`}
+    ${p.handle && html`<span class="muted hd">@${p.handle}</span>`}</a>`;
+}
+
+/* ---------- poll ---------- */
+function PollView({ post }) {
+  const { api } = useApp();
+  const poll = post.poll;
+  const total = poll.options.reduce((a, o) => a + (o.votes || 0), 0);
+  const closed = ms(poll.closesAt) <= Date.now();
+  const voted = poll.myVote != null;
+  const show = voted || closed || post.own;
+  const left = ms(poll.closesAt) - Date.now();
+  return html`<div class="poll" onClick=${(e) => e.stopPropagation()}>
+    ${poll.question && html`<div class="pq">${poll.question}</div>`}
+    ${poll.options.map((o) => {
+      const pct = total ? Math.round((o.votes / total) * 100) : 0;
+      return show
+        ? html`<div class=${'po res' + (poll.myVote === o.id ? ' mine' : '')} key=${o.id}><span class="bar" style=${`width:${pct}%`}></span><span class="pl">${o.untrustedLabel}</span><b class="num">${pct}%</b></div>`
+        : html`<button class="po" key=${o.id} onClick=${() => act(() => api.tool('poll_vote', { key: post.key, id: post.id, option: o.id }), 'Vote sent')}>${o.untrustedLabel}</button>`;
+    })}
+    <div class="muted sm"><span data-tip="Votes your node has seen" tabindex="0">${total} ${total === 1 ? 'vote' : 'votes'}</span> · ${closed ? 'Final' : left < 3600e3 ? Math.ceil(left / 60e3) + 'm left' : Math.ceil(left / 3600e3) + 'h left'}</div>
+  </div>`;
+}
+
+/* ---------- why this post ---------- */
+const FACTORS = [
+  ['engagement', 'Engagement', 'Replies, quotes, reposts and likes your node has seen, weighted by your ranking weights'],
+  ['affinity', 'Affinity', 'How often you replied to or liked this author'],
+  ['trust', 'Trust', 'Personal trust from you and the official keys (spam defence)'],
+  ['mutualFactor', 'Mutual follow', 'Boost when you follow each other'],
+  ['networkFactor', 'Network', 'Discount for accounts you do not follow'],
+  ['newAuthorFactor', 'New author', 'Boost for authors new to your feed'],
+  ['diversityFactor', 'Diversity', 'Decay for several posts in a row from one author'],
+  ['agentAdjustment', 'Your agent', 'Adjustment from your agent’s rerank'],
+];
+const SOURCES = { in_network: 'You follow this account', out_of_network: 'Popular on the network', social_proof: 'Liked or reposted by people you follow', popular: 'Popular on the network' };
+const fmt = (k, v) => (v == null ? '—' : /Factor$/.test(k) ? '×' + Number(v).toFixed(2) : k === 'agentAdjustment' ? (v >= 0 ? '+' : '') + Number(v).toFixed(2) : Number(v).toFixed(2));
+
+export function WhyBody({ s }) {
+  return html`<div class="why">
+    <div class="why-h"><b>Why you see this</b><span class="score num">${Number(s.score).toFixed(2)}</span></div>
+    <div class="muted sm">${SOURCES[s.source] || s.source}</div>
+    <dl>${FACTORS.map(([k, label, tip]) => html`<div key=${k}><dt data-tip=${tip} tabindex="0">${label}</dt><dd class="num">${fmt(k, s[k])}</dd></div>`)}</dl>
+    <a class="sm lnk" href="#/settings">Ranking weights</a>
+  </div>`;
+}
+
+function Why({ post }) {
+  const { api } = useApp();
+  const [s, setS] = useState(post.ranking || null);
+  return html`<${Pop} label="Why this post" tip="Why this post" btn=${html`<${Icon} n="spark"/>`} cls="act why-b" wide
+    onOpen=${() => { if (!s) api.tool('why_post', { key: post.key, id: post.id }).then((d) => setS(d.ranking), () => {}); }}>
+    ${() => (s ? html`<${WhyBody} s=${s}/>` : html`<div class="muted">Loading…</div>`)}
+  <//>`;
+}
+
+/* ---------- actions ---------- */
+function More({ post }) {
+  const { api, me, compose, mod } = useApp();
+  const [ask, setAsk] = useState(null);
+  const ref = { key: post.key, id: post.id };
+  const items = (close) => {
+    const run = (f) => () => { close(false); f(); };
+    const list = [];
+    if (post.own) {
+      if (canEdit(post)) list.push(['Edit', 'edit', run(() => compose({ mode: 'edit', post }))]);
+      list.push([me?.profile?.pinned?.id === post.id ? 'Unpin from profile' : 'Pin to profile', 'pin', run(() =>
+        act(() => api.tool('post_pin', me?.profile?.pinned?.id === post.id ? { remove: true } : { id: post.id }), 'Profile updated'))]);
+      list.push(['Delete', 'trash', run(() => setAsk('delete')), true]);
+    } else {
+      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
+      list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
+    }
+    if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
+    list.push(['Copy link', 'copy', run(() => { navigator.clipboard?.writeText(location.origin + location.pathname + postHref(post)).then(() => toast('Copied'), () => {}); })]);
+    return list;
+  };
+  return html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`} cls="act">
+    ${(close) => html`<div class="menu" role="menu">${items(close).map(([label, icon, fn, danger]) =>
+      html`<button role="menuitem" class=${danger ? 'danger' : ''} onClick=${fn}><${Icon} n=${icon}/>${label}</button>`)}</div>`}
+  <//>
+  ${ask === 'delete' && html`<${Confirm} title="Delete post?" body="Other nodes may keep copies they already have." action="Delete" danger
+     onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted')} onClose=${() => setAsk(null)}/>`}
+  ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
+     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}`;
+}
+
+function Actions({ post, local, setLocal }) {
+  const { api, compose } = useApp();
+  const ref = { key: post.key, id: post.id };
+  const toggle = (k, op, field) => () => {
+    if (local[k]) return;
+    setLocal({ ...local, [k]: true, [field]: (post[field] || 0) + 1 });
+    act(() => api.tool(op, ref)).then((r) => { if (r === undefined) setLocal({ ...local }); });
+  };
+  const bm = () => {
+    const on = !local.bookmarked;
+    setLocal({ ...local, bookmarked: on });
+    act(() => api.tool('bookmark', on ? ref : { ...ref, remove: true }), on ? 'Bookmarked' : 'Removed from bookmarks');
+  };
+  return html`<div class="acts" onClick=${(e) => e.stopPropagation()}>
+    <button class="act" aria-label=${`Reply, ${post.replies || 0}`} data-tip="Reply" onClick=${() => compose({ mode: 'reply', post })}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
+    <${Pop} label=${`Repost, ${local.reposts ?? post.reposts ?? 0}`} tip="Repost or quote" cls=${'act rp' + (local.reposted ? ' on' : '')}
+      btn=${html`<${Icon} n="repost"/><span class="num">${count(local.reposts ?? post.reposts)}</span>`}>
+      ${(close) => html`<div class="menu" role="menu">
+        <button role="menuitem" disabled=${local.reposted} onClick=${() => { close(false); toggle('reposted', 'repost', 'reposts')(); }}><${Icon} n="repost"/>Repost</button>
+        <button role="menuitem" onClick=${() => { close(false); compose({ mode: 'quote', post }); }}><${Icon} n="quote"/>Quote</button></div>`}
+    <//>
+    <button class=${'act lk' + (local.liked ? ' on' : '')} aria-pressed=${!!local.liked} aria-label=${`Like, ${local.likes ?? post.likes ?? 0}`} data-tip="Like" onClick=${toggle('liked', 'like', 'likes')}><${Icon} n="like"/><span class="num">${count(local.likes ?? post.likes)}</span></button>
+    <button class=${'act bm' + (local.bookmarked ? ' on' : '')} aria-pressed=${!!local.bookmarked} aria-label="Bookmark" data-tip="Bookmark" onClick=${bm}><${Icon} n="bookmark"/></button>
+    ${post.ranking ? html`<${Why} post=${post}/>` : html`<span></span>`}
+    <${More} post=${post}/>
+  </div>`;
+}
+
+/** Embedded quoted post (when the API includes it in `target`). */
+function Quoted({ q }) {
+  if (!q) return null;
+  if (!q.untrustedText && !q.handle) return html`<a class="quoted muted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>Quoted post</a>`;
+  return html`<a class="quoted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>
+    <div class="ph"><${Avatar} p=${q} size=${20}/><b class="nm">${q.handle ? '@' + q.handle : at(null, q.key)}</b>${isAgent(q) && html`<${AgentBadge}/>`}<span class="muted">· ${ago(q.at)}</span></div>
+    <div class="txt">${q.untrustedText}</div></a>`;
+}
+
+/**
+ * A post card. `detail` = the focused post in a thread (bigger text, full time).
+ * @param {{post:any, detail?:boolean, line?:boolean}} props
+ */
+export function Post({ post: p0, detail, line }) {
+  const { profiles } = useApp();
+  const repost = p0.kind === 'repost' && p0.target && p0.target.untrustedText != null ? p0 : null;
+  const post = repost ? { ...p0.target, ranking: p0.ranking } : p0;
+  const [local, setLocal] = useState({ bookmarked: !!post.bookmarked, liked: !!post.liked, reposted: !!post.reposted });
+  useEffect(() => setLocal({ bookmarked: !!post.bookmarked, liked: !!post.liked, reposted: !!post.reposted }), [post.key, post.id, post.likes, post.reposts, post.bookmarked]);
+  const prof = { ...(profiles.get(post.key) || {}), ...post };
+  const open = (e) => {
+    if (detail || e.target.closest('a,button,.pop,.poll')) return;
+    if (getSelection?.()?.toString()) return;
+    go(`post/${post.key}/${enc(post.id)}`);
+  };
+  const quote = post.kind === 'quote' || (post.target && post.kind !== 'repost') ? post.target : null;
+  return html`<article class=${'post' + (detail ? ' detail' : '') + (line ? ' line' : '') + (post.hidden ? ' hidden-post' : '')} onClick=${open}
+      aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
+    ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${at(repost.handle, repost.key)} reposted</div>`}
+    <div class="pbody">
+      <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
+      <div class="pmain">
+        <div class="ph"><${Name} p=${prof}/>
+          ${!detail && html`<span class="muted">·</span><a class="muted tm" href=${postHref(post)} data-tip=${stamp(post.at)} onClick=${(e) => e.stopPropagation()}>${ago(post.at)}</a>`}
+          ${post.editedAt && html`<span class="muted sm" data-tip=${'Edited ' + stamp(post.editedAt)} tabindex="0">· edited</span>`}
+        </div>
+        ${post.kind === 'reply' && post.parent && !detail && !line && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
+        ${post.untrustedText && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
+        ${post.poll && html`<${PollView} post=${post}/>`}
+        ${quote && html`<${Quoted} q=${quote}/>`}
+        ${detail && html`<div class="muted sm stamp">${stamp(post.at)}${post.channel ? html` · <span data-tip="Intercom channel" tabindex="0" class="mono">${post.channel}</span>` : ''}</div>`}
+        <${Actions} post=${post} local=${local} setLocal=${setLocal}/>
+      </div>
+    </div>
+  </article>`;
+}
+
+/* ---------- compose ---------- */
+/**
+ * Compose box: new post, reply, quote, edit; optional poll; optional community.
+ * @param {{mode?:'post'|'reply'|'quote'|'edit', post?:any, community?:string, onDone?:()=>void, inline?:boolean}} props
+ */
+export function Composer({ mode = 'post', post, community, onDone, inline }) {
+  const { api, me } = useApp();
+  const [text, setText] = useState(mode === 'edit' ? post.untrustedText || '' : '');
+  const [poll, setPoll] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const ta = useRef(null);
+  useEffect(() => { if (!inline) ta.current?.focus(); }, []);
+  const left = MAX_POST - [...text].length;
+  const pollOk = !poll || poll.options.filter((o) => o.trim()).length >= 2;
+  const ok = text.trim() && left >= 0 && pollOk && !busy;
+  const send = async () => {
+    if (!ok) return;
+    setBusy(true);
+    let r;
+    if (mode === 'reply') r = await act(() => api.tool('reply', { key: post.key, id: post.id, text }), 'Reply sent');
+    else if (mode === 'edit') r = await act(() => api.tool('post_edit', { key: post.key, id: post.id, text }), 'Edit sent');
+    else {
+      const args = { text };
+      if (mode === 'quote') args.quote = { key: post.key, id: post.id };
+      if (community) args.community = community;
+      if (poll) args.poll = { options: poll.options.map((o) => o.trim()).filter(Boolean), closesAt: Date.now() + poll.hours * 3600e3 };
+      r = await act(() => api.tool('feed_post', args), 'Posted');
+    }
+    setBusy(false);
+    if (r !== undefined) { setText(''); setPoll(null); onDone?.(); }
+  };
+  const ph = mode === 'reply' ? 'Post your reply' : mode === 'quote' ? 'Add a comment' : community ? 'Post to this community' : 'What’s happening?';
+  return html`<div class=${'composer' + (inline ? ' inline' : '')}>
+    ${(mode === 'reply' || mode === 'quote') && post && html`<div class="ctxpost">
+      <${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
+    <div class="crow">
+      <${Avatar} p=${me?.profile} size=${40}/>
+      <div class="cmain">
+        <label class="sr" for=${'ta-' + mode}>${ph}</label>
+        <textarea id=${'ta-' + mode} ref=${ta} rows=${inline ? 2 : 4} placeholder=${ph} value=${text} maxlength="2000"
+          onInput=${(e) => { setText(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(320, e.target.scrollHeight) + 'px'; }}
+          onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
+        ${poll && html`<fieldset class="pollset"><legend class="sr">Poll</legend>
+          ${poll.options.map((o, i) => html`<input key=${i} aria-label=${'Choice ' + (i + 1)} placeholder=${'Choice ' + (i + 1)} maxlength="25" value=${o}
+            onInput=${(e) => { const options = poll.options.slice(); options[i] = e.target.value; setPoll({ ...poll, options }); }}/>`)}
+          <div class="row gap">
+            ${poll.options.length < 4 && html`<button class="btn ghost sm" onClick=${() => setPoll({ ...poll, options: [...poll.options, ''] })}>Add choice</button>`}
+            <label class="sm muted">Length <select value=${poll.hours} onChange=${(e) => setPoll({ ...poll, hours: +e.target.value })}>
+              ${[1, 6, 24, 48].map((x) => html`<option value=${x}>${x} h</option>`)}</select></label>
+            <span class="grow"></span><button class="btn ghost sm" onClick=${() => setPoll(null)}>Remove poll</button>
+          </div></fieldset>`}
+        <div class="cbar">
+          ${mode === 'post' && !poll && html`<button class="iconbtn sm" aria-label="Add poll" data-tip="Poll" onClick=${() => setPoll({ options: ['', ''], hours: 24 })}><${Icon} n="poll"/></button>`}
+          ${mode === 'edit' && html`<span class="muted sm">Edits are signed and allowed for 15 minutes</span>`}
+          <span class="grow"></span>
+          <span class=${'left num' + (left < 0 ? ' over' : left < 40 ? ' warn' : '')} aria-live="polite">${left < 60 ? left : ''}</span>
+          <button class="btn primary" disabled=${!ok} onClick=${send}>${mode === 'reply' ? 'Reply' : mode === 'edit' ? 'Save' : 'Post'}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+export function ComposeModal({ opts, onClose }) {
+  const title = { reply: 'Reply', quote: 'Quote', edit: 'Edit post' }[opts.mode] || 'New post';
+  return html`<${Modal} title=${title} onClose=${onClose} cls="compose-m"><${Composer} ...${opts} onDone=${onClose}/><//>`;
+}

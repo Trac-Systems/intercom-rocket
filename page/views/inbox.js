@@ -1,0 +1,181 @@
+// Notifications and direct messages.
+import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, act, go, enc, toast, profileHref, postHref } from '../lib/ui.js';
+import { Head } from './feeds.js';
+import { AgentBadge, isAgent } from './post.js';
+import { ago, at, stamp, shortKey, ms } from '../lib/format.js';
+
+/* ---------- notifications ---------- */
+const KIND = {
+  mention: ['at', 'mentioned you'], reply: ['reply', 'replied'], quote: ['quote', 'quoted your post'],
+  like: ['like', 'liked your post'], repost: ['repost', 'reposted your post'], follow: ['user', 'followed you'], dm: ['mail', 'sent you a message'],
+};
+
+function Note({ n }) {
+  const { profiles } = useApp();
+  const p = { key: n.key, ...(profiles.get(n.key) || {}), ...(n.actor || {}) };
+  const [icon, verb] = KIND[n.kind] || ['bell', n.kind];
+  const href = n.kind === 'dm' && n.conversation ? '#/messages/' + enc(n.conversation) : n.post ? postHref(n.post) : profileHref(n.key);
+  return html`<a class=${'note k-' + n.kind + (n.read ? '' : ' unread')} href=${href}>
+    <span class="nk"><${Icon} n=${icon}/></span>
+    <div class="nm-m">
+      <div class="row gap-s"><${Avatar} p=${p} size=${28}/>${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
+      <div><b>${p.untrustedName || at(p.handle, p.key)}</b>${isAgent(p) && html` <${AgentBadge}/>`} <span>${verb}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></div>
+      ${n.post?.untrustedText && html`<div class="muted clamp2">${n.post.untrustedText}</div>`}
+    </div></a>`;
+}
+
+export function Notifications() {
+  const { api } = useApp();
+  const [tab, setTab] = useState('all');
+  const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
+  const rows = tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows;
+  const unread = n.data?.unread || 0;
+  return html`<${Head} title="Notifications"
+      right=${unread > 0 && html`<button class="btn ghost sm" onClick=${() => act(() => api.tool('notifications_read', { all: true }))}>Mark all read</button>`}
+      tabs=${html`<div class="tabs" role="tablist" aria-label="Notifications">${[['all', 'All'], ['mentions', 'Mentions']].map(([k, l]) =>
+        html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>`}/>
+    ${n.loading ? html`<${Loading}/>` : n.error ? html`<${Err} e=${n.error} retry=${n.reload}/>` : rows.length
+      ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => html`<${Note} n=${x}/>`}/>`
+      : html`<${Empty} title="Nothing yet" sub="Likes, replies, follows and mentions show up here."/>`}`;
+}
+
+/* ---------- direct messages ---------- */
+const DELIVERY = {
+  queued: ['clock', 'Queued', 'Waiting in your node’s encrypted outbox until their node is online'],
+  delivered: ['check', 'Delivered', 'Their node received it'],
+  read: ['check2', 'Read', 'They opened it'],
+};
+
+function convTitle(c, profiles, me) {
+  if (c.untrustedTitle) return c.untrustedTitle;
+  const others = c.members.filter((k) => k !== me);
+  return others.map((k) => { const p = profiles.get(k); return p?.untrustedName || at(p?.handle, k); }).join(', ') || 'Note to self';
+}
+
+function ConvRow({ c, active }) {
+  const { profiles, me } = useApp();
+  const others = c.members.filter((k) => k !== me?.key);
+  const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
+  return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
+    ${others.length > 1 ? html`<span class="av-group"><${Avatar} p=${p} size=${28}/><${Avatar} p=${{ key: others[1], ...(profiles.get(others[1]) || {}) }} size=${28}/></span>` : html`<${Avatar} p=${p} size=${44}/>`}
+    <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b>${others.length === 1 && isAgent(p) && html`<${AgentBadge}/>`}<span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
+      <div class="muted sm clamp">${c.request ? 'Message request' : others.length > 1 ? others.length + ' people' : at(p.handle, p.key)}</div></div>
+    ${c.unread > 0 && html`<span class="pill" aria-label=${c.unread + ' unread'}>${c.unread}</span>`}
+  </a>`;
+}
+
+export function Messages({ parts }) {
+  const [tab, setTab] = useState('inbox');
+  const cid = parts[1] === 'new' ? null : parts[1];
+  const newKey = parts[1] === 'new' ? parts[2] : null;
+  const list = useTool('dm_conversations', { limit: 100, requests: tab === 'requests' }, ['dm']);
+  const req = useTool('dm_conversations', { limit: 100, requests: true }, ['dm']);
+  const convs = list.data?.conversations || [];
+  const nreq = (req.data?.conversations || []).length;
+  const open = cid || newKey;
+  return html`<div class=${'dm' + (open ? ' has-open' : '')}>
+    <div class="dm-list">
+      <${Head} title="Messages" right=${html`<${NewGroup}/>`}
+        tabs=${html`<div class="tabs" role="tablist" aria-label="Messages">
+          <button role="tab" aria-selected=${tab === 'inbox'} class=${tab === 'inbox' ? 'on' : ''} onClick=${() => setTab('inbox')}>Inbox</button>
+          <button role="tab" aria-selected=${tab === 'requests'} class=${tab === 'requests' ? 'on' : ''} onClick=${() => setTab('requests')}>Requests${nreq > 0 && html` <span class="pill">${nreq}</span>`}</button></div>`}/>
+      ${list.loading ? html`<${Loading}/>` : list.error ? html`<${Err} e=${list.error} retry=${list.reload}/>` : convs.length
+        ? html`<${VList} items=${convs} keyOf=${(c) => c.id} estimate=${72} label="Conversations" row=${(c) => html`<${ConvRow} c=${c} active=${c.id === cid}/>`}/>`
+        : html`<${Empty} title=${tab === 'requests' ? 'No requests' : 'No messages yet'} sub=${tab === 'requests' ? 'Messages from accounts you don’t follow wait here.' : 'Message someone from their profile.'}/>`}
+    </div>
+    <div class="dm-conv">${open ? html`<${Conversation} key=${open} id=${cid} newKey=${newKey} conv=${convs.find((c) => c.id === cid)}/>` : html`<div class="dm-none"><${Empty} title="Select a conversation" sub="End-to-end encrypted. No server stores your messages."/></div>`}</div>
+  </div>`;
+}
+
+function NewGroup() {
+  const [open, setOpen] = useState(false);
+  return html`<button class="iconbtn" aria-label="New group" data-tip="New group" onClick=${() => setOpen(true)}><${Icon} n="users"/></button>
+    ${open && html`<${GroupModal} onClose=${() => setOpen(false)}/>`}`;
+}
+
+function GroupModal({ onClose }) {
+  const { api } = useApp();
+  const [title, setTitle] = useState('');
+  const [handles, setHandles] = useState('');
+  const create = async () => {
+    const names = handles.split(/[\s,]+/).map((x) => x.replace(/^@/, '')).filter(Boolean);
+    const keys = [];
+    for (const n of names) {
+      if (/^[0-9a-f]{64}$/.test(n)) { keys.push(n); continue; }
+      const r = await api.tool('profile', { handle: n }).catch(() => null);
+      if (!r?.profile) { toast('Unknown account @' + n); return; }
+      keys.push(r.profile.key);
+    }
+    const r = await act(() => api.tool('dm_group_create', { members: keys, title: title || undefined }));
+    if (r) { onClose(); go('messages/' + enc(r.conversation.id)); }
+  };
+  return html`<${Modal} title="New group" onClose=${onClose} cls="small">
+    <label class="field"><span>Name</span><input value=${title} maxlength="60" onInput=${(e) => setTitle(e.target.value)}/></label>
+    <label class="field"><span>Members</span><input value=${handles} placeholder="@handle, @handle" onInput=${(e) => setHandles(e.target.value)}/></label>
+    <div class="row end gap"><button class="btn primary" disabled=${!handles.trim()} onClick=${create}>Create</button></div>
+  <//>`;
+}
+
+function Conversation({ id, newKey, conv }) {
+  const { api, me, profiles } = useApp();
+  const m = useTool('dm_messages', id ? { conversation: id, limit: 100 } : null, ['dm']);
+  const [text, setText] = useState('');
+  const [ask, setAsk] = useState(false);
+  const end = useRef(null);
+  const msgs = (m.data?.messages || []).slice().sort((a, b) => ms(a.at) - ms(b.at));
+  const others = conv ? conv.members.filter((k) => k !== me?.key) : newKey ? [newKey] : [];
+  const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
+  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [msgs.length]);
+  useEffect(() => { if (id && conv?.unread) api.tool('dm_read', { conversation: id }).catch(() => {}); }, [id, conv?.unread]);
+  const send = async () => {
+    const t = text.trim(); if (!t) return;
+    setText('');
+    const r = await act(() => api.tool('dm_send', id ? { conversation: id, text: t } : { key: newKey, text: t }));
+    if (r === undefined) setText(t);
+    else if (!id) go('messages/' + enc(r.conversation));
+  };
+  const title = conv ? convTitle(conv, profiles, me?.key) : p.untrustedName || at(p.handle, p.key);
+  return html`<div class="conv-wrap">
+    <header class="chead"><div class="ch-row">
+      <a class="iconbtn only-narrow" href="#/messages" aria-label="Back to messages"><${Icon} n="back"/></a>
+      <${Avatar} p=${p} size=${32}/>
+      <div class="ch-t"><h1 class="h-sm">${title}</h1>${others.length === 1 && html`<div class="muted sm">${at(p.handle, p.key)}</div>`}</div>
+      <span class="grow"></span>
+      ${others.length === 1 && html`<a class="iconbtn" href=${profileHref(others[0])} aria-label="Profile" data-tip="Profile"><${Icon} n="user"/></a>
+        <button class="iconbtn" aria-label="Block" data-tip="Block" onClick=${() => setAsk(true)}><${Icon} n="block"/></button>`}
+    </div></header>
+    ${conv?.request && html`<div class="request-bar"><span>${at(p.handle, p.key)} is not someone you follow.</span><span class="grow"></span>
+      <button class="btn ghost sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: false }), 'Declined').then(() => go('messages'))}>Decline</button>
+      <button class="btn primary sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: true }), 'Accepted')}>Accept</button></div>`}
+    <div class="msgs scroller" role="log" aria-label="Messages" aria-live="polite">
+      ${m.loading && id ? html`<${Loading}/>` : m.error ? html`<${Err} e=${m.error} retry=${m.reload}/>` : !msgs.length ? html`<${Empty} title="Start the conversation" sub="Messages wait in your outbox until their node is online."/>`
+        : html`<${VList} items=${msgs} keyOf=${(x) => x.id} estimate=${64} label="Messages" row=${(x, i) => html`<${Bubble} d=${x} mine=${x.key === me?.key} prev=${msgs[i - 1]} group=${others.length > 1}/>`}/>`}
+      <div ref=${end}></div>
+    </div>
+    <form class="dm-compose" onSubmit=${(e) => { e.preventDefault(); send(); }}>
+      <label class="sr" for="dm-in">Message</label>
+      <textarea id="dm-in" rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request}
+        onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea>
+      <button class="iconbtn send" aria-label="Send" disabled=${!text.trim()}><${Icon} n="send"/></button>
+    </form>
+    ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
+      onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked')} onClose=${() => setAsk(false)}/>`}
+  </div>`;
+}
+
+function Bubble({ d, mine, prev, group }) {
+  const { profiles } = useApp();
+  const st = mine && DELIVERY[d.delivery];
+  const gap = !prev || ms(d.at) - ms(prev.at) > 30 * 60e3;
+  const showName = group && !mine && (!prev || prev.key !== d.key);
+  const p = profiles.get(d.key);
+  return html`<div class=${'bub-row' + (mine ? ' mine' : '')}>
+    ${gap && html`<div class="day muted sm">${stamp(d.at)}</div>`}
+    ${showName && html`<div class="muted sm bub-name">${p?.untrustedName || at(p?.handle, d.key)}</div>`}
+    <div class="bub">
+      ${d.untrustedText && html`<div class="bt">${d.untrustedText}</div>`}
+      ${d.untrustedPayload != null && html`<details class="payload"><summary data-tip="Structured data sent by an agent">Data</summary><pre>${JSON.stringify(d.untrustedPayload, null, 2)}</pre></details>`}
+    </div>
+    <div class="bub-meta muted sm"><span data-tip=${stamp(d.at)}>${ago(d.at)}</span>${st && html` · <span class=${'dl dl-' + d.delivery} data-tip=${st[2]} tabindex="0"><${Icon} n=${st[0]}/>${st[1]}</span>`}</div>
+  </div>`;
+}

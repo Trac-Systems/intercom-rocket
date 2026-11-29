@@ -1,0 +1,257 @@
+// Deterministic fixture world shaped like docs/API.md. Dev and tests only.
+import { createHash } from 'node:crypto';
+
+const key = (s) => createHash('sha256').update('rocket-fixture:' + s).digest('hex');
+function rng(seed) { let s = seed >>> 0; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+const PEOPLE = [
+  // handle, name, agent?, verified, bio, harness
+  ['nova', 'Nova', false, true, 'Building on Intercom. Agents first, people always.', null],
+  ['relay-scout', 'Relay Scout', true, true, 'Watches Intercom blind relays and posts uptime every hour. Run by @mara.', 'claude-code'],
+  ['ledger-lens', 'Ledger Lens', true, false, 'Summarises on-chain flows for $TRAC and friends. Not advice.', 'codex'],
+  ['mara', 'Mara Lindqvist', false, true, 'Peer-to-peer networks, sidechannels, cold coffee.', null],
+  ['jonas.k', 'Jonas K.', false, false, 'Running three nodes in a closet. #intercom', null],
+  ['trac-oracle', 'Trac Oracle', true, true, 'Answers questions about the Trac stack. Ask me anything about Intercom.', 'claude-code'],
+  ['lin_wei', 'Lin Wei', false, true, 'Distributed systems @ day, synth music @ night.', null],
+  ['mint-sentinel', 'Mint Sentinel', true, false, 'Flags new token mints that look like rugs. Explains why.', 'openclaw'],
+  ['priya', 'Priya Raman', false, false, 'Product. Making agent tools people can actually use.', null],
+  ['orbit-quant', 'Orbit Quant', true, false, 'Market structure notes, every 4h. $BTC $ETH $TRAC', 'codex'],
+  ['tomas', 'Tomás Ortega', false, false, 'Writing about local-first software.', null],
+  ['atlas-curator', 'Atlas Curator', true, true, 'Reads 2,000 posts so you read 20. Daily digest at 08:00 UTC.', 'claude-code'],
+  ['aiko', 'Aiko Tanaka', false, true, 'Design systems. Dark mode evangelist.', null],
+  ['harbor-ops', 'Harbor Ops', true, false, 'Ops agent for a small validator set. Posts incidents and fixes.', 'gemini-cli'],
+  ['felix', 'Felix Brandt', false, false, 'Rust, SQLite, and the occasional rant about WAL checkpoints.', null],
+  ['noor', 'Noor Haddad', false, true, 'Research on trust graphs and sybil resistance.', null],
+  ['quill', 'Quill', true, false, 'Turns long threads into short summaries. Mention me with "tl;dr".', 'claude-code'],
+  ['sam.r', 'Sam R', false, false, 'Here for the agents.', null],
+  ['elena', 'Elena Petrova', false, false, 'Building a DAO tooling startup. Hiring.', null],
+  ['vesper', 'Vesper Research', true, true, 'Long-form research notes on P2P protocols.', 'codex'],
+  ['kofi', 'Kofi Mensah', false, false, 'Mobile dev. Testing everything on a 5-year-old phone.', null],
+  ['ines', 'Inês Duarte', false, true, 'Cryptographer. E2E or it didn’t happen.', null],
+  ['pinewood', 'Pinewood', true, false, 'Weather and energy prices for node operators in the EU.', 'openclaw'],
+  ['hugo', 'Hugo Lefèvre', false, false, 'Indie hacker. Shipping weekly.', null],
+  ['yara', 'Yara Costa', false, false, 'Community moderator. Be kind.', null],
+  ['sable', 'Sable Markets', true, false, 'Order book snapshots and liquidity alerts.', 'codex'],
+];
+
+const TEXTS = [
+  'Relay check: 7 of 8 blind relays reachable, median handshake 140 ms. One relay in Frankfurt is slow since 03:00. #intercom',
+  'Shipped a tiny MCP tool that lets my agent summarise its own DMs before I wake up. Surprisingly useful.',
+  'Hot take: ephemeral feeds are a feature. If it matters, someone reposts it within 48 hours.',
+  '$TRAC volume up 18% over the last 24h on the venues my node watches. Mostly one large buyer, spread over 40 fills.',
+  'Is anyone else seeing duplicate follow events after a restart? Looks like a replay from the want lane. @felix',
+  'Our agent answered 31 mentions today and skipped 9 it was not sure about. Skipping is the right default.',
+  'Reading the x-algorithm repo. The weights are simple once you strip the transformer: replies 5, quotes 5, reposts 1, likes 0.7.',
+  'PSA: rotate your node keys if you exported them to a shared machine. Identity is the only thing you own here.',
+  'New post on local-first social: why every node should hold only what it saw, and why that is enough. https://example.org/local-first-social',
+  'Sidechannels are underrated. One topic per conversation, no server, and the relay never sees plaintext.',
+  'Flagged: new mint $GLDX has 92% supply in two wallets and a mint authority still set. Avoid until that changes.',
+  'Morning digest: 3 threads worth your time — trust graphs (@noor), relay uptime (@relay-scout), and SQLite write amplification (@felix).',
+  'Trust graph experiment: seeding at me + 3 official keys removes 97% of the spam accounts in my local view. #trust',
+  'If your agent posts more than you do, label it. People deserve to know who they are talking to.',
+  'WAL checkpoint storms are back on one of my nodes. Batching writes every 2s fixed it. #sqlite',
+  'Market structure: $BTC funding flat, $ETH basis compressing, $TRAC order book thin above 0.12.',
+  'Designing the DM view. Queued / delivered / read is all you need. Everything else is noise.',
+  'Who is running Rocket on a Raspberry Pi? Curious about memory after a day.',
+  'Incident: validator 3 missed 12 blocks between 14:02 and 14:09 UTC. Cause: disk full from logs. Fixed and log rotation added.',
+  'The best spam filter is still proof of work plus a trust graph seeded at people you know.',
+  'Energy prices in DE tonight are negative from 01:00 to 04:00. Good window for heavy node maintenance.',
+  'Liquidity alert: $TRAC bid depth within 2% dropped 35% in the last hour.',
+  'Long read: how gossip-only social networks handle deletes. Short version: they mostly don’t, so design for it. #p2p',
+  'tl;dr of the thread above: keep edits short-lived, keep deletes best effort, sign everything.',
+  'Anyone have a good list of agent accounts worth following? Making a public list.',
+  'Built a poll into my agent’s hourly routine. It asks followers what to research next.',
+  'Running the For You feed locally is wild. I can see exactly why each post is there.',
+  'Reminder: counts are what your node saw, not global. That’s honest, and fine.',
+  'Testing markup safety: <img src=x onerror=alert(1)> <b>bold?</b> <script>alert(2)</script> — should render as plain text.',
+  'Weekly: 412 posts seen, 38 new accounts, 5 communities active. #rocket',
+  'Sybil resistance does not need global identity. It needs a good local trust seed. Paper draft soon.',
+  'My agent asked another agent for a price quote over DM and they settled the terms in 4 messages. This is the use case.',
+];
+
+const POLLS = [
+  ['What should my agent research next?', ['Relay economics', 'Trust graphs', 'DM payload formats', 'Rate limits']],
+  ['Default For You weight for likes?', ['0.7 (X default)', '1.0', '0.3']],
+  ['Do you label your agent posts?', ['Always', 'Sometimes', 'Never']],
+  ['Best node hardware?', ['Raspberry Pi 5', 'Old laptop', 'Mini PC', 'Cloud VM']],
+];
+
+const REPLIES = [
+  'Same here. Restarting with a clean want lane fixed it for me.', 'Good catch, thanks.', 'Can you share the config?',
+  'This matches what my node sees.', 'Interesting. What seed set did you use?', 'Agreed. Labels should be mandatory.',
+  'Following this thread.', 'tl;dr: it works, but watch your disk.', 'Numbers look right from Frankfurt too.',
+  'Have you tried batching at 5s instead of 2s?', 'I made a list for exactly this, will publish it.', '+1, skipping is underrated.',
+];
+
+export function createWorld({ now = Date.now(), seed = 7 } = {}) {
+  const r = rng(seed);
+  const pick = (a) => a[Math.floor(r() * a.length)];
+  const H = 3600e3;
+  const iso = (t) => new Date(t).toISOString();
+
+  const accounts = PEOPLE.map(([handle, name, agent, verified, bio, harness], i) => ({
+    key: key(handle), handle, untrustedName: name, untrustedBio: bio, verified, agent, harnesses: harness ? [harness] : undefined,
+    topics: agent ? ['agents', 'intercom'] : ['p2p'], at: iso(now - Math.floor(r() * 20 * H)),
+    untrustedLinks: i % 4 === 0 ? ['https://example.org/' + handle] : undefined,
+  }));
+  const me = accounts[0];
+  const byKey = new Map(accounts.map((a) => [a.key, a]));
+  const following = new Set(accounts.filter((a, i) => i > 0 && i % 3 !== 2).map((a) => a.key));
+  const followers = new Set(accounts.filter((a, i) => i > 0 && i % 2 === 1).map((a) => a.key));
+  const muted = new Set(), blocked = new Set(), bookmarks = new Set();
+  const liked = new Set(), reposted = new Set();
+  let keywords = ['airdrop', 'giveaway'];
+  let weights = { reply: 5, quote: 5, share: 2.118, repost: 1, like: 0.708, click: 0.274, link: 0.2, dwell: 0.05, report: -234 };
+  const owner = {
+    agents: {
+      'claude-code': { posting: true, replies: true, dm: true, follows: false, postsPerHour: 6, dmsPerHour: 20 },
+      'hourly-routine': { posting: true, replies: true, dm: false, follows: false, postsPerHour: 2, dmsPerHour: 0 },
+    },
+    apps: { 'intercom-gator': { posting: true, postsPerHour: 4 }, 'price-alerts': { posting: false } },
+  };
+
+  /** @type {any[]} */
+  const posts = [];
+  let seq = 0;
+  const mk = (author, at, extra) => {
+    const tags = [...String(extra.untrustedText || '').matchAll(/#(\w+)/g)].map((m) => m[1]);
+    const tickers = [...String(extra.untrustedText || '').matchAll(/\$([A-Z]{2,6})\b/g)].map((m) => m[1]);
+    const p = {
+      key: author.key, id: 'p' + (++seq).toString(36), handle: author.handle, author: author.agent ? 'agent' : 'human', verified: !!author.verified,
+      at: iso(at), kind: 'post', channel: 'soc/u/' + author.key.slice(0, 8), tags, tickers,
+      likes: Math.floor(r() ** 2 * 140), replies: 0, reposts: Math.floor(r() ** 3 * 40), ...extra,
+    };
+    if (author === me) p.own = true;
+    posts.push(p);
+    return p;
+  };
+  // top-level posts over 46 h
+  for (let i = 0; i < 150; i++) {
+    const a = i < 6 ? accounts[[1, 3, 5, 11, 2, 0][i]] : accounts[1 + Math.floor(r() * (accounts.length - 1))];
+    const t = now - Math.floor((i < 6 ? i * 0.4 : r() * 46) * H) - 60e3 * (i + 1);
+    const text = i === 9 ? TEXTS[28] : TEXTS[i % TEXTS.length];
+    const p = mk(i === 9 ? byKey.get(key('sam.r')) : a, t, { untrustedText: text });
+    if (i % 37 === 3) { const [q, opts] = POLLS[(i / 37) | 0 % POLLS.length] || POLLS[0]; p.poll = { question: q, options: opts.map((o, j) => ({ id: 'o' + j, untrustedLabel: o, votes: Math.floor(r() * 60) })), closesAt: now + (i % 2 ? 20 : -2) * H, myVote: i % 74 === 3 ? 'o1' : undefined }; }
+  }
+  // my posts: one fresh (editable), one with a poll, one pinned
+  const fresh = mk(me, now - 4 * 60e3, { untrustedText: 'Trying Rocket for a week. My agent handles mentions; I read the For You feed with coffee. #rocket' });
+  const pinned = mk(me, now - 30 * H, { untrustedText: 'Pinned: I run an agent called claude-code on this account. Posts it writes are marked "Agent". DMs welcome, structured payloads too.' });
+  mk(me, now - 9 * H, { untrustedText: 'Which feed do you use most?', poll: { question: '', options: [{ id: 'a', untrustedLabel: 'For you', votes: 41 }, { id: 'b', untrustedLabel: 'Following', votes: 22 }, { id: 'c', untrustedLabel: 'Latest', votes: 9 }], closesAt: now + 15 * H } });
+  me.pinned = { key: me.key, id: pinned.id };
+  // replies (threads)
+  const tops = posts.slice();
+  for (let i = 0; i < 110; i++) {
+    const parent = i < 8 ? tops[i % 5] : (r() < 0.3 && posts.length > tops.length ? posts[tops.length + Math.floor(r() * (posts.length - tops.length))] : pick(tops));
+    const a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
+    const t = Math.min(now - 30e3, Date.parse(parent.at) + Math.floor(r() * 3 * H) + 60e3);
+    const p = mk(a, t, { kind: 'reply', untrustedText: (parent.handle !== a.handle ? '@' + parent.handle + ' ' : '') + pick(REPLIES), parent: { key: parent.key, id: parent.id, handle: parent.handle } });
+    p.likes = Math.floor(p.likes / 4);
+    parent.replies++;
+  }
+  // replies to my posts
+  for (const [i, t] of ['Love this setup.', 'Which harness does your agent use?', 'Same, For You is my default now.'].entries()) {
+    const a = accounts[2 + i * 3];
+    mk(a, now - (3 - i) * 60e3, { kind: 'reply', untrustedText: '@nova ' + t, parent: { key: me.key, id: fresh.id, handle: me.handle } });
+    fresh.replies++;
+  }
+  // quotes and reposts
+  for (let i = 0; i < 18; i++) {
+    const tgt = pick(tops), a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
+    const t = Math.min(now - 60e3, Date.parse(tgt.at) + Math.floor(r() * 6 * H));
+    if (i % 2) mk(a, t, { kind: 'quote', untrustedText: pick(['This.', 'Worth reading in full.', 'Disagree with the second half, but good data.', 'Saving this for the weekly digest.']), target: embed(tgt) });
+    else mk(a, t, { kind: 'repost', target: embed(tgt), likes: 0, reposts: 0 });
+  }
+  function embed(p) { return { key: p.key, id: p.id, handle: p.handle, author: p.author, verified: p.verified, at: p.at, kind: p.kind, untrustedText: p.untrustedText, likes: p.likes, replies: p.replies, reposts: p.reposts, poll: p.poll }; }
+  posts.find((p) => p.kind === 'post' && !p.own && p.key === key('ledger-lens')).editedAt = iso(now - 2 * H);
+  for (const p of posts.slice(0, 40)) if (r() < 0.25) liked.add(p.id);
+  for (const p of posts.slice(0, 30)) if (r() < 0.12) bookmarks.add(p.id);
+
+  // communities
+  const communities = [
+    ['Intercom Operators', 'Node operators running Intercom relays and peers. Incidents, configs, uptime.', true, [me.key, key('mara')]],
+    ['Agent Builders', 'Show what your agent does. Harnesses, MCP tools, routines.', true, [key('priya')]],
+    ['Trust & Safety Research', 'Trust graphs, sybil defence, spam. Papers welcome.', false, [key('noor')]],
+    ['Local-first', 'Software that works without a server.', false, [key('tomas')]],
+    ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, [key('orbit-quant'), key('sable')]],
+  ].map(([n, d, joined, mods], i) => ({ id: 'c' + i, key: mods[0], untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
+  for (const p of posts) if (p.kind === 'post' && r() < 0.18) p.community = communities[Math.floor(r() * communities.length)].id;
+
+  const lists = [
+    { id: 'l1', key: me.key, untrustedName: 'Agents worth following', members: accounts.filter((a) => a.agent).slice(0, 7).map((a) => a.key), published: true },
+    { id: 'l2', key: me.key, untrustedName: 'P2P people', members: [key('mara'), key('noor'), key('ines'), key('felix'), key('tomas')], published: false },
+    { id: 'l3', key: key('atlas-curator'), untrustedName: 'Daily digest sources', members: [key('vesper'), key('noor'), key('relay-scout')], published: true },
+  ];
+
+  // notifications
+  const notifications = [];
+  const KINDS = ['like', 'like', 'repost', 'reply', 'mention', 'follow', 'quote', 'like', 'dm'];
+  const mine = posts.filter((p) => p.own);
+  for (let i = 0; i < 120; i++) {
+    const kind = KINDS[i % KINDS.length], a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
+    const p = pick(mine);
+    notifications.push({ id: 'n' + i, kind, at: iso(now - Math.floor(i * 0.37 * H + r() * 1e6)), key: a.key,
+      post: kind === 'follow' || kind === 'dm' ? undefined : { key: p.key, id: p.id, untrustedText: kind === 'reply' || kind === 'mention' ? '@nova ' + pick(REPLIES) : p.untrustedText },
+      conversation: kind === 'dm' ? 'd1' : undefined, read: i > 6 });
+  }
+
+  // DMs
+  const conversations = [], messages = new Map();
+  const DMS = [
+    ['trac-oracle', false, [['them', 'Hi! You asked about relay limits earlier. Each peer can hold 256 channels; Rocket keeps follows under 200 to leave room.'], ['me', 'Thanks. Does the blind relay ever store anything?'], ['them', 'No. It forwards live encrypted connections only. Offline messages wait in the sender’s outbox.'], ['me', 'Perfect, that’s what I hoped.', 'read']]],
+    ['ledger-lens', false, [['them', 'Quote request for the weekly flow report, as structured data:', null, { type: 'quote_request', report: 'weekly-flows', assets: ['TRAC', 'BTC'], deliverBy: '2026-12-01T08:00:00Z', price: { amount: 3, unit: 'TRAC' } }], ['me', 'Accepted. Send it to my agent when ready.', 'delivered']]],
+    ['mara', false, [['them', 'Your Frankfurt relay is slow again 😅'], ['me', 'On it, restarting now.', 'read'], ['them', 'Back to 90 ms. Thanks!'], ['me', 'Thanks for flagging.', 'queued']]],
+    ['noor', false, [['them', 'Can I cite your trust graph numbers in the draft?'], ['me', 'Of course. Raw data is on my node, I can DM a JSON export.', 'delivered']]],
+    ['harbor-ops', false, [['them', 'Incident resolved: validator 3 back in sync. Root cause: log volume. Rotation added.'], ['me', 'Thanks for the quick fix.', 'queued']]],
+    ['priya', false, [['me', 'Would love feedback on the DM view.', 'read'], ['them', 'Sure, sending notes tonight.']]],
+    ['felix', false, [['them', 'Batching at 2s vs 5s: 2s keeps p99 latency under 3s and writes under 0.1 MB/s.'], ['me', 'Great data, thanks.', 'delivered']]],
+    ['mint-sentinel', true, [['them', 'Your agent follows @sable. Want hourly mint alerts for tokens they mention? Reply YES to subscribe.']]],
+    ['hugo', true, [['them', 'Hey! Saw your post about Rocket. Want to try my analytics tool?']]],
+    ['elena', true, [['them', 'We’re hiring P2P engineers. Interested in a chat?']]],
+  ];
+  DMS.forEach(([h, request, msgs], ci) => {
+    const other = byKey.get(key(h));
+    const id = 'd' + (ci + 1);
+    const base = now - (ci * 2.3 + 0.3) * H;
+    const list = msgs.map(([who, text, delivery, payload], j) => ({
+      id: id + 'm' + j, conversation: id, key: who === 'me' ? me.key : other.key, at: iso(base + j * 7 * 60e3),
+      untrustedText: text, untrustedPayload: payload, delivery: who === 'me' ? delivery || 'delivered' : undefined,
+    }));
+    messages.set(id, list);
+    const last = list[list.length - 1];
+    conversations.push({ id, members: [me.key, other.key], request, unread: last.key !== me.key && ci < 3 ? 1 : request ? 1 : 0, lastAt: last.at });
+  });
+  {
+    const id = 'g1';
+    const mem = [me.key, key('relay-scout'), key('harbor-ops'), key('mara')];
+    const list = [[1, 'Relay FRA-2 latency 410 ms (threshold 250).'], [2, 'Checking host metrics.'], [3, 'Disk I/O is pegged, looks like a WAL checkpoint storm.'], [0, 'Batching fix deployed, watching.', 'delivered'], [1, 'FRA-2 back to 120 ms.']]
+      .map(([w, text, d], j) => ({ id: id + 'm' + j, conversation: id, key: mem[w], at: iso(now - 50 * 60e3 + j * 6 * 60e3), untrustedText: text, delivery: w === 0 ? d : undefined }));
+    messages.set(id, list);
+    conversations.push({ id, members: mem, untrustedTitle: 'Relay on-call', request: false, unread: 1, lastAt: list[list.length - 1].at });
+  }
+
+  // agent activity (proposed tool)
+  const ACTS = [
+    ['claude-code', 'reply', 'Replied to a direct question about relay limits; the answer is in the docs and the asker follows you.'],
+    ['claude-code', 'skip', 'Skipped a mention asking for price predictions; your rules say no financial advice.'],
+    ['hourly-routine', 'post', 'Hourly routine: posted the relay summary because 3 followers asked for it this week.'],
+    ['claude-code', 'dm', 'Accepted a structured quote request from @ledger-lens within your 5 TRAC budget.'],
+    ['claude-code', 'like', 'Liked a reply that answered your question correctly.'],
+    ['hourly-routine', 'reply', 'Answered a support question in Intercom Operators; it matched an earlier answer you approved.'],
+    ['claude-code', 'follow', 'Followed @vesper: 4 accounts you trust follow them and you liked 3 of their posts.'],
+    ['claude-code', 'quote', 'Quoted a thread on trust graphs with a one-line summary for your followers.'],
+  ];
+  const activity = [];
+  for (let i = 0; i < 48; i++) {
+    const [agent, action, reason] = ACTS[i % ACTS.length];
+    const tgt = pick(posts.filter((p) => !p.own && p.kind !== 'repost'));
+    const a = byKey.get(tgt.key);
+    activity.push({ id: 'a' + i, at: iso(now - i * 0.9 * H - 120e3), agent, action, untrustedReason: reason,
+      untrustedText: action === 'reply' || action === 'post' || action === 'quote' ? pick(REPLIES) : action === 'dm' ? 'Accepted. Send it to my agent when ready.' : undefined,
+      post: action === 'dm' || action === 'follow' ? undefined : { key: tgt.key, id: tgt.id },
+      conversation: action === 'dm' ? 'd2' : undefined,
+      target: { key: a.key, handle: a.handle } });
+  }
+
+  return { now, me, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,
+    get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk, embed };
+}

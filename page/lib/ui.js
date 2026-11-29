@@ -1,0 +1,301 @@
+// Shared UI kit: preact + htm (vendored, no build), data hooks, router, virtual list, popovers.
+import { h, render, createContext, Fragment } from '../vendor/preact.mjs';
+import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect } from '../vendor/hooks.mjs';
+import htm from '../vendor/htm.mjs';
+import { offsets, range, nearEnd } from './vlist.js';
+import { hue, initials, ms } from './format.js';
+
+export const html = htm.bind(h);
+export { h, render, Fragment, useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect, createContext };
+
+/* ---------- app context ---------- */
+export const Ctx = createContext(/** @type {any} */ (null));
+let rootApi = null;
+/** The API used by hooks above the context provider (the shell itself). */
+export const setApi = (a) => { rootApi = a; };
+export const useApp = () => useContext(Ctx) || { api: rootApi };
+
+/* ---------- invalidation bus (SSE areas) ---------- */
+const subs = new Set();
+export function invalidate(areas) { for (const s of subs) s(areas); }
+function useAreas(areas, fn) {
+  const key = areas.join(',');
+  useEffect(() => {
+    const s = (changed) => { if (changed.includes('*') || changed.some((a) => areas.includes(a))) fn(); };
+    subs.add(s);
+    return () => subs.delete(s);
+  }, [key, fn]);
+}
+
+/** Call a tool and keep the result fresh when one of `areas` changes. */
+export function useTool(op, args, areas = []) {
+  const { api } = useApp();
+  const argKey = JSON.stringify(args);
+  const [st, setSt] = useState({ data: null, error: null, loading: true });
+  const seq = useRef(0);
+  const load = useCallback(() => {
+    if (args === null) return;
+    const my = ++seq.current;
+    api.tool(op, args).then(
+      (data) => { if (my === seq.current) setSt({ data, error: null, loading: false }); },
+      (error) => { if (my === seq.current) setSt((s) => ({ data: s.data, error, loading: false })); },
+    );
+  }, [op, argKey]);
+  useEffect(() => { setSt({ data: null, error: null, loading: true }); load(); }, [load]);
+  useAreas(areas, load);
+  return { ...st, reload: load };
+}
+
+/**
+ * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value.
+ * Refresh keeps already loaded pages' length.
+ */
+export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at)) {
+  const { api } = useApp();
+  const argKey = JSON.stringify(args);
+  const [st, setSt] = useState({ rows: [], data: null, error: null, loading: true, done: false });
+  const ref = useRef(st); ref.current = st;
+  const seq = useRef(0);
+  const busy = useRef(false);
+  const LIMIT = args?.limit || 30;
+  const first = useCallback(() => {
+    if (args === null) return;
+    const my = ++seq.current;
+    const want = Math.min(100, Math.max(LIMIT, ref.current.rows.length));
+    api.tool(op, { ...args, limit: want }).then(
+      (data) => { if (my === seq.current) { const rows = pick(data) || []; setSt({ rows, data, error: null, loading: false, done: rows.length < want }); } },
+      (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
+    );
+  }, [op, argKey]);
+  const more = useCallback(() => {
+    const s = ref.current;
+    if (busy.current || s.done || s.loading || !s.rows.length) return;
+    busy.current = true;
+    const my = seq.current;
+    api.tool(op, { ...args, limit: LIMIT, before: cursor(s.rows[s.rows.length - 1]) }).then(
+      (data) => {
+        busy.current = false;
+        if (my !== seq.current) return;
+        const add = pick(data) || [];
+        setSt((p) => {
+          const have = new Set(p.rows.map(rowKey));
+          return { ...p, rows: p.rows.concat(add.filter((x) => !have.has(rowKey(x)))), done: add.length < LIMIT };
+        });
+      },
+      () => { busy.current = false; },
+    );
+  }, [op, argKey]);
+  useEffect(() => { setSt({ rows: [], data: null, error: null, loading: true, done: false }); first(); }, [first]);
+  useAreas(areas, first);
+  return { ...st, more, reload: first };
+}
+
+const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));
+
+/* ---------- router (hash) ---------- */
+export function parseRoute(hash) {
+  const raw = (hash || '').replace(/^#\/?/, '');
+  const [path, qs] = raw.split('?');
+  const parts = path.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
+  return { name: parts[0] || 'home', parts, query: new URLSearchParams(qs || '') };
+}
+export function useRoute() {
+  const [r, setR] = useState(() => parseRoute(location.hash));
+  useEffect(() => {
+    const on = () => setR(parseRoute(location.hash));
+    addEventListener('hashchange', on);
+    return () => removeEventListener('hashchange', on);
+  }, []);
+  return r;
+}
+export const go = (path) => { location.hash = '#/' + path.replace(/^#?\/?/, ''); };
+export const enc = encodeURIComponent;
+export const postHref = (p) => `#/post/${p.key}/${enc(p.id)}`;
+export const profileHref = (key) => `#/p/${key}`;
+
+/* ---------- icons ---------- */
+export const Icon = ({ n, cls = '' }) => html`<svg class=${'i ' + cls} aria-hidden="true"><use href=${'#i-' + n}/></svg>`;
+
+/* ---------- avatar ---------- */
+export function Avatar({ p, size = 40 }) {
+  const { api } = useApp();
+  const url = api.avatarUrl(p?.avatar);
+  const [bad, setBad] = useState(false);
+  const style = `width:${size}px;height:${size}px;--h:${hue(p?.key)}`;
+  if (url && !bad) return html`<img class="av" style=${style} src=${url} alt="" loading="lazy" onError=${() => setBad(true)}/>`;
+  return html`<span class="av av-f" style=${style + `;font-size:${Math.round(size * 0.38)}px`} aria-hidden="true">${initials(p?.untrustedName, p?.handle)}</span>`;
+}
+
+/* ---------- virtual list ---------- */
+/**
+ * Renders only visible rows of `items` inside the nearest scroll container (`.scroller`).
+ * Heights are measured with ResizeObserver and cached per row key.
+ */
+export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, label, cls = '' }) {
+  const host = useRef(/** @type {HTMLElement|null} */ (null));
+  const heights = useRef(new Map());
+  const [, force] = useState(0);
+  const [view, setView] = useState({ top: 0, height: 900 });
+  const ro = useRef(/** @type {ResizeObserver|null} */ (null));
+
+  const o = useMemo(() => offsets(items.length, (i) => heights.current.get(keyOf(items[i])) ?? estimate), [items, view, force]);
+
+  useLayoutEffect(() => {
+    const el = host.current;
+    if (!el) return;
+    // Scroll container: the nearest `.scroller` (DM pane) or the window.
+    const sc = /** @type {HTMLElement|null} */ (el.closest('.scroller'));
+    const target = sc || window;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const st = sc ? sc.scrollTop : scrollY;
+      const vh = sc ? sc.clientHeight : innerHeight;
+      const top = st - (el.getBoundingClientRect().top - (sc ? sc.getBoundingClientRect().top : 0) + st);
+      setView((v) => (Math.abs(v.top - top) < 40 && v.height === vh ? v : { top, height: vh }));
+    };
+    const on = () => { if (!raf) raf = requestAnimationFrame(measure); };
+    measure();
+    target.addEventListener('scroll', on, { passive: true });
+    addEventListener('resize', on);
+    ro.current = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const e of entries) {
+        const k = /** @type {HTMLElement} */ (e.target).dataset.k;
+        const hgt = Math.round(e.borderBoxSize?.[0]?.blockSize ?? e.target.getBoundingClientRect().height);
+        if (k != null && hgt && heights.current.get(k) !== hgt) { heights.current.set(k, hgt); changed = true; }
+      }
+      if (changed) { force((x) => x + 1); on(); }
+    });
+    return () => { target.removeEventListener('scroll', on); removeEventListener('resize', on); ro.current?.disconnect(); if (raf) cancelAnimationFrame(raf); };
+  }, []);
+
+  const r = range(o, view.top, view.height);
+  useEffect(() => { if (onEnd && items.length && nearEnd(o, view.top, view.height)) onEnd(); }, [view, items.length]);
+  useEffect(() => {
+    if (!onVisible || !items.length) return;
+    const v = range(o, view.top, view.height, 0);
+    onVisible(items.slice(v.start, v.end));
+  }, [view, items.length]);
+
+  const refRow = (el) => { if (el && ro.current) ro.current.observe(el); };
+  const out = [];
+  for (let i = r.start; i < r.end; i++) {
+    const it = items[i];
+    const k = String(keyOf(it));
+    out.push(html`<div class="vrow" role="listitem" key=${k} data-k=${k} ref=${refRow}>${row(it, i)}</div>`);
+  }
+  return html`<div class=${'vlist ' + cls} ref=${host} role="list" aria-label=${label} style=${`padding-top:${r.padTop}px;padding-bottom:${r.padBottom}px`}>${out}</div>`;
+}
+
+/* ---------- popover / menu ---------- */
+/** A button that opens an anchored popover. `children(close)` renders the content. */
+export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }) {
+  const [open, setOpen] = useState(false);
+  const b = useRef(null), p = useRef(null);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
+  const close = useCallback((refocus = true) => { setOpen(false); if (refocus) b.current?.focus(); }, []);
+  useLayoutEffect(() => {
+    if (!open || !b.current || !p.current) return;
+    const r = b.current.getBoundingClientRect(), pr = p.current.getBoundingClientRect();
+    let left = Math.min(Math.max(8, r.right - pr.width), innerWidth - pr.width - 8);
+    let top = r.bottom + 6;
+    if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
+    setPos({ top, left });
+    p.current.querySelector('button,[href],input,select,textarea,[tabindex]')?.focus();
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e) => { if (!p.current?.contains(e.target) && !b.current?.contains(e.target)) close(false); };
+    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    document.addEventListener('pointerdown', down, true);
+    document.addEventListener('keydown', key, true);
+    return () => { document.removeEventListener('pointerdown', down, true); document.removeEventListener('keydown', key, true); };
+  }, [open]);
+  return html`<${Fragment}>
+    <button type="button" class=${cls} ref=${b} aria-label=${label} data-tip=${tip} aria-haspopup="true" aria-expanded=${open}
+      onClick=${(e) => { e.stopPropagation(); setOpen(!open); if (!open) onOpen?.(); }}>${btn}</button>
+    ${open && html`<div class=${'pop' + (wide ? ' wide' : '')} ref=${p} role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
+      onClick=${(e) => e.stopPropagation()}>${children(close)}</div>`}
+  <//>`;
+}
+
+/* ---------- modal dialog (native <dialog>: focus trap + Esc) ---------- */
+export function Modal({ title, onClose, children, cls = '' }) {
+  const d = useRef(null);
+  useEffect(() => {
+    const el = d.current;
+    const prev = /** @type {HTMLElement} */ (document.activeElement);
+    el.showModal();
+    return () => { if (el.open) el.close(); prev?.focus?.(); };
+  }, []);
+  return html`<dialog class=${'modal ' + cls} ref=${d} aria-label=${title}
+    onCancel=${(e) => { e.preventDefault(); onClose(); }}
+    onClick=${(e) => { if (e.target === d.current) onClose(); }}>
+    <div class="m-head"><button class="iconbtn" aria-label="Close" onClick=${onClose}><${Icon} n="x"/></button><h2>${title}</h2></div>
+    <div class="m-body">${children}</div>
+  </dialog>`;
+}
+
+/** Confirm inside the page (the hub iframe allows no window.confirm). */
+export function Confirm({ title, body, action, danger, onYes, onClose }) {
+  return html`<${Modal} title=${title} onClose=${onClose} cls="small">
+    ${body && html`<p class="muted">${body}</p>`}
+    <div class="row end gap"><button class="btn ghost" onClick=${onClose}>Cancel</button>
+    <button class=${'btn ' + (danger ? 'danger' : 'primary')} onClick=${() => { onYes(); onClose(); }}>${action}</button></div>
+  <//>`;
+}
+
+/* ---------- tooltip (one floating element; reads data-tip) ---------- */
+export function installTips() {
+  const tip = document.createElement('div');
+  tip.className = 'tip'; tip.setAttribute('role', 'tooltip'); tip.id = 'tip';
+  document.body.appendChild(tip);
+  let cur = null;
+  const show = (el) => {
+    const text = el.getAttribute('data-tip');
+    if (!text) return;
+    cur = el; tip.textContent = text; tip.classList.add('on');
+    el.setAttribute('aria-describedby', 'tip');
+    const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    let top = r.top - t.height - 8;
+    if (top < 6) top = r.bottom + 8;
+    const left = Math.min(Math.max(6, r.left + r.width / 2 - t.width / 2), innerWidth - t.width - 6);
+    tip.style.top = top + 'px'; tip.style.left = left + 'px';
+  };
+  const hide = () => { if (cur) cur.removeAttribute('aria-describedby'); cur = null; tip.classList.remove('on'); };
+  document.addEventListener('pointerover', (e) => { const el = /** @type {HTMLElement} */ (e.target).closest?.('[data-tip]'); if (el && el !== cur) show(el); else if (!el) hide(); });
+  document.addEventListener('focusin', (e) => { const el = /** @type {HTMLElement} */ (e.target).closest?.('[data-tip]'); if (el) show(el); else hide(); });
+  document.addEventListener('focusout', hide);
+  document.addEventListener('scroll', hide, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+}
+
+/* ---------- toast ---------- */
+let toastFn = (_m) => {};
+export const toast = (m) => toastFn(m);
+export function Toasts() {
+  const [m, setM] = useState(null);
+  useEffect(() => { let t; toastFn = (x) => { setM(x); clearTimeout(t); t = setTimeout(() => setM(null), 3200); }; }, []);
+  return html`<div class=${'toast' + (m ? ' on' : '')} role="status" aria-live="polite">${m || ''}</div>`;
+}
+
+/** Run an action; toast the API error message on failure. */
+export async function act(fn, ok) {
+  try { const r = await fn(); if (ok) toast(ok); return r; } catch (e) { toast(errText(e)); return undefined; }
+}
+export function errText(e) {
+  if (!e) return '';
+  if (e.code === 'rate_limited') return 'Slow down: rate limit reached';
+  if (e.code === 'forbidden') return 'Not allowed by your settings';
+  if (e.code === 'unreachable') return 'Your node is not reachable';
+  return e.message || 'Something went wrong';
+}
+
+/* ---------- small pieces ---------- */
+export const Empty = ({ title, sub }) => html`<div class="empty"><b>${title}</b>${sub && html`<span>${sub}</span>`}</div>`;
+export const Loading = () => html`<div class="loading" aria-busy="true" aria-label="Loading"><span></span><span></span><span></span></div>`;
+export const Err = ({ e, retry }) => html`<div class="empty"><b>${errText(e)}</b>${retry && html`<button class="btn ghost sm" onClick=${retry}>Retry</button>`}</div>`;
+export function Switch({ on, label, onChange, disabled }) {
+  return html`<button type="button" role="switch" class="switch" aria-checked=${!!on} aria-label=${label} disabled=${disabled} onClick=${() => onChange(!on)}><span></span></button>`;
+}

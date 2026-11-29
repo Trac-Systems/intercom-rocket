@@ -1,0 +1,253 @@
+#!/usr/bin/env node
+// Fixture server for the Rocket page: serves page/ and a fake /api/v1 shaped like docs/API.md.
+// Dev and tests only. Usage: node dev/server.mjs [--port 59950] [--live]
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { extname, join, normalize, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createWorld } from './fixtures.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
+const PUBLIC = /^\/(index\.html|app\.js|styles\.css|theme-boot\.js|(lib|views|vendor|assets)\/[\w./-]+)$/;
+
+export function startServer({ port = 59950, live = false, now } = {}) {
+  const w = createWorld({ now });
+  const tickets = new Set(), sessions = new Set(), streams = new Set();
+  let revision = 1;
+  const change = (...areas) => { revision++; for (const s of streams) s.write(`id: ${revision}\nevent: change\ndata: ${JSON.stringify({ areas, revision })}\n\n`); };
+  const newTicket = () => { const t = randomBytes(16).toString('hex'); tickets.add(t); return t; };
+
+  /* ---------- helpers ---------- */
+  const E = (status, code, message) => Object.assign(new Error(message), { status, code });
+  const ms = (x) => Date.parse(x);
+  const lim = (a) => Math.max(1, Math.min(100, a.limit || 20));
+  const page = (rows, a, at = (x) => x.at) => rows.filter((x) => !a.before || ms(at(x)) < a.before).slice(0, lim(a));
+  const prof = (k) => {
+    const a = w.byKey.get(k);
+    if (!a) return { key: k, unknown: true };
+    const { agent, ...p } = a;
+    return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k) };
+  };
+  const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
+  const deco = (p) => ({ ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.id) });
+  const byTime = (a, b) => ms(b.at) - ms(a.at);
+  const find = (k, id) => w.posts.find((p) => p.key === k && p.id === id);
+  function score(p, i, seen) {
+    const inNet = w.following.has(p.key);
+    const eng = (p.replies * w.weights.reply + p.reposts * w.weights.repost + p.likes * w.weights.like) / 40;
+    const affinity = inNet ? 0.6 + ((p.key.charCodeAt(3) % 10) / 25) : 0.15;
+    const trust = inNet ? 0.9 : 0.45 + (p.key.charCodeAt(5) % 10) / 40;
+    const mutualFactor = inNet && w.followers.has(p.key) ? 1.5 : 1;
+    const networkFactor = inNet ? 1 : 0.75;
+    const newAuthorFactor = p.key.charCodeAt(1) % 7 === 0 ? 1.2 : 1;
+    const n = seen.get(p.key) || 0; seen.set(p.key, n + 1);
+    const diversityFactor = Math.max(0.25, 0.5 ** n);
+    const age = (w.now - ms(p.at)) / 3600e3;
+    const agentAdjustment = p.tickers?.length && p.author === 'agent' ? -0.1 : 0;
+    const s = (eng + 1) * affinity * trust * mutualFactor * networkFactor * newAuthorFactor * diversityFactor * Math.exp(-age / 30) + agentAdjustment;
+    const source = inNet ? 'in_network' : i % 3 === 0 ? 'social_proof' : 'out_of_network';
+    return { score: +s.toFixed(3), source, engagement: +eng.toFixed(2), affinity: +affinity.toFixed(2), trust: +trust.toFixed(2), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment };
+  }
+
+  /* ---------- tools ---------- */
+  const T = {
+    feed_read(a) {
+      const scope = a.scope || 'following';
+      let rows = w.posts.filter(visible);
+      if (scope === 'thread') {
+        const focus = find(a.key, a.id);
+        if (!focus) throw E(404, 'not_found', 'Post not found');
+        const chain = []; let cur = focus;
+        while (cur?.parent) { cur = find(cur.parent.key, cur.parent.id); if (cur) chain.unshift(cur); }
+        const desc = []; const walk = (p) => { for (const c of w.posts.filter((x) => x.parent?.id === p.id && visible(x)).sort((x, y) => ms(x.at) - ms(y.at))) { desc.push(c); walk(c); } };
+        walk(focus);
+        return { notice: '', posts: [...chain, focus, ...desc].slice(0, Math.max(lim(a), chain.length + 1)).map(deco) };
+      }
+      if (scope === 'directory') return { notice: '', accounts: w.accounts.map((x) => prof(x.key)) };
+      if (scope === 'for_you') {
+        const seen = new Map();
+        const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key).sort(byTime);
+        const ranked = cand.map((p, i) => ({ ...p, ranking: score(p, i, seen) })).sort((x, y) => y.ranking.score - x.ranking.score);
+        return { notice: '', posts: ranked.slice(0, lim(a)).map(deco) };
+      }
+      if (scope === 'following') rows = rows.filter((p) => (w.following.has(p.key) || p.key === w.me.key) && p.kind !== 'reply');
+      else if (scope === 'latest') rows = rows.filter((p) => p.kind !== 'reply');
+      else if (scope === 'profile') rows = rows.filter((p) => p.key === a.key);
+      else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
+      else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
+      else if (scope === 'community') rows = rows.filter((p) => p.community === a.id);
+      else if (scope === 'official') rows = rows.filter((p) => p.verified && p.author === 'agent');
+      return { notice: '', posts: page(rows.sort(byTime), a).map(deco) };
+    },
+    feed_post(a) {
+      if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
+      const extra = { untrustedText: a.text, community: a.community };
+      if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.kind = 'quote'; extra.target = w.embed(t); } }
+      if (a.poll) extra.poll = { question: '', options: a.poll.options.map((o, i) => ({ id: 'o' + i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
+      w.now = Date.now();
+      const p = w.mk(w.me, Date.now(), extra); p.likes = 0; p.reposts = 0;
+      change('feed', 'profiles');
+      return { sent: true, post: { key: p.key, id: p.id } };
+    },
+    reply(a) {
+      const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found');
+      const p = w.mk(w.me, Date.now(), { kind: 'reply', untrustedText: a.text, parent: { key: t.key, id: t.id, handle: t.handle } }); p.likes = 0; p.reposts = 0;
+      t.replies++; change('feed');
+      return { sent: true, post: { key: p.key, id: p.id } };
+    },
+    like(a) { const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found'); if (!w.liked.has(t.id)) { w.liked.add(t.id); t.likes++; } change('feed'); return { sent: true }; },
+    repost(a) { const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found'); if (!w.reposted.has(t.id)) { w.reposted.add(t.id); t.reposts++; } change('feed'); return { sent: true }; },
+    post_edit(a) {
+      const t = find(a.key, a.id); if (!t || !t.own) throw E(403, 'forbidden', 'Only your own posts');
+      if (Date.now() - ms(t.at) > 15 * 60e3) throw E(409, 'conflict', 'The 15-minute edit window has passed');
+      t.untrustedText = a.text; t.editedAt = new Date().toISOString(); change('feed');
+      return { sent: true, post: { key: t.key, id: t.id } };
+    },
+    post_delete(a) { const t = find(a.key, a.id); if (!t || !t.own) throw E(403, 'forbidden', 'Only your own posts'); t.deleted = true; change('feed', 'profiles'); return { sent: true }; },
+    post_pin(a) { w.me.pinned = a.remove ? null : { key: w.me.key, id: a.id }; change('profiles'); return { pinned: w.me.pinned }; },
+    poll_vote(a) { const t = find(a.key, a.id); if (!t?.poll) throw E(404, 'not_found', 'Poll not found'); const o = t.poll.options.find((x) => x.id === a.option); if (!o) throw E(400, 'invalid_argument', 'Unknown option'); if (t.poll.myVote == null) { o.votes++; t.poll.myVote = o.id; } change('feed'); return { sent: true }; },
+    why_post(a) { const r = T.feed_read({ scope: 'for_you', limit: 100 }).posts.find((p) => p.key === a.key && p.id === a.id); if (!r) throw E(404, 'not_found', 'Not in your For You view'); return { ranking: r.ranking }; },
+    feed_seen(a) { return { marked: (a.posts || []).length }; },
+    feed_rerank(a) { return { saved: (a.posts || []).length }; },
+    ranking_settings(a) { if (a.weights) { w.weights = { ...w.weights, ...a.weights }; change('settings', 'feed'); } return { weights: w.weights, trustSeeds: [w.me.key] }; },
+    profile(a) {
+      if (a.set) {
+        const s = a.set;
+        if (s.name != null) w.me.untrustedName = s.name;
+        if (s.bio != null) w.me.untrustedBio = s.bio;
+        if (s.handle) w.me.handle = s.handle;
+        if (s.links) w.me.untrustedLinks = s.links;
+        if (s.topics) w.me.topics = s.topics;
+        change('profiles');
+        return { sent: true, card: prof(w.me.key), topics: w.me.topics };
+      }
+      const k = a.key || (a.handle ? w.accounts.find((x) => x.handle === a.handle)?.key : w.me.key);
+      if (!k || !w.byKey.has(k)) throw E(404, 'not_found', 'Account not found');
+      return { notice: '', profile: prof(k), you: w.me.key };
+    },
+    directory(a) { const q = (a.q || '').toLowerCase(); return { notice: '', accounts: w.accounts.filter((x) => !q || x.handle.includes(q) || x.untrustedName.toLowerCase().includes(q)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
+    follow(a) { const had = w.following.has(a.key); if (a.unfollow) w.following.delete(a.key); else w.following.add(a.key); change('profiles', 'feed', 'directory'); return { following: !a.unfollow, changed: had === !!a.unfollow }; },
+    mute(a) { if (a.unmute) w.muted.delete(a.key); else w.muted.add(a.key); change('profiles', 'feed'); return { muted: !a.unmute, changed: true }; },
+    block(a) { if (a.unblock) w.blocked.delete(a.key); else { w.blocked.add(a.key); w.following.delete(a.key); } change('profiles', 'feed', 'dm'); return { blocked: !a.unblock, changed: true }; },
+    keyword_mutes(a) { if (a.add) w.keywords = [...new Set([...w.keywords, ...a.add])]; if (a.remove) w.keywords = w.keywords.filter((k) => !a.remove.includes(k)); if (a.add || a.remove) change('settings', 'feed'); return { keywords: w.keywords }; },
+    search(a) {
+      const q = String(a.q || '').toLowerCase().trim(); if (!q) throw E(400, 'invalid_argument', 'q is required');
+      const term = q.replace(/^[#$@]/, '');
+      const posts = a.kind === 'people' ? [] : w.posts.filter(visible).filter((p) => p.kind !== 'repost' && (p.untrustedText || '').toLowerCase().includes(q.startsWith('$') || q.startsWith('#') ? q : term)).sort(byTime).slice(0, lim(a)).map(deco);
+      const accounts = a.kind === 'posts' ? [] : w.accounts.filter((x) => x.handle.includes(term) || x.untrustedName.toLowerCase().includes(term) || x.untrustedBio.toLowerCase().includes(term)).slice(0, lim(a)).map((x) => prof(x.key));
+      return { notice: '', posts, accounts };
+    },
+    trending(a) {
+      const c = new Map();
+      for (const p of w.posts) { for (const t of p.tags || []) c.set('tag:' + t, (c.get('tag:' + t) || 0) + 1 + p.likes / 50); for (const t of p.tickers || []) c.set('ticker:' + t, (c.get('ticker:' + t) || 0) + 1 + p.likes / 50); }
+      return { items: [...c].sort((x, y) => y[1] - x[1]).slice(0, lim(a)).map(([k, n]) => { const [kind, value] = k.split(':'); return { kind, value, count: Math.round(n * 7) }; }) };
+    },
+    who_to_follow(a) { return { notice: '', accounts: w.accounts.filter((x) => x.key !== w.me.key && !w.following.has(x.key) && !w.blocked.has(x.key)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
+    notifications(a) { const rows = w.notifications.filter((n) => !w.blocked.has(n.key) && (!a.unread || !n.read)); return { items: page(rows, a), unread: w.notifications.filter((n) => !n.read).length }; },
+    notifications_read(a) { let m = 0; for (const n of w.notifications) if (!n.read && (a.all || a.ids?.includes(n.id))) { n.read = true; m++; } change('notifications'); return { marked: m, unread: w.notifications.filter((n) => !n.read).length }; },
+    bookmarks(a) { return { notice: '', posts: page(w.posts.filter((p) => w.bookmarks.has(p.id) && !p.deleted).sort(byTime), a).map(deco) }; },
+    bookmark(a) { if (a.remove) w.bookmarks.delete(a.id); else w.bookmarks.add(a.id); change('bookmarks'); return { bookmarked: !a.remove }; },
+    dm_conversations(a) {
+      const all = w.conversations.filter((c) => !c.members.some((k) => w.blocked.has(k)));
+      const rows = all.filter((c) => !!c.request === !!a.requests).sort((x, y) => ms(y.lastAt) - ms(x.lastAt)).slice(0, lim(a));
+      return { notice: '', conversations: rows, unread: all.filter((c) => !c.request).reduce((n, c) => n + c.unread, 0) };
+    },
+    dm_messages(a) { const m = w.messages.get(a.conversation); if (!m) throw E(404, 'not_found', 'Conversation not found'); return { notice: '', messages: page(m.slice().sort(byTime), a) }; },
+    dm_send(a) {
+      let c = a.conversation && w.conversations.find((x) => x.id === a.conversation);
+      if (!c && a.key) c = w.conversations.find((x) => x.members.length === 2 && x.members.includes(a.key));
+      if (!c) { if (!a.key) throw E(400, 'invalid_argument', 'key or conversation required'); c = { id: 'd' + (w.conversations.length + 1), members: [w.me.key, a.key], request: false, unread: 0, lastAt: '' }; w.conversations.push(c); w.messages.set(c.id, []); }
+      if (c.request) throw E(409, 'conflict', 'Accept the request first');
+      const at = new Date().toISOString();
+      const online = !c.members.some((k) => k.charCodeAt(0) % 3 === 0 && k !== w.me.key);
+      const d = { id: c.id + 'm' + w.messages.get(c.id).length, conversation: c.id, key: w.me.key, at, untrustedText: a.text, untrustedPayload: a.payload, delivery: online ? 'delivered' : 'queued' };
+      w.messages.get(c.id).push(d); c.lastAt = at; change('dm');
+      return { conversation: c.id, id: d.id, delivery: d.delivery };
+    },
+    dm_group_create(a) { const c = { id: 'g' + (w.conversations.length + 1), members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() }; w.conversations.push(c); w.messages.set(c.id, []); change('dm'); return { conversation: c }; },
+    dm_request(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (!c) throw E(404, 'not_found', 'Conversation not found'); if (a.accept) c.request = false; else w.conversations.splice(w.conversations.indexOf(c), 1); change('dm'); return { request: a.accept ? 'accepted' : 'declined' }; },
+    dm_read(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (c) c.unread = 0; change('dm'); return { marked: 1 }; },
+    lists(a) { return { notice: '', items: w.lists.filter((l) => (a.key ? l.key === a.key && l.published : true)).slice(0, lim(a)) }; },
+    list_set(a) {
+      let l = a.id && w.lists.find((x) => x.id === a.id);
+      if (a.remove) { if (l) w.lists.splice(w.lists.indexOf(l), 1); change('lists'); return { list: null }; }
+      if (!l) { l = { id: 'l' + (w.lists.length + 10), key: w.me.key, untrustedName: a.name || 'List', members: [], published: false }; w.lists.push(l); }
+      if (a.name != null) l.untrustedName = a.name; if (a.members) l.members = a.members; if (a.publish != null) l.published = !!a.publish;
+      change('lists'); return { list: l };
+    },
+    communities(a) { return { notice: '', items: w.communities.slice(0, lim(a)) }; },
+    community_create(a) { const c = { id: 'c' + (w.communities.length + 10), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true }; w.communities.push(c); change('communities'); return { community: c }; },
+    community_join(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
+    community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
+    node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },
+    owner_settings(a) {
+      if (a.set) { for (const kind of ['agents', 'apps']) for (const [n, r] of Object.entries(a.set[kind] || {})) w.owner[kind][n] = { ...w.owner[kind][n], ...r }; change('settings'); }
+      return w.owner;
+    },
+    // Proposed (not yet in docs/API.md): what the local agents did, with their stated reason.
+    agent_activity(a) { return { notice: '', items: page(w.activity, a) }; },
+  };
+
+  /* ---------- http ---------- */
+  const json = (res, status, body, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(body)); };
+  const cookie = (req) => /(?:^|;\s*)rocket_session=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
+  const body = (req) => new Promise((ok, bad) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 256e3) bad(E(413, 'too_large', 'Body too large')); }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { bad(E(400, 'invalid_argument', 'Invalid JSON')); } }); });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    try {
+      if (p === '/dev/ticket') return json(res, 200, { ticket: newTicket() });
+      if (p.startsWith('/api/v1/')) {
+        if (p === '/api/v1/session' && req.method === 'POST') {
+          const b = await body(req);
+          if (!tickets.delete(b.ticket)) throw E(401, 'unauthorized', 'Ticket is invalid or used');
+          const s = randomBytes(16).toString('hex'); sessions.add(s);
+          return json(res, 200, { ok: true, data: { expiresAt: Date.now() + 12 * 3600e3 } }, { 'set-cookie': `rocket_session=${s}; HttpOnly; SameSite=Strict; Path=/` });
+        }
+        if (!sessions.has(cookie(req))) throw E(401, 'unauthorized', 'Not signed in');
+        if (p === '/api/v1/session/end') { sessions.delete(cookie(req)); return json(res, 200, { ok: true, data: {} }, { 'set-cookie': 'rocket_session=; Max-Age=0; Path=/' }); }
+        if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
+        if (p === '/api/v1/events') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+          res.write(': hello\n\n'); streams.add(res);
+          const hb = setInterval(() => res.write(': hb\n\n'), 15000);
+          req.on('close', () => { clearInterval(hb); streams.delete(res); });
+          return;
+        }
+        const m = /^\/api\/v1\/tools\/([a-z_]+)$/.exec(p);
+        if (m && req.method === 'POST') {
+          if (!(req.headers['content-type'] || '').includes('application/json')) throw E(415, 'unsupported_media_type', 'JSON only');
+          const fn = T[m[1]]; if (!fn) throw E(404, 'not_found', 'Unknown tool');
+          const data = fn(await body(req));
+          return json(res, 200, { ok: true, data: structuredClone(data) });
+        }
+        throw E(404, 'not_found', 'Unknown route');
+      }
+      const file = p === '/' ? '/index.html' : normalize(p);
+      if (!PUBLIC.test(file) || file.includes('..')) { res.writeHead(404); return res.end('not found'); }
+      const data = await readFile(join(ROOT, file));
+      res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+      res.end(data);
+    } catch (e) {
+      if (e.code === 'ENOENT') { res.writeHead(404); return res.end('not found'); }
+      json(res, e.status || 500, { ok: false, error: { code: e.status ? e.code : 'internal', message: e.message } });
+    }
+  });
+
+  let timer = null;
+  if (live) timer = setInterval(() => { const a = w.accounts[1 + Math.floor(Math.random() * (w.accounts.length - 1))]; w.mk(a, Date.now(), { untrustedText: 'Live fixture post ' + new Date().toLocaleTimeString() + ' #rocket' }); change('feed'); }, 20000);
+
+  return new Promise((ok) => server.listen(port, '127.0.0.1', () => ok({
+    port: server.address().port, world: w, newTicket, change,
+    close: () => { clearInterval(timer); for (const s of streams) s.end(); server.closeAllConnections?.(); return new Promise((r) => server.close(r)); },
+  })));
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
+  const s = await startServer({ port: +arg('--port', 59950), live: process.argv.includes('--live') });
+  console.log(`Rocket fixture: http://127.0.0.1:${s.port}/#ticket=${s.newTicket()}`);
+}
