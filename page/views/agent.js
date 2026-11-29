@@ -1,5 +1,5 @@
 // Agent activity and settings (owner controls, feed tuning, profile, display).
-import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Loading, Err, Empty, Switch, act, toast, enc, postHref } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Loading, Err, Empty, Switch, act, enc, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { Rich } from './post.js';
 import { ago, stamp, at } from '../lib/format.js';

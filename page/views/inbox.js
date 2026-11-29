@@ -2,7 +2,7 @@
 import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, act, go, enc, toast, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { AgentBadge, isAgent, nameOf } from './post.js';
-import { ago, at, stamp, shortKey, ms } from '../lib/format.js';
+import { ago, at, stamp, ms } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
 /* ---------- notifications ---------- */
