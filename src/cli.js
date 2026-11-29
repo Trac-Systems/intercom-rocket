@@ -1,0 +1,163 @@
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve, win32 } from 'node:path';
+import { parseArgs } from 'node:util';
+import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
+import { importIdentity } from '../packages/social-addon/src/identity.js';
+import { serveMcp } from '../packages/social-addon/src/mcp.js';
+import { startRocket } from './rocket.js';
+import { client } from './client.js';
+import { serve } from './server.js';
+import { metadata } from './tools.js';
+import { UNTRUSTED, key } from './shared.js';
+
+const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const help = `rocket start [--data DIR] [--port PORT]
+rocket stop | status | open | mcp | verify | version
+rocket key import --file GATOR_EXPORT [--replace]
+rocket access grant|revoke agent|app NAME
+rocket mcp --agent NAME | --app NAME | --owner
+rocket open --json --for agent-hub`;
+
+function port(value) {
+  if (value === undefined) return;
+  const parsed = Number(value);
+  if (!/^\d{1,5}$/u.test(value) || parsed < 0 || parsed > 65535) throw new Error('Invalid port');
+  return parsed;
+}
+
+export async function openBrowser(url) {
+  if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/#ticket=[a-zA-Z0-9_-]{43}$/u.test(url)) {
+    throw new Error('Invalid dashboard URL');
+  }
+  const windows = process.platform === 'win32';
+  const [file, ...args] = windows
+    ? [win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'), '/d', '/v:off', '/c', 'start', '""', '"' + url + '"']
+    : process.platform === 'darwin' ? ['/usr/bin/open', url] : ['xdg-open', url];
+  await new Promise((done, fail) => {
+    const child = spawn(file, args, windows ? { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true } :
+      { stdio: 'ignore', detached: true });
+    child.once('error', fail);
+    if (windows) child.once('exit', code => code === 0 ? done() : fail(new Error('Could not open the browser')));
+    else child.once('spawn', () => { child.unref(); done(); });
+  });
+}
+
+function commonOptions() {
+  return Object.fromEntries([
+    ...['data','port','swarm-port','agent','app','for','file','profile'].map(name => [name, { type: 'string' }]),
+    ...['bootstrap','blind-relay'].map(name => [name, { type: 'string', multiple: true }]),
+    ...['help','json','owner','replace','blind-relay-serve','no-proofs'].map(name => [name, { type: 'boolean' }]),
+  ]);
+}
+
+export async function main(argv) {
+  const { positionals: [command, ...rest], values } = parseArgs({ args: argv, allowPositionals: true, options: commonOptions() });
+  if (!command || values.help) {
+    console.log(help);
+    return;
+  }
+  const dataDir = resolve(values.data ?? process.env.ROCKET_DATA ?? join(homedir(), '.intercom-rocket'));
+  const output = value => console.log(JSON.stringify(value));
+  switch (command) {
+    case 'start': {
+      const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
+      const blindRelays = values['blind-relay']?.flatMap(item => item.split(','));
+      if (blindRelays?.some(item => !key(item))) throw new Error('Invalid blind relay public key');
+      const httpPort = port(values.port);
+      const swarmPort = port(values['swarm-port']);
+      const addon = await startRocket({ dataDir, bootstrap, profile: values.profile, swarmPort,
+        ...(values['no-proofs'] || bootstrap !== undefined ? { proofs: false } : {}),
+        blindRelayServe: values['blind-relay-serve'], blindRelays,
+        ...(process.env.ROCKET_IDENTITY_LOCK_DIR && { identityLock: { dir: resolve(process.env.ROCKET_IDENTITY_LOCK_DIR) } }),
+      });
+      let http;
+      let closePromise;
+      const close = () => closePromise ??= (async () => {
+        await http?.close();
+        await addon.close();
+        process.off('SIGINT', close);
+        process.off('SIGTERM', close);
+      })();
+      process.once('SIGINT', close);
+      process.once('SIGTERM', close);
+      try {
+        http = await serve(addon.extension, { port: httpPort, dataDir, stop: close });
+      } catch (error) {
+        await close();
+        throw error;
+      }
+      output({ ...addon.extension.status(), port: http.port });
+      return;
+    }
+    case 'status':
+    case 'health': {
+      try { output(await client(dataDir)('GET', 'status')); }
+      catch { output({ running: false }); if (command === 'health') process.exitCode = 1; }
+      return;
+    }
+    case 'stop': {
+      output(await client(dataDir, { kind: 'stop' })('POST', 'stop', {}));
+      return;
+    }
+    case 'open': {
+      if (values.json ? values.for !== 'agent-hub' : values.for !== undefined) {
+        throw new Error('Use open --json --for agent-hub for the AgentHub dashboard');
+      }
+      const ticket = await client(dataDir, { kind: 'owner' })('POST', 'ticket', {});
+      if (values.json) output(ticket);
+      else {
+        await openBrowser(ticket.url);
+        console.log('Opened Rocket in your browser.');
+      }
+      return;
+    }
+    case 'mcp': {
+      if (values.for !== undefined && (values.for !== 'agent-hub' || values.owner || values.agent || values.app)) {
+        throw new Error('AgentHub MCP uses the default agent credential');
+      }
+      if ([values.owner, values.agent, values.app].filter(Boolean).length > 1) throw new Error('Choose one MCP credential');
+      const caller = values.owner ? { kind: 'owner' } : values.app ? { kind: 'app', id: values.app } :
+        { kind: 'agent', id: values.agent ?? 'default' };
+      const request = client(dataDir, caller);
+      const tools = metadata.filter(tool => tool.name !== 'owner_settings' || caller.kind === 'owner').map(tool => ({
+        ...tool,
+        name: values.for === 'agent-hub' ? tool.name : 'rocket_' + tool.name,
+        async call(args) {
+          try { return { value: { ok: true, data: await request('POST', 'tools/' + tool.name, args) } }; }
+          catch (error) { return { value: { ok: false, error: { code: error.code ?? 'unavailable', message: error.message } }, isError: true }; }
+        },
+      }));
+      await serveMcp({ tools, info: { name: 'intercom-rocket', version }, instructions: UNTRUSTED });
+      return;
+    }
+    case 'access': {
+      if (rest.length !== 3 || !['grant','revoke'].includes(rest[0])) throw new Error('Use rocket access grant|revoke agent|app NAME');
+      const [action, kind, id] = rest;
+      output(await client(dataDir, { kind: 'owner' })('POST', 'access', { kind, id, revoke: action === 'revoke' }));
+      return;
+    }
+    case 'key': {
+      if (rest.join(' ') !== 'import' || !values.file) throw new Error('Use rocket key import --file GATOR_EXPORT');
+      const { imported, publicKey, card, replaced } = await importIdentity({
+        dataDir, file: resolve(values.file), rootKey: ROOT_KEY, replace: values.replace,
+      });
+      output({ imported, publicKey, card, ...(replaced && { replaced }) });
+      return;
+    }
+    case 'verify': {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+      const db = new DatabaseSync(':memory:');
+      try { db.exec('CREATE VIRTUAL TABLE supported USING fts5(text)'); } finally { db.close(); }
+      const manifest = JSON.parse(readFileSync(new URL('../agenthub.json', import.meta.url), 'utf8'));
+      if (manifest.spec !== 1 || manifest.id !== 'intercom-rocket' || manifest.version !== version || manifest.toolPrefix !== 'rocket') {
+        throw new Error('Inconsistent runtime manifest');
+      }
+      output({ verified: true, version });
+      return;
+    }
+    case 'version': output({ version }); return;
+    default: throw new Error(help);
+  }
+}
