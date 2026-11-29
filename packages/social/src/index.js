@@ -67,13 +67,16 @@ export class Social extends EventEmitter {
   #elsewhere = null;
   #answer;
   #onFirstPeer;
+  #pending = [];
+  #flushTimer;
 
   /**
    * @param {{transport:Transport, db:Store|Database, rootKey:string, product?:string|string[], dataDir:string,
    * clock?:(()=>number)|{now:()=>number}, limits?:Limits, useRootMutes?:boolean,
    * proofs?:false|{resolveTxt?:typeof import('node:dns/promises').resolveTxt|null, fetch?:typeof fetch}}} options
    */
-  constructor({ transport, db, rootKey, product = 'gator', dataDir, clock = Date.now, limits = {}, useRootMutes, proofs = {} }) {
+  constructor({ transport, db, rootKey, product = 'gator', dataDir, clock = Date.now, limits = {}, useRootMutes, proofs = {},
+    batchMs = 0, legacyFiles = true, coalesceReceipts = false }) {
     super();
     keyCheck(rootKey);
     keyCheck(transport.publicKey);
@@ -83,6 +86,7 @@ export class Social extends EventEmitter {
     this.rootKey = rootKey;
     this.dataDir = dataDir;
     this.now = typeof clock.now === 'function' ? () => clock.now() : clock;
+    this.legacyFiles = legacyFiles;
     const profile = limits.profile ?? db.profile ?? 'normal';
     if (!Object.hasOwn(FOLLOW_CAP, profile)) throw new TypeError('Unknown machine profile');
     this.followCap = FOLLOW_CAP[profile];
@@ -100,7 +104,7 @@ export class Social extends EventEmitter {
       if (!Object.hasOwn(BOUNDS.rates, name)) throw new TypeError('Unknown rate');
       integer(value, 1, BOUNDS.rates[name][2], 'local rate');
     }
-    this.#store = new FeedStore(db, this.publicKey, this.limits, rootKey, this.now);
+    this.#store = new FeedStore(db, this.publicKey, this.limits, rootKey, this.now, coalesceReceipts);
     this.#proofs = new CardProofs(this.#store, proofs === false ? { resolveTxt: null } : proofs, this.now);
     this.#settings = settingsFor(this.#store.state('net'));
     if (useRootMutes !== undefined) this.setUseRootMutes(useRootMutes);
@@ -109,7 +113,13 @@ export class Social extends EventEmitter {
     const products = Array.isArray(product) ? product : [product];
     if (products.some(p => !PRODUCTS.includes(p))) throw new TypeError('Unknown product');
     this.#fixed = ['soc/official', this.#own, this.#inbox, 'soc/dir', 'soc/all', ...products.flatMap(p => ['soc/p/' + p, 'soc/pr/' + p])];
-    this.#onMessage = (channel, envelope) => this.#receive(channel, envelope);
+    this.#onMessage = (channel, envelope) => {
+      if (!this.#joined.has(channel)) return;
+      if (!batchMs || envelope.from === this.publicKey || channel === 'soc/official') return this.#receive(channel, envelope);
+      this.#pending.push([channel, envelope]);
+      if (this.#pending.length >= 128) return this.#flush();
+      this.#flushTimer ??= setTimeout(() => this.#flush(), batchMs).unref();
+    };
     transport.on('message', this.#onMessage);
     this.ready = this.#enqueue(async () => {
       try {
@@ -146,6 +156,19 @@ export class Social extends EventEmitter {
   #warn(err) {
     this.lastError = err;
     this.emit('warning', err);
+  }
+  #flush() {
+    clearTimeout(this.#flushTimer);
+    this.#flushTimer = undefined;
+    const batch = this.#pending.splice(0);
+    if (!batch.length) return;
+    try {
+      this.#store.transaction(() => {
+        for (const [channel, envelope] of batch) this.#receive(channel, envelope, true);
+      });
+    } catch (error) {
+      this.#warn(error);
+    }
   }
   #enqueue(fn) {
     if (this.#closed) return Promise.reject(new Error('Social is closed'));
@@ -190,7 +213,7 @@ export class Social extends EventEmitter {
     if (this.#settings.seq >= 0) await this.transport.setRelayTtl?.(this.#settings.relayTtl);
     if (this.#settings.seq >= 0 && this.#settings.relays) this.transport.setRelays?.(this.#settings.relays);
   }
-  #receive(channel, envelope) {
+  #receive(channel, envelope, batched = false) {
     if (this.#closed || !this.#joined.has(channel) ||
         this.#joined.get(channel) !== JSON.stringify(policyFor(channel, this.rootKey, this.#settings)) ||
         (this.#transient.has(channel) && envelope?.from !== this.publicKey) ||
@@ -223,14 +246,19 @@ export class Social extends EventEmitter {
       seen.set(key, now);
       if (seen.size > PUBLIC_SEEN_CAP) seen.delete(seen.keys().next().value);
     }
-    const result = this.#store.transaction(() => {
+    if (envelope.message.t === 'share' && envelope.from !== e.from && !this.#store.hidden(envelope.from)) {
+      this.emit('public-share', { from: envelope.from, key: e.from, id: e.id, ts: now });
+    }
+    const record = () => {
       if (envelope.message.t === 'share' && envelope.from === this.publicKey && e.from === this.publicKey) {
         this.#store.saveShare(envelope, now);
       }
       return this.#store.receive(e, now, this.#rates(), lane(channel));
-    });
+    };
+    const result = batched ? record() : this.#store.transaction(record);
     if (result?.settingsChanged) {
       this.#settings = settingsFor(e.message);
+      this.emit('network-settings');
       this.#enqueue(() => this.#sync()).catch(err => this.#warn(err));
     }
     if (result?.proofKey) this.#proofs.check(result.proofKey, { followedOnly: true }).catch(err => this.#warn(err));
@@ -238,6 +266,7 @@ export class Social extends EventEmitter {
       // Another harness of this identity may have changed the card; consumers keep their copy current.
       this.emit('own-card', { card: this.card(this.publicKey), topics: this.topics(this.publicKey), sent: this.#sending > 0 });
     }
+    if (result) this.emit('activity', { envelope: e, ...result });
     if (!result?.ref) return;
     const row = this.#store.sql('SELECT * FROM posts WHERE key=? AND id=?').get(result.ref.key, result.ref.id);
     if (!row) return; // The inbound lane can be smaller than one post.
@@ -246,7 +275,7 @@ export class Social extends EventEmitter {
       if (this.#sending && e.message.t === 'post') this.#enqueue(() => this.#share(e)).catch(err => this.#warn(err));
       this.#enqueue(() => this.#fanout(e, result.mentioned)).catch(err => this.#warn(err));
     }
-    const post = this.#store.present(row);
+    const post = this.#store.present(row, batched ? this.#store.writer : undefined);
     this.emit('post', post);
     if (e.message.t === 'notice') this.emit('notice', post);
     if (result.mention) this.emit('mention', post);
@@ -387,6 +416,26 @@ export class Social extends EventEmitter {
   async post(text, opts = {}) {
     return this.#publish(() => this.#send(this.#own, { ...opts, t: 'post', v: 1, text }));
   }
+  /** Return the admitted local reference from the normal signed post/reply path. */
+  async postReference(text, { parent, quote } = {}) {
+    return this.#publish(async () => {
+      let ref;
+      const type = parent ? 'reply' : 'post';
+      const added = event => {
+        if (event.envelope.from === this.publicKey && event.envelope.message.t === type) ref = event.ref;
+      };
+      this.on('activity', added);
+      try {
+        const message = parent
+          ? { t: type, v: 1, text, parent: this.#reference(parent) }
+          : { t: type, v: 1, text, ...(quote && { quote }) };
+        const sent = await this.#send(this.#own, message);
+        return { sent, post: ref };
+      } finally {
+        this.off('activity', added);
+      }
+    });
+  }
   /** @param {PostRef|string} parent @param {string} text */
   async reply(parent, text) {
     return this.#publish(() => this.#send(this.#own, { t: 'reply', v: 1, parent: this.#reference(parent), text }));
@@ -489,6 +538,11 @@ export class Social extends EventEmitter {
     return avatarRoom(card ?? {}, this.#own, topics, Math.min(this.#settings.caps.owner, this.#settings.caps.directory));
   }
   directory(options) { return this.#store.directory(options); }
+  postByReference({ key, id }) {
+    const row = this.#store.visibleEnvelope({ key, id });
+    if (!row) return null;
+    return this.#store.present(row);
+  }
   counts(id) { return this.#store.counts(id); }
   networkSettings() { return structuredClone(this.#settings); }
 
@@ -516,13 +570,14 @@ export class Social extends EventEmitter {
           }
         }
       } finally {
-        await writeFiles(this.#store, join(this.dataDir, 'agent'));
+        if (this.legacyFiles) await writeFiles(this.#store, join(this.dataDir, 'agent'));
       }
     });
   }
   /** Release social subscriptions. The owning harness closes its shared db and transport. */
   close() {
     if (!this.#closing) {
+      this.#flush();
       this.#closed = true;
       if (this.#onFirstPeer) this.transport.off('peer', this.#onFirstPeer);
       clearTimeout(this.#answer?.timer);

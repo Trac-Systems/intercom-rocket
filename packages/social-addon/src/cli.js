@@ -70,9 +70,9 @@ function bootstrapList(value) {
 }
 
 /** @param {string[]} argv @param {{env?:NodeJS.ProcessEnv, stdout?:NodeJS.WritableStream, stderr?:NodeJS.WritableStream,
- *   stdin?:NodeJS.ReadableStream, signals?:boolean}} [io] */
+ *   stdin?:NodeJS.ReadableStream, signals?:boolean, controlPort?:number}} [io] */
 export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr,
-  stdin = process.stdin, signals = true } = {}) {
+  stdin = process.stdin, signals = true, controlPort } = {}) {
   const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
   const print = value => stdout.write((typeof value === 'string' ? value : JSON.stringify(value, null, 2)) + '\n');
   if (values.version) return print(VERSION), 0;
@@ -159,6 +159,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
   const stopped = Promise.withResolvers();
   const addon = await startAddon({
     dataDir, product, agentPosting: values['agent-posting'] === true, profile: values.profile, log,
+    controlPort: controlPort ?? (env.GATOR_SOCIAL_PORT === undefined ? undefined : Number(env.GATOR_SOCIAL_PORT)),
     // Same proof checks as gator: DNS TXT and public GitHub gists (rate limited, see @gator/social proofs.js).
     proofs: { fetch: globalThis.fetch }, identityLock: { dir: identityLockDir(env) },
     bridge: values.bridge ? { url: values.bridge, tokenFile: values['token-file'] } : undefined,

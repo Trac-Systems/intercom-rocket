@@ -38,7 +38,7 @@ function budgetFor(message) {
 
 /** Synchronous SQLite operations on the node's single social identity. */
 export class FeedStore {
-  constructor(db, key, limits, rootKey, now) {
+  constructor(db, key, limits, rootKey, now, coalesceReceipts = false) {
     this.runTransaction = db.transaction?.bind(db);
     this.reader = db.reader ?? db;
     this.writer = db.writer ?? db;
@@ -47,6 +47,7 @@ export class FeedStore {
     this.key = key;
     this.rootKey = rootKey;
     this.limits = limits;
+    this.coalesceReceipts = coalesceReceipts;
     this.retention = new SocialRetention(this);
     this.statements = new Map();
   }
@@ -178,7 +179,8 @@ export class FeedStore {
     this.trimDirectory();
   }
   refreshAnnounce(e, now) {
-    this.sql('UPDATE directory SET last_seen=?1 WHERE key=?2 AND id=?3 AND last_seen<?1').run(now, e.from, e.id);
+    this.sql('UPDATE directory SET last_seen=?1 WHERE key=?2 AND id=?3 AND last_seen<?4')
+      .run(now, e.from, e.id, now - (this.coalesceReceipts ? 60_000 : 0));
   }
   trimDirectory() {
     const excess = this.sql('SELECT count(*) AS n FROM directory').get().n - this.limits.directoryCap;
@@ -189,7 +191,7 @@ export class FeedStore {
     }
   }
   visibleEnvelope(ref) {
-    return this.sql(`SELECT envelope FROM ${visiblePosts} WHERE key=? AND id=?`).get(ref.key, ref.id);
+    return this.sql(`SELECT * FROM ${visiblePosts} WHERE key=? AND id=?`).get(ref.key, ref.id);
   }
   recentPublicPosts(since) {
     return this.sql(`SELECT key,id,envelope FROM ${visiblePosts} WHERE t='post' AND channel='soc/u/' || key
@@ -256,6 +258,13 @@ export class FeedStore {
     if (['revoke', 'mutes', 'net'].includes(e.message.t)) lane = 'control';
     // Anyone can rewrap even our own signed posts. Public receipts share one inbound budget.
     if (e.from === this.key && lane !== 'public') return this.record(e, now, rates, lane);
+    if (this.coalesceReceipts) {
+      const known = this.sql('SELECT first_at FROM social_seen WHERE key=? AND id=?').get(e.from, e.id);
+      if (known?.first_at > now - DAY) {
+        if (e.message.t === 'announce') this.refreshAnnounce(e, now);
+        return;
+      }
+    }
     const receipt = this.retention.admit(lane, now);
     if (!receipt) return;
     // A protected card may grow when the lane already contains only retained cards.
@@ -310,8 +319,11 @@ export class FeedStore {
     const { t, v, ...card } = m;
     if (t === 'card') this.upsertCard(e.from, card, ts, e.id, lane, now);
     if (t === 'announce') this.announce(e, now);
-    if (t === 'like') this.sql('INSERT OR IGNORE INTO likes(key,target_key,target_id,ts,inbound_lane,received_at) VALUES(?,?,?,?,?,?)')
-      .run(e.from, m.target.key, m.target.id, ts, lane, now);
+    if (t === 'like') {
+      const inserted = this.sql('INSERT OR IGNORE INTO likes(key,target_key,target_id,ts,inbound_lane,received_at) VALUES(?,?,?,?,?,?)')
+        .run(e.from, m.target.key, m.target.id, ts, lane, now);
+      if (!inserted.changes) return;
+    }
     if (e.from === this.key) {
       for (const ref of [m.target, m.quote, m.parent]) if (ref) this.rememberContact(ref.key);
     }
@@ -333,7 +345,7 @@ export class FeedStore {
       return { ref: { key: e.from, id }, mention: mentioned.has(this.key), mentioned };
     }
     this.outbox(e, now);
-    if (card.proofs || m.card?.proofs) return { proofKey: e.from };
+    return card.proofs || m.card?.proofs ? { proofKey: e.from } : {};
   }
   outbox(e, now) {
     if (e.from !== this.key) return;
@@ -365,14 +377,14 @@ export class FeedStore {
       .all(input, input, input);
     return references.length === 1 ? { key: references[0].key, id: input } : null;
   }
-  counts(input) {
+  counts(input, conn = this.reader) {
     const ref = this.ref(input);
     if (!ref || this.hidden(ref.key)) return { likes: 0, replies: 0, reposts: 0 };
     const params = [ref.key, ref.id];
     return {
-      likes: this.sql('SELECT count(*) n FROM likes WHERE target_key=? AND target_id=? AND key NOT IN social_hidden', this.reader).get(...params).n,
-      replies: this.sql(`SELECT count(*) n FROM ${visiblePosts} WHERE parent_key=? AND parent_id=?`, this.reader).get(...params).n,
-      reposts: this.sql(`SELECT count(*) n FROM ${visiblePosts} WHERE t='repost' AND target_key=? AND target_id=?`, this.reader).get(...params).n,
+      likes: this.sql('SELECT count(*) n FROM likes WHERE target_key=? AND target_id=? AND key NOT IN social_hidden', conn).get(...params).n,
+      replies: this.sql(`SELECT count(*) n FROM ${visiblePosts} WHERE parent_key=? AND parent_id=?`, conn).get(...params).n,
+      reposts: this.sql(`SELECT count(*) n FROM ${visiblePosts} WHERE t='repost' AND target_key=? AND target_id=?`, conn).get(...params).n,
     };
   }
   /** The stored signed card as published, including an inline avatar. */
@@ -389,20 +401,20 @@ export class FeedStore {
     }
     return null;
   }
-  profile(key) {
-    const p = this.sql('SELECT card,verified,proof_checked,ts,avatar FROM profiles WHERE key=?', this.reader).get(key);
+  profile(key, conn = this.reader) {
+    const p = this.sql('SELECT card,verified,proof_checked,ts,avatar FROM profiles WHERE key=?', conn).get(key);
     if (!p) return null;
     const proofStatus = JSON.parse(p.verified);
     // Readers get the avatar's SHA-256; the image itself comes from avatar(hash).
     const { avatar, ...card } = JSON.parse(p.card);
     return { ...card, ...(p.avatar && { avatar: p.avatar }), key, ts: p.ts, proofStatus, proofChecked: p.proof_checked,
       verified: Object.values(proofStatus).some(Boolean),
-      following: !!this.sql('SELECT 1 FROM (SELECT key FROM follows ORDER BY rowid LIMIT ?) WHERE key=?', this.reader)
+      following: !!this.sql('SELECT 1 FROM (SELECT key FROM follows ORDER BY rowid LIMIT ?) WHERE key=?', conn)
         .get(this.limits.followCap, key), muted: this.hidden(key) };
   }
-  present(row) {
+  present(row, conn = this.reader) {
     const m = JSON.parse(row.envelope).message;
-    const profile = this.profile(row.key);
+    const profile = this.profile(row.key, conn);
     const { tags, tickers } = extractText(row.text);
     const symbols = new Map(tickers.map(t => [t.sym, t]));
     for (const t of m.tickers ?? []) symbols.set(t.sym, t);
@@ -410,7 +422,7 @@ export class FeedStore {
       author: profile?.name ?? profile?.handle ?? row.key, handle: profile?.handle ?? null,
       verified: profile?.verified || row.channel === 'soc/official' || row.channel.startsWith('soc/p/'),
       tags: [...new Set([...tags, ...(m.tags ?? [])])], tickers: [...symbols.values()],
-      copies: row.copies, arrival: row.arrival, ...this.counts({ key: row.key, id: row.id }) };
+      copies: row.copies, arrival: row.arrival, ...this.counts({ key: row.key, id: row.id }, conn) };
   }
   directory({ q = '', before = Number.MAX_SAFE_INTEGER, limit = 50 } = {}) {
     if (typeof q !== 'string') throw new TypeError('Invalid directory query');

@@ -9,7 +9,7 @@ import { startControl, TOKEN_FILES } from './control.js';
 import { acquireLock, createDataDir, readConfig, readPrivate, writeConfig } from './files.js';
 import { createTools, profileEditor } from './tools.js';
 
-export const PRODUCTS = ['dex', 'reset', 'dmw', 'gator'];
+export const PRODUCTS = ['dex', 'reset', 'dmw', 'gator', 'rocket'];
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 
@@ -42,7 +42,7 @@ export function checkBridgeUrl(url) {
  */
 export async function startAddon({ dataDir, product = 'gator', transport, bridge, bootstrap, rootKey = ROOT_KEY,
   agentPosting = false, profile, clock, proofs = {}, control = true, lock = true, identityLock, log = () => {},
-  onBridgeLost = () => {} }) {
+  onBridgeLost = () => {}, blindRelay, swarmPort, controlPort, batchMs, extraMigrations = [], extend, identityWallet, limits }) {
   if (typeof dataDir !== 'string' || !dataDir) throw new TypeError('Expected a data directory');
   if (!PRODUCTS.includes(product)) throw new TypeError('--product must be one of ' + PRODUCTS.join(', '));
   if (transport && bridge) throw new TypeError('Pass a transport or a bridge, not both');
@@ -56,6 +56,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
   try {
     if (lock) cleanup.push(acquireLock(dataDir));
     let mode = 'custom';
+    let wallet = identityWallet;
     if (!transport && bridge) {
       mode = 'bridge';
       const url = checkBridgeUrl(bridge.url);
@@ -71,23 +72,25 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       if (!await transport.ready) throw new Error('Bridge connection failed (host down, wrong URL or wrong token)');
     } else if (!transport) {
       mode = 'standalone';
-      const wallet = await loadOrCreateKey(dataDir);
+      wallet ??= await loadOrCreateKey(dataDir);
       if (identityLock !== false) {
         cleanup.push(lockIdentity(wallet.publicKey.toString('hex'),
           { dir: identityLock?.dir ?? identityLockDir(), harness: 'gator-social (' + product + ')', dataDir }));
       }
       // The Windows seen store checks the directory and lock identities before reclaiming a stale writer.
       if (lock && process.platform !== 'win32') rmSync(join(dataDir, 'seen', '.writer.lock'), { recursive: true, force: true });
-      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey });
+      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, blindRelay, port: swarmPort });
       cleanup.push(() => transport.close());
     }
     if (mode === 'custom' && identityLock) {
       cleanup.push(lockIdentity(transport.publicKey, { dir: identityLock.dir ?? identityLockDir(), harness: 'gator-social (' + product + ')', dataDir }));
     }
     const ownEcho = mode !== 'bridge';
-    const store = openStore({ file: join(dataDir, 'social.db'), profile, migrations });
+    const store = openStore({ file: join(dataDir, 'social.db'), profile, migrations: [...migrations, ...extraMigrations],
+      ...(product === 'rocket' && { pageBytes: 2048 }) });
     cleanup.push(() => store.close());
-    const social = new Social({ transport, db: store, rootKey, product, dataDir, clock, proofs });
+    const social = new Social({ transport, db: store, rootKey, product: product === 'rocket' ? ['gator', 'dex', 'reset', 'dmw'] : product,
+      dataDir, clock, proofs, batchMs, limits, legacyFiles: product !== 'rocket', coalesceReceipts: product === 'rocket' });
     social.on('warning', error => log('warn', error.message));
     cleanup.push(() => social.close());
     if (mode === 'bridge') cleanup.push(() => transport.stopReconnecting());
@@ -137,7 +140,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       timer.unref();
       cleanup.push(() => clearInterval(timer));
     }
-    await social.writeAgentFiles();
+    if (product !== 'rocket') await social.writeAgentFiles();
 
     const tools = createTools({ social, product, agentPosting, ownEcho, saveCard, editProfile });
     const status = () => {
@@ -155,10 +158,11 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
         }),
       };
     };
+    const extension = await extend?.({ social, store, transport, wallet, tools, status, onClose: step => cleanup.push(step) });
     let controlInfo = null;
     if (control) {
       const server = await startControl({
-        dataDir, tools, status,
+        dataDir, tools, status, port: controlPort,
         owner: {
           // {patch, topics?}: merged into the identity's newest card (omitted fields and topics keep).
           // {card, topics?}: the whole card (older clients); only other harnesses' tags are kept.
@@ -183,7 +187,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
         for (const file of Object.values(TOKEN_FILES)) rmSync(join(dataDir, file), { force: true });
       });
     }
-    return { social, transport, store, tools, mode, publicKey: social.publicKey, control: controlInfo, status, close };
+    return { social, transport, store, tools, mode, publicKey: social.publicKey, control: controlInfo, status, close, extension };
   } catch (error) {
     await close();
     throw error;

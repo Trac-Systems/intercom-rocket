@@ -26,6 +26,7 @@ export function policyFor(channel, { rootKey = ROOT_KEY } = {}) {
   // Rare, long-lived messages carry more work: 16 bits, the vendored Intercom maximum.
   if (channel === 'soc/dir') return open(4096, 16);
   if (channel === 'soc/all') return open(4096, 12);
+  if (channel === 'soc/x') return open(4096, 12);
   if (channel === 'gator/new') return open(8192, 16);
   if (channel === 'gator/pools/1') return open(8192, 10);
   if (channel === 'gator/meta') return open(8192, 10);
@@ -36,6 +37,7 @@ export function policyFor(channel, { rootKey = ROOT_KEY } = {}) {
     if (kind === 'pr' && product.test(id)) return open(2048, 12);
     if (kind === 'u' && keyHex.test(id)) return owner(id, 4096);
     if (kind === 'r' && keyHex.test(id)) return open(2048, 12);
+    if ((kind === 'd' || kind === 'c') && keyHex.test(id)) return open(4096, 12);
   }
   if (space === 'soc' || space === 'gator') throw new RangeError('Unknown application channel');
   return { verifySignature: true, maxReceiveBytes: MAX_FRAME_BYTES };

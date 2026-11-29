@@ -16,25 +16,32 @@ function transactions(writer) {
       throw new TypeError('Expected a synchronous transaction callback');
     }
     const savepoint = 'gator_tx_' + stack.length;
-    const parent = stack.at(-1), undo = [];
+    const parent = stack.at(-1), frame = { undo: [], after: [] };
     const nested = !!parent;
     writer.exec(nested ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
-    stack.push(undo);
+    stack.push(frame);
+    let result;
     try {
-      const result = fn(writer);
+      result = fn(writer);
       if (typeof result?.then === 'function') throw new TypeError('Transaction returned a promise');
       writer.exec(nested ? 'RELEASE ' + savepoint : 'COMMIT');
-      if (parent) for (const restore of undo) parent.push(restore);
-      return result;
     } catch (error) {
       try { writer.exec(nested ? 'ROLLBACK TO ' + savepoint + '; RELEASE ' + savepoint : 'ROLLBACK'); }
-      finally { for (let i = undo.length - 1; i >= 0; i--) undo[i](); }
+      finally { for (let i = frame.undo.length - 1; i >= 0; i--) frame.undo[i](); }
       throw error;
     } finally {
       stack.pop();
     }
+    if (parent) {
+      parent.undo.push(...frame.undo);
+      parent.after.push(...frame.after);
+    } else {
+      for (const complete of frame.after) complete();
+    }
+    return result;
   }
-  return { transaction, inTransaction: () => stack.length !== 0, onRollback: fn => stack.at(-1)?.push(fn) };
+  return { transaction, inTransaction: () => stack.length !== 0, onRollback: fn => stack.at(-1)?.undo.push(fn),
+    onCommit: fn => { if (stack.length) stack.at(-1).after.push(fn); else fn(); } };
 }
 
 /** @typedef {{id: string, up: (db: DatabaseSync) => void}} Migration */
@@ -75,7 +82,7 @@ export function retirePriceIndexes(db) {
 
 /** @param {{file: string, profile?: string, migrations?: Migration[]}} options
  *  @param {Migration[]} storeMigrations */
-export function openDatabase({ file, profile, migrations = [], segmented = false }, storeMigrations) {
+export function openDatabase({ file, profile, migrations = [], segmented = false, pageBytes }, storeMigrations) {
   if (typeof file !== 'string' || !file) throw new TypeError('Expected a database filename');
   // Private SQLite memory databases cannot share WAL snapshots across connections.
   const temporary = file === ':memory:' ? mkdtempSync(join(tmpdir(), 'gator-store-')) : null;
@@ -100,6 +107,10 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // Profile-only commands do not load SQLite. On open, Node owns its warning stream.
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     writer = new DatabaseSync(file);
+    if (pageBytes !== undefined) {
+      if (![1024, 2048, 4096].includes(pageBytes)) throw new TypeError('Invalid database page size');
+      writer.exec('PRAGMA page_size = ' + pageBytes);
+    }
     writer.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL');
     const { journal_mode } = writer.prepare('PRAGMA journal_mode = WAL').get();
     if (journal_mode !== 'wal') throw new Error('SQLite WAL mode is required');
@@ -109,7 +120,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
     const checkpointPages = Math.floor((walLimit - 32) / (pageSize + 24));
     writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};
-      PRAGMA cache_size = -16384`);
+      PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY`);
     const tx = transactions(writer);
     // Apply the shared schema first. Packages supply dependent migrations in declaration order.
     migrate(writer, tx.transaction, [...storeMigrations, ...migrations]);
@@ -117,7 +128,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // still opens the main database read-only, including with query_only off.
     reader = segmented ? new DatabaseSync(pathToFileURL(file).href + '?mode=ro') :
       new DatabaseSync(file, { readOnly: true });
-    reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON');
+    reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON');
     return { writer, reader, profile, limits, ...tx, file, fileBytes: () => statSync(file).size, close };
   } catch (error) {
     close();

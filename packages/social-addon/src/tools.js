@@ -63,8 +63,13 @@ export function check(schema, value, path = 'arguments') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return path + ' must be an object';
     for (const name of schema.required ?? []) if (value[name] === undefined) return path + '.' + name + ' is required';
     for (const [name, item] of Object.entries(value)) {
-      const sub = schema.properties?.[name];
+      const sub = (Object.hasOwn(schema.properties ?? {}, name) && schema.properties[name]) ||
+        (typeof schema.additionalProperties === 'object' && schema.additionalProperties);
       if (!sub) { if (schema.additionalProperties === false) return path + '.' + name + ' is not allowed'; continue; }
+      if (schema.propertyNames) {
+        const problem = check(schema.propertyNames, name, path + ' property');
+        if (problem) return problem;
+      }
       if (item === undefined) continue;
       const problem = check(sub, item, path + '.' + name);
       if (problem) return problem;
@@ -73,12 +78,17 @@ export function check(schema, value, path = 'arguments') {
   }
   if (schema.type === 'array') {
     if (!Array.isArray(value) || value.length > (schema.maxItems ?? Infinity)) return path + ' must be a list of at most ' + schema.maxItems;
+    if (value.length < (schema.minItems ?? 0)) return path + ' must have at least ' + schema.minItems + ' items';
     for (const [i, item] of value.entries()) { const problem = check(schema.items, item, `${path}[${i}]`); if (problem) return problem; }
     return null;
   }
   if (schema.type === 'boolean') return typeof value === 'boolean' ? null : path + ' must be true or false';
   if (schema.type === 'integer') {
     return Number.isSafeInteger(value) && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity) ?
+      null : path + ' is out of range';
+  }
+  if (schema.type === 'number') {
+    return Number.isFinite(value) && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity) ?
       null : path + ' is out of range';
   }
   if (schema.type === 'string') {
@@ -93,12 +103,13 @@ export function check(schema, value, path = 'arguments') {
 }
 
 const iso = ts => new Date(ts).toISOString();
-function post(row, own) {
+export function post(row, own) {
   const out = { id: row.id, key: row.key, handle: row.handle, author: row.author, verified: !!row.verified,
     at: iso(row.ts), kind: row.kind, channel: row.channel };
   if (row.text) out.untrustedText = row.text;
   if (row.parent) out.parent = row.parent;
   if (row.target) out.target = row.target;
+  if (row.quote) out.target = row.quote;
   if (row.t === 'repost' && row.original?.message?.text) out.untrustedOriginalText = row.original.message.text;
   if (row.tags?.length) out.tags = row.tags;
   if (row.tickers?.length) out.tickers = row.tickers.map(t => t.sym);
@@ -106,7 +117,7 @@ function post(row, own) {
   if (row.key === own) out.own = true;
   return out;
 }
-function account(row) {
+export function account(row) {
   if (!row) return null;
   const out = { key: row.key, handle: row.handle, verified: !!row.verified, harnesses: row.harnesses ?? [] };
   if (row.name) out.untrustedName = row.name;

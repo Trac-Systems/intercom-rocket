@@ -15,7 +15,7 @@ export class SwarmTransport extends SidechannelTransport {
    * bootstrap?: Array<string | {host: string, port: number}>, relayTtl?: number,
    * maxChannels?: number, rootKey?: string, blindRelay?: object|null}} options */
   constructor({ dataDir, wallet, bootstrap, seenDir = join(dataDir, 'seen'), relayTtl, maxChannels, rootKey,
-    swarmKeyPair, blindRelay = null }) {
+    swarmKeyPair, blindRelay = null, port }) {
     if (typeof seenDir !== 'string' || !seenDir.trim()) throw new TypeError('Expected a private seen directory');
     const keyPair = swarmKeyPair ?? (dataDir == null ? DHT.keyPair() : loadOrCreateSwarmKeyPair(dataDir));
     if (!Buffer.isBuffer(keyPair?.publicKey) || keyPair.publicKey.length !== 32 ||
@@ -28,7 +28,7 @@ export class SwarmTransport extends SidechannelTransport {
     super({
       wallet, seenDir, relayTtl, maxChannels, rootKey, blindRelay,
       createSwarm: () => new Hyperswarm({
-        keyPair: { publicKey: keyPair.publicKey, secretKey: keyPair.secretKey }, bootstrap,
+        keyPair: { publicKey: keyPair.publicKey, secretKey: keyPair.secretKey }, bootstrap, port,
       }),
     });
     /** The Noise/DHT public key peers see on connections (hex). Not the identity in `publicKey`. */

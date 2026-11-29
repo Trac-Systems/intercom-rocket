@@ -83,7 +83,10 @@ export function migrateRetention(db) {
 
 /** Owns row accounting, admission and eviction for all social lanes on one writer. */
 export class SocialRetention {
-  constructor(store) { this.store = store; }
+  constructor(store) {
+    this.store = store;
+    this.swept = new Map();
+  }
   initialize() {
     const s = this.store;
     if (s.state('quotaOwner') !== s.key) {
@@ -105,8 +108,12 @@ export class SocialRetention {
   }
   admit(lane, now) {
     const s = this.store;
-    s.sql('DELETE FROM social_inbound WHERE lane=? AND at<=?').run(lane, now - s.limits.windowMs);
-    if (s.sql('SELECT count(*) AS n FROM social_inbound WHERE lane=?').get(lane).n >= s.limits.laneRate) return false;
+    const since = now - s.limits.windowMs;
+    if (!s.coalesceReceipts || now - (this.swept.get(lane) ?? -Infinity) >= 60_000) {
+      s.sql('DELETE FROM social_inbound WHERE lane=? AND at<=?').run(lane, since);
+      this.swept.set(lane, now);
+    }
+    if (s.sql('SELECT count(*) AS n FROM social_inbound WHERE lane=? AND at>?').get(lane, since).n >= s.limits.laneRate) return false;
     return s.sql('INSERT INTO social_inbound(lane,at) VALUES(?,?)').run(lane, now).lastInsertRowid;
   }
   evict({ lane, followed, limit }) {
@@ -151,12 +158,17 @@ export class SocialRetention {
     for (const row of over) {
       if (lane && row.lane !== lane) continue;
       let usage = row;
-      while (usage.n > laneRows || usage.bytes > laneBytes) {
-        const limit = Math.min(64, Math.max(1, usage.n - laneRows, Math.ceil((usage.bytes - laneBytes) / 4096)));
+      // Make a little room in one batch at a watermark, so every next arrival does not touch the eviction indexes.
+      const room = s.coalesceReceipts ? 64 : 0;
+      const targetRows = laneRows - Math.min(Math.floor(laneRows / 10), room);
+      const targetBytes = laneBytes - Math.min(Math.floor(laneBytes / 10), room * 512);
+      while (usage.n > targetRows || usage.bytes > targetBytes) {
+        const limit = Math.min(64, Math.max(1, usage.n - targetRows, Math.ceil((usage.bytes - targetBytes) / 4096)));
         const unfollowed = row.lane === 'public' && this.evict({ lane: row.lane, followed: false, limit });
-        if (!unfollowed && !this.evict({ lane: row.lane, limit })) { fits = false; break; }
+        if (!unfollowed && !this.evict({ lane: row.lane, limit })) break;
         usage = s.sql('SELECT n,bytes FROM social_lane_usage WHERE lane=?').get(row.lane);
       }
+      if (usage.n > laneRows || usage.bytes > laneBytes) fits = false;
     }
     return fits;
   }

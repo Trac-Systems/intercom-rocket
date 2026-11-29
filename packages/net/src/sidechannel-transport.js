@@ -187,6 +187,10 @@ export class SidechannelTransport extends EventEmitter {
    * synchronously before send returns and whether or not any peer is connected. Remote copies of it are
    * duplicates and never reach this transport's listeners. */
   send(channel, message) {
+    return !!this.sendEnvelope(channel, message);
+  }
+
+  sendEnvelope(channel, message) {
     if (this.#closing || !this.#side.channels.get(channel)?.announced || !message || typeof message !== 'object' ||
         Array.isArray(message) || !boundedValue(message)) return false;
     // broadcast can defer serialization until a remote mux opens; keep the signed copy stable.
@@ -200,7 +204,7 @@ export class SidechannelTransport extends EventEmitter {
     const payload = this.#side.sendOwn(channel, snapshot);
     if (!payload) return false;
     this.emit('message', channel, JSON.parse(JSON.stringify(payload)));
-    return true;
+    return payload;
   }
 
   /** Apply the root network settings' hop count on a running transport. Later sends and relays use it.
