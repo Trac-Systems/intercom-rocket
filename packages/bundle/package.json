@@ -1,0 +1,7 @@
+{
+  "name": "@gator/bundle",
+  "version": "0.1.24",
+  "private": true,
+  "type": "module",
+  "license": "MIT"
+}
