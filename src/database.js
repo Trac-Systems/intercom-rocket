@@ -1,0 +1,194 @@
+export const rocketMigrations = [{
+  id: 'rocket-001',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_follow_edges (
+        author TEXT NOT NULL,target TEXT NOT NULL,ts INTEGER NOT NULL,following INTEGER NOT NULL,event TEXT NOT NULL,
+        PRIMARY KEY(author,target)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_follow_target ON rocket_follow_edges(target,ts DESC,author);
+      CREATE INDEX rocket_follow_time ON rocket_follow_edges(ts);
+      CREATE TABLE rocket_blocks (key TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE rocket_keywords (caller TEXT NOT NULL,word TEXT NOT NULL,PRIMARY KEY(caller,word)) WITHOUT ROWID;
+      CREATE TABLE rocket_preferences (
+        caller TEXT PRIMARY KEY, weights TEXT NOT NULL, seeds TEXT NOT NULL
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_impressions (
+        caller TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
+        PRIMARY KEY(caller,key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_impressions_time ON rocket_impressions(ts);
+      CREATE TABLE rocket_reranks (
+        caller TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, adjustment REAL NOT NULL,
+        label TEXT, summary TEXT, ts INTEGER NOT NULL, PRIMARY KEY(caller,key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_reranks_time ON rocket_reranks(ts);
+      CREATE TABLE rocket_signals (
+        caller TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,click INTEGER NOT NULL DEFAULT 0,dwell INTEGER NOT NULL DEFAULT 0,
+        report INTEGER NOT NULL DEFAULT 0,ts INTEGER NOT NULL,PRIMARY KEY(caller,key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_signals_time ON rocket_signals(ts);
+      CREATE TABLE rocket_shares (
+        key TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,ts INTEGER NOT NULL,PRIMARY KEY(key,id,author)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_shares_time ON rocket_shares(ts);
+      CREATE TABLE rocket_notifications (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, ts INTEGER NOT NULL,
+        post_key TEXT, post_id TEXT, conversation TEXT, read INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX rocket_notification_time ON rocket_notifications(ts DESC,id DESC);
+      CREATE INDEX rocket_notification_unread ON rocket_notifications(ts DESC,id DESC) WHERE read=0;
+      CREATE INDEX rocket_notification_conversation ON rocket_notifications(conversation) WHERE read=0;
+      CREATE TABLE rocket_bookmarks (key TEXT NOT NULL,id TEXT NOT NULL,ts INTEGER NOT NULL, PRIMARY KEY(key,id));
+      CREATE INDEX rocket_bookmark_time ON rocket_bookmarks(ts DESC,id DESC,key DESC);
+      CREATE TABLE rocket_settings (name TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE rocket_usage (caller TEXT NOT NULL,kind TEXT NOT NULL,hour INTEGER NOT NULL,n INTEGER NOT NULL,
+        PRIMARY KEY(caller,kind)) WITHOUT ROWID;
+      CREATE TABLE rocket_credentials (kind TEXT NOT NULL,id TEXT NOT NULL,hash TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(kind,id)) WITHOUT ROWID;
+      CREATE INDEX rocket_usage_time ON rocket_usage(hour);
+      CREATE TABLE rocket_extensions (
+        key TEXT NOT NULL,id TEXT NOT NULL,ts INTEGER NOT NULL,channel TEXT NOT NULL,
+        envelope TEXT NOT NULL, PRIMARY KEY(key,id)
+      );
+      CREATE INDEX rocket_extensions_time ON rocket_extensions(ts);
+      CREATE INDEX rocket_extensions_author ON rocket_extensions(key,ts DESC,id DESC);
+      CREATE INDEX rocket_extensions_channel ON rocket_extensions(channel,ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_extensions_author_channel ON rocket_extensions(key,channel,ts DESC,id DESC);
+      CREATE TABLE rocket_edits (
+        key TEXT NOT NULL,id TEXT NOT NULL,text TEXT NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,
+        PRIMARY KEY(key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_edits_time ON rocket_edits(ts);
+      CREATE TABLE rocket_tombstones (key TEXT NOT NULL,id TEXT NOT NULL,ts INTEGER NOT NULL,PRIMARY KEY(key,id)) WITHOUT ROWID;
+      CREATE INDEX rocket_tombstones_time ON rocket_tombstones(ts);
+      CREATE TABLE rocket_pins (key TEXT PRIMARY KEY,id TEXT,ts INTEGER NOT NULL,event TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE rocket_polls (key TEXT NOT NULL,id TEXT NOT NULL,options TEXT NOT NULL,closes INTEGER NOT NULL,
+        event TEXT NOT NULL,ts INTEGER NOT NULL,
+        PRIMARY KEY(key,id), FOREIGN KEY(key,event) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE);
+      CREATE INDEX rocket_poll_event ON rocket_polls(key,event);
+      CREATE TABLE rocket_votes (key TEXT NOT NULL,id TEXT NOT NULL,voter TEXT NOT NULL,
+        option INTEGER NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(key,id,voter)) WITHOUT ROWID;
+      CREATE INDEX rocket_votes_time ON rocket_votes(ts);
+      CREATE INDEX rocket_votes_option ON rocket_votes(key,id,option,ts,voter);
+      CREATE TABLE rocket_lists (key TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,members TEXT NOT NULL,
+        published INTEGER NOT NULL,removed INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(key,id)) WITHOUT ROWID;
+      CREATE INDEX rocket_lists_visible ON rocket_lists(key,ts DESC,id DESC) WHERE removed=0;
+      CREATE INDEX rocket_list_event ON rocket_lists(key,event);
+      CREATE TABLE rocket_local_lists (caller TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,members TEXT NOT NULL,
+        published INTEGER NOT NULL,ts INTEGER NOT NULL,PRIMARY KEY(caller,id)) WITHOUT ROWID;
+      CREATE INDEX rocket_local_lists_time ON rocket_local_lists(caller,ts DESC,id DESC);
+      CREATE TABLE rocket_communities (id TEXT PRIMARY KEY,key TEXT NOT NULL,name TEXT NOT NULL,description TEXT,
+        moderators TEXT NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,joined INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX rocket_communities_time ON rocket_communities(ts DESC,id DESC);
+      CREATE INDEX rocket_community_event ON rocket_communities(key,event);
+      CREATE INDEX rocket_community_subscriptions ON rocket_communities(id) WHERE joined=1;
+      CREATE TABLE rocket_community_moderation (community TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,
+        hidden INTEGER NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(community,key,id)) WITHOUT ROWID;
+      CREATE INDEX rocket_moderation_time ON rocket_community_moderation(ts);
+      CREATE TABLE rocket_extra_posts (
+        key TEXT NOT NULL,id TEXT NOT NULL,channel TEXT NOT NULL,text TEXT NOT NULL,ts INTEGER NOT NULL,parent_key TEXT,parent_id TEXT,
+        PRIMARY KEY(key,id),FOREIGN KEY(key,id) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
+      );
+      CREATE INDEX rocket_extra_posts_time ON rocket_extra_posts(ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_extra_posts_channel ON rocket_extra_posts(channel,ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_extra_posts_parent ON rocket_extra_posts(parent_key,parent_id,ts,id,key);
+      CREATE TABLE rocket_community_reactions (
+        community TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,kind TEXT NOT NULL,ts INTEGER NOT NULL,
+        PRIMARY KEY(community,key,id,author,kind)) WITHOUT ROWID;
+      CREATE INDEX rocket_community_reactions_time ON rocket_community_reactions(ts);
+      CREATE INDEX rocket_community_reactions_kind ON rocket_community_reactions(community,key,id,kind,author);
+
+      CREATE VIRTUAL TABLE rocket_search USING fts5(body, kind UNINDEXED, key UNINDEXED, id UNINDEXED, tokenize='unicode61');
+      CREATE TABLE rocket_search_ids (kind TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,doc INTEGER UNIQUE,
+        PRIMARY KEY(kind,key,id));
+      CREATE TRIGGER rocket_post_index AFTER INSERT ON posts WHEN NEW.text<>'' BEGIN
+        INSERT INTO rocket_search(body,kind,key,id) VALUES(NEW.text||' '||
+          coalesce(json_extract(NEW.envelope,'$.message.tags'),'')||' '||
+          coalesce(json_extract(NEW.envelope,'$.message.tickers'),''),
+          'post',NEW.key,NEW.id);
+        INSERT INTO rocket_search_ids VALUES('post',NEW.key,NEW.id,last_insert_rowid());
+      END;
+      CREATE TRIGGER rocket_post_unindex AFTER DELETE ON posts BEGIN
+        DELETE FROM rocket_search WHERE rowid=(SELECT doc FROM rocket_search_ids WHERE kind='post' AND key=OLD.key AND id=OLD.id);
+        DELETE FROM rocket_search_ids WHERE kind='post' AND key=OLD.key AND id=OLD.id;
+      END;
+      CREATE TRIGGER rocket_profile_index AFTER INSERT ON profiles BEGIN
+        INSERT INTO rocket_search(body,kind,key,id)
+        VALUES(NEW.handle||' '||coalesce(json_extract(NEW.card,'$.name'),'')||' '||coalesce(json_extract(NEW.card,'$.bio'),''),'person',NEW.key,'');
+        INSERT INTO rocket_search_ids VALUES('person',NEW.key,'',last_insert_rowid());
+      END;
+      CREATE TRIGGER rocket_profile_reindex AFTER UPDATE OF card ON profiles WHEN NEW.card<>OLD.card BEGIN
+        UPDATE rocket_search SET body=NEW.handle||' '||coalesce(json_extract(NEW.card,'$.name'),'')||' '||coalesce(json_extract(NEW.card,'$.bio'),'')
+        WHERE rowid=(SELECT doc FROM rocket_search_ids WHERE kind='person' AND key=NEW.key AND id='');
+      END;
+      CREATE TRIGGER rocket_profile_unindex AFTER DELETE ON profiles BEGIN
+        DELETE FROM rocket_search WHERE rowid=(SELECT doc FROM rocket_search_ids WHERE kind='person' AND key=OLD.key AND id='');
+        DELETE FROM rocket_search_ids WHERE kind='person' AND key=OLD.key AND id='';
+      END;
+      CREATE TRIGGER rocket_extra_index AFTER INSERT ON rocket_extra_posts BEGIN
+        INSERT INTO rocket_search(body,kind,key,id) VALUES(NEW.text,'post',NEW.key,NEW.id);
+        INSERT INTO rocket_search_ids VALUES('post',NEW.key,NEW.id,last_insert_rowid());
+      END;
+      CREATE TRIGGER rocket_extra_unindex AFTER DELETE ON rocket_extra_posts BEGIN
+        DELETE FROM rocket_search WHERE rowid=(SELECT doc FROM rocket_search_ids WHERE kind='post' AND key=OLD.key AND id=OLD.id);
+        DELETE FROM rocket_search_ids WHERE kind='post' AND key=OLD.key AND id=OLD.id;
+      END;
+      CREATE INDEX rocket_posts_author ON posts(key,ts DESC,id DESC);
+      CREATE INDEX rocket_posts_channel ON posts(channel,ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_post_replies ON posts(parent_key,parent_id,ts,id,key);
+      CREATE INDEX rocket_directory_time ON directory(ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_directory_eviction ON directory(last_seen);
+      CREATE INDEX rocket_inbound_time ON social_inbound(at);
+      CREATE INDEX rocket_notification_by_key ON rocket_notifications(key);
+      DROP VIEW social_hidden;
+      CREATE VIEW social_hidden AS
+        SELECT key FROM rocket_blocks UNION ALL SELECT key FROM mutes UNION ALL SELECT key FROM social_root_mutes
+        WHERE muted=1 AND COALESCE((SELECT value FROM social_state WHERE name='useRootMutes'),'true')='true';
+      DROP VIEW social_unmuted_posts;
+      CREATE VIEW social_unmuted_posts AS SELECT p.* FROM posts p
+        WHERE NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key IN (p.key,p.target_key,p.parent_key))
+          AND NOT EXISTS(SELECT 1 FROM rocket_tombstones t WHERE
+            (t.key=p.key AND t.id=p.id) OR (t.key=p.target_key AND t.id=p.target_id));
+
+      CREATE TABLE rocket_dm_conversations (
+        id TEXT PRIMARY KEY,members TEXT NOT NULL,title TEXT,request INTEGER NOT NULL,
+        rejected INTEGER NOT NULL DEFAULT 0,last_at INTEGER NOT NULL,unread INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX rocket_dm_conversation_time ON rocket_dm_conversations(last_at DESC,id DESC);
+      CREATE TABLE rocket_dm_messages (
+        conversation TEXT NOT NULL,id TEXT NOT NULL,key TEXT NOT NULL,ts INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,read INTEGER NOT NULL,PRIMARY KEY(conversation,id),
+        FOREIGN KEY(conversation) REFERENCES rocket_dm_conversations(id)
+      );
+      CREATE INDEX rocket_dm_message_time ON rocket_dm_messages(conversation,ts DESC,id DESC);
+      CREATE INDEX rocket_dm_message_expiration ON rocket_dm_messages(ts) WHERE read=1;
+      CREATE INDEX rocket_dm_unread ON rocket_dm_messages(conversation) WHERE read=0;
+      CREATE TABLE rocket_dm_outbox (
+        conversation TEXT NOT NULL,id TEXT NOT NULL,recipient TEXT NOT NULL,ciphertext TEXT NOT NULL,
+        due INTEGER NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(conversation,id,recipient),
+        FOREIGN KEY(conversation,id) REFERENCES rocket_dm_messages(conversation,id) ON DELETE CASCADE
+      );
+      CREATE INDEX rocket_dm_due ON rocket_dm_outbox(due);
+    `);
+    const add = db.prepare('INSERT INTO rocket_search(body,kind,key,id) VALUES(?,?,?,?)');
+    const link = db.prepare('INSERT INTO rocket_search_ids VALUES(?,?,?,?)');
+    const posts = db.prepare(`SELECT key,id,text||' '||coalesce(json_extract(envelope,'$.message.tags'),'')||' '||
+      coalesce(json_extract(envelope,'$.message.tickers'),'') AS body FROM posts WHERE text<>''`);
+    for (const row of posts.iterate()) link.run('post', row.key, row.id, add.run(row.body, 'post', row.key, row.id).lastInsertRowid);
+    const people = db.prepare('SELECT key,handle,card FROM profiles');
+    for (const row of people.iterate()) {
+      const { name = '', bio = '' } = JSON.parse(row.card);
+      const doc = add.run([row.handle, name, bio].join(' '), 'person', row.key, '').lastInsertRowid;
+      link.run('person', row.key, '', doc);
+    }
+  },
+}];
+
+export function queries(db) {
+  const cache = new Map();
+  return sql => {
+    if (!cache.has(sql)) cache.set(sql, db.prepare(sql));
+    return cache.get(sql);
+  };
+}
