@@ -1,7 +1,7 @@
 // Shared UI kit: preact + htm (vendored, no build), data hooks, router, virtual list, popovers.
-import { h, render, createContext, Fragment } from '../vendor/preact.mjs';
-import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect } from '../vendor/hooks.mjs';
-import htm from '../vendor/htm.mjs';
+import { h, render, createContext, Fragment } from '../vendor/preact.js';
+import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect } from '../vendor/hooks.js';
+import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
 import { hue, initials, ms } from './format.js';
 

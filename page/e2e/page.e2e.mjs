@@ -61,11 +61,13 @@ test('compose posts and the timeline updates live', async () => {
 
 test('like, bookmark and why-this-post', async () => {
   const pg = await page();
-  const p = pg.locator('.post').nth(1);
+  await pg.waitForSelector('.post .act.lk[aria-pressed="false"]');
+  const i = await pg.evaluate(() => [...document.querySelectorAll('.post')].findIndex((x) => x.querySelector('.act.lk').getAttribute('aria-pressed') === 'false'));
+  const p = pg.locator('.post').nth(i);
   const like = p.locator('.act.lk');
   const before = Number((await like.textContent()).trim() || 0);
   await like.click();
-  await pg.waitForFunction((n) => Number(document.querySelectorAll('.post')[1].querySelector('.act.lk').textContent.trim()) === n + 1, before);
+  await pg.waitForFunction(([j, n]) => Number(document.querySelectorAll('.post')[j].querySelector('.act.lk').textContent.trim()) === n + 1, [i, before]);
   const was = await p.locator('.act.bm').getAttribute('aria-pressed');
   await p.locator('.act.bm').click();
   assert.equal(await p.locator('.act.bm').getAttribute('aria-pressed'), was === 'true' ? 'false' : 'true');

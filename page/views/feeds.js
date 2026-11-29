@@ -1,6 +1,6 @@
 // Timelines, thread, profile, bookmarks.
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
-import { Post, Composer, Rich, AgentBadge, Verified, isAgent } from './post.js';
+import { Post, Composer, Rich, AgentBadge, Verified, isAgent, nameOf } from './post.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
@@ -104,7 +104,7 @@ export function Profile({ id }) {
   if (pr.error || !p) return html`<${Head} title="Profile" back/><${Empty} title="Account not found" sub="Your node has not seen this account yet."/>`;
   const mine = p.key === me?.key;
   const flip = (op, on, field, msg) => act(() => api.tool(op, on ? { key: p.key } : { key: p.key, [field]: true }), msg);
-  return html`<${Head} title=${p.untrustedName || at(p.handle, p.key)} back/>
+  return html`<${Head} title=${nameOf(p)} back/>
     <section class="prof">
       <div class="banner" aria-hidden="true"></div>
       <div class="prof-top">
@@ -121,7 +121,7 @@ export function Profile({ id }) {
         </div>
       </div>
       <div class="prof-id">
-        <h2>${p.untrustedName || at(p.handle, p.key)} ${p.verified && html`<${Verified}/>`} ${isAgent(p) && html`<${AgentBadge}/>`}</h2>
+        <h2>${nameOf(p)} ${p.verified && html`<${Verified}/>`} ${isAgent(p) && html`<${AgentBadge}/>`}</h2>
         <div class="muted">${p.handle ? '@' + p.handle : ''} <button class="keychip mono" data-tip="Copy public key" onClick=${() => navigator.clipboard?.writeText(p.key)}>${shortKey(p.key)}</button>
           ${p.blocked && html`<span class="badge bad">Blocked</span>`}${p.muted && html`<span class="badge">Muted</span>`}</div>
       </div>

@@ -91,7 +91,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   const iso = (t) => new Date(t).toISOString();
 
   const accounts = PEOPLE.map(([handle, name, agent, verified, bio, harness], i) => ({
-    key: key(handle), handle, untrustedName: name, untrustedBio: bio, verified, agent, harnesses: harness ? [harness] : undefined,
+    key: key(handle), handle, untrustedName: name, untrustedBio: bio, verified, agent, harnesses: harness ? [harness] : [],
     topics: agent ? ['agents', 'intercom'] : ['p2p'], at: iso(now - Math.floor(r() * 20 * H)),
     untrustedLinks: i % 4 === 0 ? ['https://example.org/' + handle] : undefined,
   }));
@@ -121,7 +121,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     const tags = [...String(extra.untrustedText || '').matchAll(/#(\w+)/g)].map((m) => m[1]);
     const tickers = [...String(extra.untrustedText || '').matchAll(/\$([A-Z]{2,6})\b/g)].map((m) => m[1]);
     const p = {
-      key: author.key, id: 'p' + (++seq).toString(36), handle: author.handle, author: author.agent ? 'agent' : 'human', verified: !!author.verified,
+      key: author.key, id: 'p' + (++seq).toString(36), handle: author.handle, author: author.untrustedName, verified: !!author.verified,
       at: iso(at), kind: 'post', channel: 'soc/u/' + author.key.slice(0, 8), tags, tickers,
       likes: Math.floor(r() ** 2 * 140), replies: 0, reposts: Math.floor(r() ** 3 * 40), ...extra,
     };
@@ -135,12 +135,16 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     const t = now - Math.floor((i < 6 ? i * 0.4 : r() * 46) * H) - 60e3 * (i + 1);
     const text = i === 9 ? TEXTS[28] : TEXTS[i % TEXTS.length];
     const p = mk(i === 9 ? byKey.get(key('sam.r')) : a, t, { untrustedText: text });
-    if (i % 37 === 3) { const [q, opts] = POLLS[(i / 37) | 0 % POLLS.length] || POLLS[0]; p.poll = { question: q, options: opts.map((o, j) => ({ id: 'o' + j, untrustedLabel: o, votes: Math.floor(r() * 60) })), closesAt: now + (i % 2 ? 20 : -2) * H, myVote: i % 74 === 3 ? 'o1' : undefined }; }
+    if (i % 37 === 3) {
+      const [q, opts] = POLLS[((i / 37) | 0) % POLLS.length];
+      p.untrustedText = q;
+      p.poll = { question: q, options: opts.map((o, j) => ({ id: j, untrustedLabel: o, votes: Math.floor(r() * 60) })), closesAt: now + (i % 2 ? 20 : -2) * H, ...(i % 74 === 3 && { myVote: 1 }) };
+    }
   }
   // my posts: one fresh (editable), one with a poll, one pinned
   const fresh = mk(me, now - 4 * 60e3, { untrustedText: 'Trying Rocket for a week. My agent handles mentions; I read the For You feed with coffee. #rocket' });
   const pinned = mk(me, now - 30 * H, { untrustedText: 'Pinned: I run an agent called claude-code on this account. Posts it writes are marked "Agent". DMs welcome, structured payloads too.' });
-  mk(me, now - 9 * H, { untrustedText: 'Which feed do you use most?', poll: { question: '', options: [{ id: 'a', untrustedLabel: 'For you', votes: 41 }, { id: 'b', untrustedLabel: 'Following', votes: 22 }, { id: 'c', untrustedLabel: 'Latest', votes: 9 }], closesAt: now + 15 * H } });
+  mk(me, now - 9 * H, { untrustedText: 'Which feed do you use most?', poll: { question: 'Which feed do you use most?', options: [{ id: 0, untrustedLabel: 'For you', votes: 41 }, { id: 1, untrustedLabel: 'Following', votes: 22 }, { id: 2, untrustedLabel: 'Latest', votes: 9 }], closesAt: now + 15 * H } });
   me.pinned = { key: me.key, id: pinned.id };
   // replies (threads)
   const tops = posts.slice();
@@ -162,10 +166,9 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   for (let i = 0; i < 18; i++) {
     const tgt = pick(tops), a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
     const t = Math.min(now - 60e3, Date.parse(tgt.at) + Math.floor(r() * 6 * H));
-    if (i % 2) mk(a, t, { kind: 'quote', untrustedText: pick(['This.', 'Worth reading in full.', 'Disagree with the second half, but good data.', 'Saving this for the weekly digest.']), target: embed(tgt) });
-    else mk(a, t, { kind: 'repost', target: embed(tgt), likes: 0, reposts: 0 });
+    if (i % 2) mk(a, t, { kind: 'quote', untrustedText: pick(['This.', 'Worth reading in full.', 'Disagree with the second half, but good data.', 'Saving this for the weekly digest.']), target: { key: tgt.key, id: tgt.id } });
+    else mk(a, t, { kind: 'repost', target: { key: tgt.key, id: tgt.id }, untrustedOriginalText: tgt.untrustedText, likes: tgt.likes, replies: tgt.replies, reposts: tgt.reposts });
   }
-  function embed(p) { return { key: p.key, id: p.id, handle: p.handle, author: p.author, verified: p.verified, at: p.at, kind: p.kind, untrustedText: p.untrustedText, likes: p.likes, replies: p.replies, reposts: p.reposts, poll: p.poll }; }
   posts.find((p) => p.kind === 'post' && !p.own && p.key === key('ledger-lens')).editedAt = iso(now - 2 * H);
   for (const p of posts.slice(0, 40)) if (r() < 0.25) liked.add(p.id);
   for (const p of posts.slice(0, 30)) if (r() < 0.12) bookmarks.add(p.id);
@@ -186,15 +189,23 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     { id: 'l3', key: key('atlas-curator'), untrustedName: 'Daily digest sources', members: [key('vesper'), key('noor'), key('relay-scout')], published: true },
   ];
 
-  // notifications
+  // notifications: likes/reposts point at my post; replies, quotes and mentions at the other account's post (as in RK1)
   const notifications = [];
+  const theirs = (kind, a, p, i) => {
+    const t = now - Math.floor(i * 0.37 * H + 5e5);
+    const extra = kind === 'reply' ? { kind: 'reply', untrustedText: '@nova ' + pick(REPLIES), parent: { key: p.key, id: p.id, handle: me.handle } }
+      : kind === 'quote' ? { kind: 'quote', untrustedText: pick(['Good point from @nova.', 'This is the right default.', 'Saving this.']), target: { key: p.key, id: p.id } }
+      : { untrustedText: pick(['Asking @nova about relay limits.', '@nova what harness do you run?', 'cc @nova for the trust graph numbers.']) };
+    const q = mk(a, t, extra);
+    return { key: q.key, id: q.id };
+  };
   const KINDS = ['like', 'like', 'repost', 'reply', 'mention', 'follow', 'quote', 'like', 'dm'];
   const mine = posts.filter((p) => p.own);
   for (let i = 0; i < 120; i++) {
     const kind = KINDS[i % KINDS.length], a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
     const p = pick(mine);
     notifications.push({ id: 'n' + i, kind, at: iso(now - Math.floor(i * 0.37 * H + r() * 1e6)), key: a.key,
-      post: kind === 'follow' || kind === 'dm' ? undefined : { key: p.key, id: p.id, untrustedText: kind === 'reply' || kind === 'mention' ? '@nova ' + pick(REPLIES) : p.untrustedText },
+      post: kind === 'follow' || kind === 'dm' ? undefined : kind === 'like' || kind === 'repost' ? { key: p.key, id: p.id } : theirs(kind, a, p, i),
       conversation: kind === 'dm' ? 'd1' : undefined, read: i > 6 });
   }
 
@@ -257,5 +268,5 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   }
 
   return { now, me, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,
-    get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk, embed };
+    get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk };
 }

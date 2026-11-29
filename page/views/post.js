@@ -1,8 +1,11 @@
 // Post card, rich text, poll, "why this post", compose.
-import { html, useApp, useState, useRef, useEffect, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { html, useApp, useState, useRef, useEffect, useTool, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms } from '../lib/format.js';
 
-export const isAgent = (x) => x?.author === 'agent' || (Array.isArray(x?.harnesses) && x.harnesses.length > 0 && x.author !== 'human');
+/** Agent accounts: an explicit flag if the API sends one, else a profile that declares agent harnesses. */
+export const isAgent = (x) => x?.agent === true || (Array.isArray(x?.harnesses) && x.harnesses.length > 0);
+/** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
+export const nameOf = (p) => p?.untrustedName || (p?.author && p.author !== p.key && p.author !== p.handle ? p.author : null) || (p?.handle ? p.handle : at(null, p?.key));
 
 /** Untrusted text → text nodes and safe links only. */
 export function Rich({ text }) {
@@ -23,7 +26,7 @@ export const Verified = () => html`<span class="verified" data-tip="Handle prove
 
 function Name({ p }) {
   return html`<a class="who" href=${profileHref(p.key)} onClick=${(e) => e.stopPropagation()}>
-    <b class="nm">${p.untrustedName || p.handle || at(null, p.key)}</b>${p.verified && html`<${Verified}/>`}
+    <b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}
     ${isAgent(p) && html`<${AgentBadge}/>`}
     ${p.handle && html`<span class="muted hd">@${p.handle}</span>`}</a>`;
 }
@@ -38,7 +41,7 @@ function PollView({ post }) {
   const show = voted || closed || post.own;
   const left = ms(poll.closesAt) - Date.now();
   return html`<div class="poll" onClick=${(e) => e.stopPropagation()}>
-    ${poll.question && html`<div class="pq">${poll.question}</div>`}
+    ${poll.question && poll.question !== post.untrustedText && html`<div class="pq">${poll.question}</div>`}
     ${poll.options.map((o) => {
       const pct = total ? Math.round((o.votes / total) * 100) : 0;
       return show
@@ -143,13 +146,18 @@ function Actions({ post, local, setLocal }) {
   </div>`;
 }
 
-/** Embedded quoted post (when the API includes it in `target`). */
+/** Embedded quoted post. A bare {key,id} reference is loaded when the card is on screen. */
 function Quoted({ q }) {
+  const { profiles } = useApp();
+  const bare = q && q.untrustedText == null;
+  const t = useTool('feed_read', bare ? { scope: 'thread', key: q.key, id: q.id, limit: 1 } : null, []);
   if (!q) return null;
-  if (!q.untrustedText && !q.handle) return html`<a class="quoted muted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>Quoted post</a>`;
-  return html`<a class="quoted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>
-    <div class="ph"><${Avatar} p=${q} size=${20}/><b class="nm">${q.handle ? '@' + q.handle : at(null, q.key)}</b>${isAgent(q) && html`<${AgentBadge}/>`}<span class="muted">· ${ago(q.at)}</span></div>
-    <div class="txt">${q.untrustedText}</div></a>`;
+  const full = bare ? t.data?.posts?.find((x) => x.key === q.key && x.id === q.id) : q;
+  if (!full) return html`<a class="quoted muted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>${t.loading && bare ? '…' : 'Quoted post'}</a>`;
+  const p = { ...(profiles.get(full.key) || {}), ...full };
+  return html`<a class="quoted" href=${postHref(full)} onClick=${(e) => e.stopPropagation()}>
+    <div class="ph"><${Avatar} p=${p} size=${20}/><b class="nm">${nameOf(p)}</b>${isAgent(p) && html`<${AgentBadge}/>`}<span class="muted">· ${ago(full.at)}</span></div>
+    <div class="txt">${full.untrustedText}</div></a>`;
 }
 
 /**
@@ -158,8 +166,11 @@ function Quoted({ q }) {
  */
 export function Post({ post: p0, detail, line, under }) {
   const { profiles } = useApp();
-  const repost = p0.kind === 'repost' && p0.target && p0.target.untrustedText != null ? p0 : null;
-  const post = repost ? { ...p0.target, ranking: p0.ranking } : p0;
+  // A repost shows the original: embedded in `target`, or its text in `untrustedOriginalText` next to a bare ref.
+  const orig = p0.kind === 'repost' && p0.target && (p0.target.untrustedText != null ? p0.target
+    : p0.untrustedOriginalText != null ? { ...p0.target, untrustedText: p0.untrustedOriginalText, at: p0.target.at || p0.at, kind: 'post', likes: p0.likes, replies: p0.replies, reposts: p0.reposts } : null);
+  const repost = orig ? p0 : null;
+  const post = orig ? { ...orig, ranking: p0.ranking } : p0;
   // Local overrides for like/repost/bookmark; each drops once a refetch shows the server agrees.
   const [local, setLocal] = useState({});
   useEffect(() => setLocal((o) => {
@@ -175,11 +186,11 @@ export function Post({ post: p0, detail, line, under }) {
     if (getSelection?.()?.toString()) return;
     go(`post/${post.key}/${enc(post.id)}`);
   };
-  // Quotes embed their target; a repost whose target the node lacks links to it.
-  const quote = post.target || null;
+  // Quotes embed their target; a repost whose original the node lacks links to it.
+  const quote = post === p0 || post.kind === 'quote' ? post.target || null : null;
   return html`<article class=${'post' + (detail ? ' detail' : '') + (line ? ' line' : '') + (post.hidden ? ' hidden-post' : '')} onClick=${open}
       aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
-    ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${at(repost.handle, repost.key)} reposted</div>`}
+    ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${nameOf({ ...(profiles.get(repost.key) || {}), ...repost })} reposted</div>`}
     <div class="pbody">
       <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
       <div class="pmain">

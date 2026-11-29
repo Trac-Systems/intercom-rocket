@@ -11,6 +11,8 @@ import { createWorld } from './fixtures.mjs';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
 const PUBLIC = /^\/(index\.html|app\.js|styles\.css|theme-boot\.js|(lib|views|vendor|assets)\/[\w./-]+)$/;
+// Same extension allow-list as Rocket's real server (src/server.js), so a file type it would not serve fails here too.
+const SERVED = new Set(['.html', '.js', '.css', '.svg', '.png', '.webp', '.jpeg', '.jpg', '.woff', '.woff2', '.ico', '.webmanifest']);
 
 export function startServer({ port = 59950, live = false, now } = {}) {
   const w = createWorld({ now });
@@ -27,7 +29,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
   const prof = (k) => {
     const a = w.byKey.get(k);
     if (!a) return { key: k, unknown: true };
-    const { agent, ...p } = a;
+    const { agent, ...p } = a; // `agent` is fixture-internal; the API marks agents via harnesses
     return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k) };
   };
   const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
@@ -45,7 +47,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     const n = seen.get(p.key) || 0; seen.set(p.key, n + 1);
     const diversityFactor = Math.max(0.25, 0.5 ** n);
     const age = (w.now - ms(p.at)) / 3600e3;
-    const agentAdjustment = p.tickers?.length && p.author === 'agent' ? -0.1 : 0;
+    const agentAdjustment = p.tickers?.length && w.byKey.get(p.key)?.agent ? -0.1 : 0;
     const s = (eng + 1) * affinity * trust * mutualFactor * networkFactor * newAuthorFactor * diversityFactor * Math.exp(-age / 30) + agentAdjustment;
     const source = inNet ? 'in_network' : i % 3 === 0 ? 'social_proof' : 'out_of_network';
     return { score: +s.toFixed(3), source, engagement: +eng.toFixed(2), affinity: +affinity.toFixed(2), trust: +trust.toFixed(2), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment };
@@ -78,14 +80,14 @@ export function startServer({ port = 59950, live = false, now } = {}) {
       else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
       else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
       else if (scope === 'community') rows = rows.filter((p) => p.community === a.id);
-      else if (scope === 'official') rows = rows.filter((p) => p.verified && p.author === 'agent');
+      else if (scope === 'official') rows = rows.filter((p) => p.verified && w.byKey.get(p.key)?.agent);
       return { notice: '', posts: page(rows.sort(byTime), a).map(deco) };
     },
     feed_post(a) {
       if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
       const extra = { untrustedText: a.text, community: a.community };
-      if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.kind = 'quote'; extra.target = w.embed(t); } }
-      if (a.poll) extra.poll = { question: '', options: a.poll.options.map((o, i) => ({ id: 'o' + i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
+      if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.kind = 'quote'; extra.target = { key: t.key, id: t.id }; } }
+      if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
       w.now = Date.now();
       const p = w.mk(w.me, Date.now(), extra); p.likes = 0; p.reposts = 0;
       change('feed', 'profiles');
@@ -236,7 +238,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
         throw E(404, 'not_found', 'Unknown route');
       }
       const file = p === '/' ? '/index.html' : normalize(p);
-      if (!PUBLIC.test(file) || file.includes('..')) { res.writeHead(404); return res.end('not found'); }
+      if (!PUBLIC.test(file) || !SERVED.has(extname(file)) || file.includes('..')) { res.writeHead(404); return res.end('not found'); }
       const data = await readFile(join(ROOT, file));
       res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
       res.end(data);

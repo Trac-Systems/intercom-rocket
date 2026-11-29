@@ -1,7 +1,7 @@
 // Notifications and direct messages.
 import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, act, go, enc, toast, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
-import { AgentBadge, isAgent } from './post.js';
+import { AgentBadge, isAgent, nameOf } from './post.js';
 import { ago, at, stamp, shortKey, ms } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
@@ -13,27 +13,35 @@ const KIND = {
 
 const VERB_MANY = { like: 'liked your post', repost: 'reposted your post', follow: 'followed you' };
 
-function Note({ n }) {
-  const { profiles } = useApp();
+function Note({ n, mine }) {
+  const { profiles, me } = useApp();
   const people = n.keys.map((k) => ({ key: k, ...(profiles.get(k) || {}) }));
   const p = people[0];
   const [icon, verb] = KIND[n.kind] || ['bell', n.kind];
   const href = n.kind === 'dm' && n.conversation ? '#/messages/' + enc(n.conversation) : n.post ? postHref(n.post) : n.kind === 'follow' && people.length > 1 ? '#/explore?tab=people' : profileHref(n.key || p.key);
-  const name = (x) => x.untrustedName || at(x.handle, x.key);
+  const name = nameOf;
   const others = people.length - 1;
-  const showText = n.post?.untrustedText && (n.kind === 'reply' || n.kind === 'mention' || n.kind === 'quote' || n.kind === 'like' || n.kind === 'repost');
+  // Likes and reposts point at my post (preview from my recent posts); replies, quotes and mentions point at
+  // theirs, fetched only while the row is on screen (the list is virtual).
+  const theirs = n.post && n.post.untrustedText == null && n.post.key !== me?.key && (n.kind === 'reply' || n.kind === 'quote' || n.kind === 'mention');
+  const t = useTool('feed_read', theirs ? { scope: 'thread', key: n.post.key, id: n.post.id, limit: 1 } : null, []);
+  const text = n.post?.untrustedText ?? (theirs ? t.data?.posts?.find((x) => x.id === n.post.id)?.untrustedText : n.post && mine.get(n.post.id));
+  const showText = text && (n.kind === 'reply' || n.kind === 'mention' || n.kind === 'quote' || n.kind === 'like' || n.kind === 'repost');
   return html`<a class=${'note k-' + n.kind + (n.read ? '' : ' unread')} href=${href}>
     <span class="nk"><${Icon} n=${icon}/></span>
     <div class="nm-m">
       <div class="row gap-s">${people.slice(0, 6).map((x) => html`<${Avatar} key=${x.key} p=${x} size=${28}/>`)}${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
       <div><b>${name(p)}</b>${people.length === 1 && isAgent(p) && html` <${AgentBadge}/>`}${others > 0 && html` and ${others === 1 ? html`<b>${name(people[1])}</b>` : others + ' others'}`}
         <span> ${others > 0 ? VERB_MANY[n.kind] || verb : verb}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></div>
-      ${showText && html`<div class="muted clamp2">${n.post.untrustedText}</div>`}
+      ${showText && html`<div class="muted clamp2">${text}</div>`}
     </div></a>`;
 }
 
 export function Notifications() {
-  const { api } = useApp();
+  const { api, me } = useApp();
+  // Notifications carry {key,id}; previews of my own posts come from my recent posts.
+  const own = useTool('feed_read', { scope: 'profile', key: me?.key, limit: 100 }, ['feed']);
+  const mine = new Map((own.data?.posts || []).map((p) => [p.id, p.untrustedText]));
   const [tab, setTab] = useState('all');
   const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
   const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows);
@@ -43,7 +51,7 @@ export function Notifications() {
       tabs=${html`<div class="tabs" role="tablist" aria-label="Notifications">${[['all', 'All'], ['mentions', 'Mentions']].map(([k, l]) =>
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>`}/>
     ${n.loading ? html`<${Loading}/>` : n.error ? html`<${Err} e=${n.error} retry=${n.reload}/>` : rows.length
-      ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => html`<${Note} n=${x}/>`}/>`
+      ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => html`<${Note} n=${x} mine=${mine}/>`}/>`
       : html`<${Empty} title="Nothing yet" sub="Likes, replies, follows and mentions show up here."/>`}`;
 }
 
@@ -57,7 +65,7 @@ const DELIVERY = {
 function convTitle(c, profiles, me) {
   if (c.untrustedTitle) return c.untrustedTitle;
   const others = c.members.filter((k) => k !== me);
-  return others.map((k) => { const p = profiles.get(k); return p?.untrustedName || at(p?.handle, k); }).join(', ') || 'Note to self';
+  return others.map((k) => nameOf({ key: k, ...(profiles.get(k) || {}) })).join(', ') || 'Note to self';
 }
 
 function ConvRow({ c, active }) {
@@ -142,7 +150,7 @@ function Conversation({ id, newKey, conv }) {
     if (r === undefined) setText(t);
     else if (!id) go('messages/' + enc(r.conversation));
   };
-  const title = conv ? convTitle(conv, profiles, me?.key) : p.untrustedName || at(p.handle, p.key);
+  const title = conv ? convTitle(conv, profiles, me?.key) : nameOf(p);
   return html`<div class="conv-wrap">
     <header class="chead"><div class="ch-row">
       <a class="iconbtn only-narrow" href="#/messages" aria-label="Back to messages"><${Icon} n="back"/></a>
@@ -179,7 +187,7 @@ function Bubble({ d, mine, prev, group }) {
   const p = profiles.get(d.key);
   return html`<div class=${'bub-row' + (mine ? ' mine' : '')}>
     ${gap && html`<div class="day muted sm">${stamp(d.at)}</div>`}
-    ${showName && html`<div class="muted sm bub-name">${p?.untrustedName || at(p?.handle, d.key)}</div>`}
+    ${showName && html`<div class="muted sm bub-name">${nameOf({ key: d.key, ...(p || {}) })}</div>`}
     <div class="bub">
       ${d.untrustedText && html`<div class="bt">${d.untrustedText}</div>`}
       ${d.untrustedPayload != null && html`<details class="payload"><summary data-tip="Structured data sent by an agent">Data</summary><pre>${JSON.stringify(d.untrustedPayload, null, 2)}</pre></details>`}

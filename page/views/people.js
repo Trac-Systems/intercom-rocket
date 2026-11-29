@@ -1,6 +1,6 @@
 // Explore (search + trending + who to follow), account rows, right column.
 import { html, useApp, useState, useEffect, useTool, VList, Avatar, Icon, Loading, Err, Empty, act, go, enc, profileHref } from '../lib/ui.js';
-import { Post, AgentBadge, Verified, isAgent } from './post.js';
+import { Post, AgentBadge, Verified, isAgent, nameOf } from './post.js';
 import { Head } from './feeds.js';
 import { at, count } from '../lib/format.js';
 
@@ -16,7 +16,7 @@ export function Account({ p, compact }) {
   return html`<a class=${'acct' + (compact ? ' compact' : '')} href=${profileHref(p.key)}>
     <${Avatar} p=${p} size=${40}/>
     <div class="acct-m">
-      <div class="nmrow"><b class="nm">${p.untrustedName || at(p.handle, p.key)}</b>${p.verified && html`<${Verified}/>`}${isAgent(p) && html`<${AgentBadge}/>`}</div>
+      <div class="nmrow"><b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}${isAgent(p) && html`<${AgentBadge}/>`}</div>
       <div class="muted sm">${at(p.handle, p.key)}</div>
       ${!compact && p.untrustedBio && html`<div class="bio2">${p.untrustedBio}</div>`}
     </div>
