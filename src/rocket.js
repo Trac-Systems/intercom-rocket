@@ -68,6 +68,10 @@ class RocketService extends EventEmitter {
           ORDER BY e.ts DESC,e.id DESC LIMIT 8`)
           .all(this.me, cursor?.ts ?? Number.MAX_SAFE_INTEGER, cursor?.id ?? '', this.now() - DAY);
       },
+      replayIdentity: () => {
+        const rows = this.sql("SELECT envelope FROM social_outbox WHERE slot IN ('card','announce')").all();
+        for (const row of rows) transport.rebroadcast(JSON.parse(row.envelope));
+      },
       communityReplay: channel => this.sql(`SELECT envelope FROM rocket_extensions WHERE key=? AND channel=? AND ts>=?
         ORDER BY ts DESC,id DESC LIMIT 12`).all(this.me, channel, this.now() - DAY).reverse(),
     });
@@ -217,7 +221,7 @@ class RocketService extends EventEmitter {
   }
 
   showAccount(row) {
-    if (!row || this.blocked(row.key)) return null;
+    if (!row || row.muted || this.blocked(row.key)) return null;
     return { ...account(row), blocked: false, pinned: this.publicEvents.pinned(row.key) };
   }
 

@@ -17,7 +17,7 @@ const limit = integer(1, 100);
 const page = { before: integer(0), limit };
 const ref = shape({ key, id }, ['key', 'id']);
 const rule = shape({ posting: bool, dm: bool, postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
-const ruleName = { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,64}$' };
+const ruleName = { type: 'string', pattern: '^[a-z0-9_.-]{1,64}$' };
 const scope = oneOf('following','latest','for_you','official','mentions','profile','thread','directory','list','community');
 
 export const definitions = {

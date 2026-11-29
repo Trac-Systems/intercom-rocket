@@ -12,7 +12,7 @@ import { callTool, errorResult, metadata } from './tools.js';
 const ticketsFor = 60_000;
 const sessionsFor = 12 * 60 * 60_000;
 const limit = 32 * 1024;
-const allowed = /^[a-zA-Z0-9_.-]{1,64}$/u;
+const allowed = /^[a-z0-9_.-]{1,64}$/u;
 const nonce = /^[A-Za-z0-9_-]{22,128}$/u;
 const bytes = () => randomBytes(32).toString('base64url');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' &&
@@ -168,8 +168,8 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
     res.setHeader('cross-origin-resource-policy', embedder ? 'same-site' : 'same-origin');
     try {
       const host = req.headers.host;
-      const origin = 'http://' + host;
       requireThat(host === '127.0.0.1:' + bound || host === 'localhost:' + bound, 'bad_host', 'Use the Rocket loopback origin');
+      const origin = new URL('http://' + host).origin;
       requireThat(!req.headers.origin || req.headers.origin === origin, 'forbidden', 'Cross-origin request refused');
       requireThat(typeof req.url === 'string' && req.url.startsWith('/') && !req.url.startsWith('//'), 'invalid_argument', 'Invalid request target');
       const url = new URL(req.url, origin);
@@ -221,7 +221,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
         await body(req);
         const ticket = bytes();
         setBounded(tickets, ticket, { expires: Date.now() + ticketsFor }, 32);
-        return ok(res, { url: origin + '/#ticket=' + ticket, expiresIn: ticketsFor / 1000 });
+        return ok(res, { url: 'http://' + host + '/#ticket=' + ticket, expiresIn: ticketsFor / 1000 });
       }
       if (path === api + 'access' && method === 'POST') {
         requireThat(caller.kind === 'owner' && !auth.session, 'forbidden', 'Owner command authorization required');

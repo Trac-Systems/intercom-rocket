@@ -9,7 +9,7 @@ Rocket serves the browser page and this API on the same HTTP loopback origin. Ev
 | GET `/` | — | Page entry point |
 | POST `/api/v1/session` | `{ticket}` | `{ok:true,data:{expiresAt}}` and a SameSite=Strict, HttpOnly session cookie |
 | POST `/api/v1/session/end` | `{}` | `{ok:true,data:{}}`, clears the session |
-| GET `/api/v1/status` | — | `{ok:true,data:{running,key,network:{peers}}}` |
+| GET `/api/v1/status` | — | `{ok:true,data:{running,key,port,mode,network:{peers,channels,relay}}}` |
 | GET `/api/v1/tools` | — | `{ok:true,data:{tools:[{name,description,inputSchema}]}}` |
 | POST `/api/v1/tools/<operation>` | Tool arguments as one JSON object, such as `{"scope":"for_you","limit":20}` | `{ok:true,data:…}` |
 | GET `/api/v1/events` | Optional `Last-Event-ID` | Server-sent events |
@@ -17,7 +17,7 @@ Rocket serves the browser page and this API on the same HTTP loopback origin. Ev
 
 Authenticated requests use either a bearer token from the private Rocket data directory or the browser session cookie. The browser receives a 60-second, single-use dashboard ticket in the URL fragment from `rocket open` or AgentHub. The page reads `#ticket=<ticket>`, removes the fragment from browser history and exchanges the ticket with a same-origin JSON POST. A same-origin session then works with `fetch` and `EventSource`. The loopback API validates Host and Origin. `AGENT_HUB_ORIGIN` enables framing by the named AgentHub loopback origin.
 
-`rocket mcp` uses the default agent credential. `rocket access grant agent|app NAME` provisions a named bearer credential in the private data directory. Use `rocket mcp --agent NAME` or `--app NAME` to connect it. `rocket access revoke agent|app NAME` invalidates it. The owner browser and `rocket mcp --owner` can change owner controls. These commands are local to the OS account that can access the relevant private files.
+`rocket mcp` uses the default agent credential. `rocket access grant agent|app NAME` provisions a named bearer credential in the private data directory. Use lowercase letters, digits, dots, underscores and hyphens in names. Use `rocket mcp --agent NAME` or `--app NAME` to connect it. `rocket access revoke agent|app NAME` invalidates it. The owner browser and `rocket mcp --owner` can change owner controls. These commands are local to the OS account that can access the relevant private files.
 
 JSON mutations require `Content-Type: application/json`. Failures use `{ok:false,error:{code,message}}` and the HTTP status below. MCP additionally sets `isError`. Absent credentials or expired sessions are `401 unauthorized`, forbidden actions `403 forbidden`, unknown routes or missing objects `404 not_found`, invalid JSON and arguments `400 invalid_argument`, stale/conflicting actions `409 conflict`, oversized bodies `413 too_large`, unsupported content `415 unsupported_media_type`, wrong Host `421 bad_host`, exhausted rates `429 rate_limited`, and unexpected failure `500 internal`.
 

@@ -19,12 +19,13 @@ export class RocketNetwork {
   #rate = new Map();
   #byAuthor = new Map();
 
-  constructor({ transport, social, now, receive, retry, replay, communityReplay, log, transaction }) {
+  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, log, transaction }) {
     this.transport = transport;
     this.social = social;
     this.now = now;
     this.receive = receive;
     this.replay = replay;
+    this.replayIdentity = replayIdentity;
     this.communityReplay = communityReplay;
     this.log = log;
     this.transaction = transaction;
@@ -118,13 +119,15 @@ export class RocketNetwork {
   }
 
   requestCommunity(channel) {
-    setTimeout(() => {
-      if (!this.#closed && this.#joined.has(channel)) this.transport.send(channel, { t: 'rocket_want', v: 1 });
-    }, 750).unref();
+    for (const delay of [750, 6500]) {
+      setTimeout(() => {
+        if (!this.#closed && this.#joined.has(channel)) this.transport.send(channel, { t: 'rocket_want', v: 1 });
+      }, delay).unref();
+    }
   }
 
   #answerCommunity(channel, now) {
-    if (now - (this.#communityReplay.get(channel)?.at ?? -Infinity) < 30_000) return;
+    if (now - (this.#communityReplay.get(channel)?.at ?? -Infinity) < 5000) return;
     const timer = setTimeout(() => {
       if (this.#closed || !this.#joined.has(channel)) return;
       try {
@@ -161,6 +164,7 @@ export class RocketNetwork {
     if (this.#replayTimer || this.now() - this.#lastReplay < 45_000) return;
     const step = () => {
       if (this.#closed) return;
+      if (!this.#replayCursor) this.replayIdentity();
       const items = this.replay(this.#replayCursor);
       if (!items.length) {
         this.#replayCursor = undefined;

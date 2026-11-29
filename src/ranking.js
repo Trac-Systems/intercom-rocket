@@ -1,4 +1,5 @@
 import { DAY, refKey, requireThat } from './shared.js';
+import { extractText } from '../packages/social/src/validate.js';
 
 export const WEIGHTS = Object.freeze({
   reply: 5, quote: 5, share: 2.118, repost: 1, like: 0.708, click: 0.274, link: 0.2, dwell: 0.05, report: -234,
@@ -68,10 +69,11 @@ export class Ranking {
       WHERE ts>=? AND following=1 AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key IN (author,target))
       ORDER BY ts DESC LIMIT 4096`).all(since);
     const interactions = [
-      ...this.sql(`SELECT key AS author,target_key AS target,1 AS strength FROM likes WHERE ts>=?
+      ...this.sql(`SELECT key AS author,target_key AS target,target_id AS id,1 AS strength FROM likes WHERE ts>=?
         AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key IN (key,target_key))
         ORDER BY ts DESC LIMIT 2048`).all(since),
-      ...this.sql(`SELECT key AS author,coalesce(parent_key,target_key) AS target,CASE WHEN t='reply' THEN 2 ELSE 1 END AS strength
+      ...this.sql(`SELECT key AS author,coalesce(parent_key,target_key) AS target,coalesce(parent_id,target_id) AS id,
+        CASE WHEN t='reply' THEN 2 ELSE 1 END AS strength
         FROM posts WHERE ts>=? AND coalesce(parent_key,target_key) IS NOT NULL AND
         NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key IN (key,parent_key,target_key))
         ORDER BY ts DESC,id DESC,key DESC LIMIT 2048`).all(since),
@@ -90,10 +92,10 @@ export class Ranking {
     for (const edge of activeEdges) {
       if (followed.has(edge.author)) friends.set(edge.target, (friends.get(edge.target) ?? 0) + 1);
     }
-    return { followed, trust, mutual, affinity, friends };
+    return { followed, trust, mutual, affinity, friends, interactions };
   }
 
-  #candidates(before) {
+  #candidates(before, { followed: follows, interactions }) {
     const since = this.now() - AGE;
     const rows = this.sql(`SELECT p.key,p.id FROM posts p WHERE p.ts>=? AND p.ts<?
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key IN (p.key,p.parent_key,p.target_key))
@@ -101,9 +103,18 @@ export class Ranking {
     const authorRows = this.sql('SELECT key,id,ts FROM posts WHERE key=? AND ts>=? AND ts<? ORDER BY ts DESC,id DESC LIMIT 10');
     const followed = this.sql('SELECT key FROM follows').all().flatMap(({ key }) => authorRows.all(key, since, before))
       .sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id) || b.key.localeCompare(a.key)).slice(0, CANDIDATES);
+    const engaged = new Map();
+    for (const { target: key, id, author, strength } of interactions) {
+      if (!id) continue;
+      const identity = refKey({ key, id });
+      const row = engaged.get(identity) ?? { key, id, evidence: 0 };
+      row.evidence += strength * (follows.has(author) ? 3 : 1);
+      engaged.set(identity, row);
+    }
+    const popular = [...engaged.values()].sort((a, b) => b.evidence - a.evidence).slice(0, 100);
     const merged = new Map();
-    for (const ref of [...rows, ...followed]) merged.set(refKey(ref), ref);
-    return [...merged.values()].map(this.post).filter(Boolean);
+    for (const ref of [...rows, ...followed, ...popular]) merged.set(refKey(ref), ref);
+    return [...merged.values()].map(this.post).filter(post => post && Date.parse(post.at) >= since && Date.parse(post.at) < before);
   }
 
   #context(caller) {
@@ -162,7 +173,7 @@ export class Ranking {
       if (!scores.has(identity)) scores.set(identity, this.#score(post, context));
       return scores.get(identity);
     };
-    for (const post of this.#candidates(before)) {
+    for (const post of this.#candidates(before, context)) {
       if (this.filtered(post, words) || seen.get(caller, post.key, post.id)) continue;
       let parent = post.parent;
       let branch = refKey(post);
@@ -219,9 +230,25 @@ export class Ranking {
     for (const row of this.social.timeline({ scope: 'profile', key: this.me, limit: 40 })) {
       for (const value of [...row.tags, ...row.tickers.map(item => item.sym)]) interests.add(value.toLowerCase());
     }
-    return accounts.filter(account => account.key !== this.me && account.key !== this.social.rootKey && !context.followed.has(account.key))
+    const topics = new Map();
+    const recent = this.sql(`SELECT key,text FROM social_visible_posts WHERE ts>=? AND text<>''
+      ORDER BY ts DESC,id DESC,key DESC LIMIT 1000`).all(context.now - 7 * DAY);
+    for (const { key, text } of recent) {
+      const { tags, tickers } = extractText(text);
+      const matches = topics.get(key) ?? new Set();
+      for (const topic of [...tags, ...tickers.map(item => item.sym.toLowerCase())]) {
+        if (interests.has(topic)) matches.add(topic);
+      }
+      if (matches.size) topics.set(key, matches);
+    }
+    const candidates = new Map(accounts.map(account => [account.key, account]));
+    const hidden = this.sql('SELECT 1 FROM social_hidden WHERE key=?');
+    for (const [key] of [...context.friends].sort((a, b) => b[1] - a[1]).slice(0, 200)) {
+      if (!candidates.has(key) && !hidden.get(key)) candidates.set(key, { key, unknown: true });
+    }
+    return [...candidates.values()].filter(account => account.key !== this.me && account.key !== this.social.rootKey && !context.followed.has(account.key))
       .map(account => ({ account, score: 3 * (context.friends.get(account.key) ?? 0) + 200 * (context.trust.get(account.key) ?? 0) +
-        (account.topics ?? []).filter(topic => interests.has(topic.toLowerCase())).length }))
+        (topics.get(account.key)?.size ?? 0) + (account.topics ?? []).filter(topic => interests.has(topic.toLowerCase())).length }))
       .sort((a, b) => b.score - a.score || a.account.key.localeCompare(b.account.key)).slice(0, limit).map(row => row.account);
   }
 }
