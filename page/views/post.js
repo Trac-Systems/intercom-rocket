@@ -115,26 +115,29 @@ function More({ post }) {
 function Actions({ post, local, setLocal }) {
   const { api, compose } = useApp();
   const ref = { key: post.key, id: post.id };
+  // Optimistic: show the change now; on failure drop the override so the server value shows again.
+  const undo = (...keys) => setLocal((o) => { const n = { ...o }; for (const k of keys) delete n[k]; return n; });
   const toggle = (k, op, field) => () => {
-    if (local[k]) return;
-    setLocal({ ...local, [k]: true, [field]: (post[field] || 0) + 1 });
-    act(() => api.tool(op, ref)).then((r) => { if (r === undefined) setLocal({ ...local }); });
+    if (local[k] ?? post[k]) return;
+    setLocal((o) => ({ ...o, [k]: true, [field]: (post[field] || 0) + 1 }));
+    act(() => api.tool(op, ref)).then((r) => { if (r === undefined) undo(k, field); });
   };
   const bm = () => {
-    const on = !local.bookmarked;
-    setLocal({ ...local, bookmarked: on });
-    act(() => api.tool('bookmark', on ? ref : { ...ref, remove: true }), on ? 'Bookmarked' : 'Removed from bookmarks');
+    const on = !(local.bookmarked ?? post.bookmarked);
+    setLocal((o) => ({ ...o, bookmarked: on }));
+    act(() => api.tool('bookmark', on ? ref : { ...ref, remove: true }), on ? 'Bookmarked' : 'Removed from bookmarks').then((r) => { if (r === undefined) undo('bookmarked'); });
   };
+  const liked = local.liked ?? post.liked, reposted = local.reposted ?? post.reposted, bookmarked = local.bookmarked ?? post.bookmarked;
   return html`<div class="acts" onClick=${(e) => e.stopPropagation()}>
     <button class="act" aria-label=${`Reply, ${post.replies || 0}`} data-tip="Reply" onClick=${() => compose({ mode: 'reply', post })}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
-    <${Pop} label=${`Repost, ${local.reposts ?? post.reposts ?? 0}`} tip="Repost or quote" cls=${'act rp' + (local.reposted ? ' on' : '')}
+    <${Pop} label=${`Repost, ${local.reposts ?? post.reposts ?? 0}`} tip="Repost or quote" cls=${'act rp' + (reposted ? ' on' : '')}
       btn=${html`<${Icon} n="repost"/><span class="num">${count(local.reposts ?? post.reposts)}</span>`}>
       ${(close) => html`<div class="menu" role="menu">
-        <button role="menuitem" disabled=${local.reposted} onClick=${() => { close(false); toggle('reposted', 'repost', 'reposts')(); }}><${Icon} n="repost"/>Repost</button>
+        <button role="menuitem" disabled=${reposted} onClick=${() => { close(false); toggle('reposted', 'repost', 'reposts')(); }}><${Icon} n="repost"/>Repost</button>
         <button role="menuitem" onClick=${() => { close(false); compose({ mode: 'quote', post }); }}><${Icon} n="quote"/>Quote</button></div>`}
     <//>
-    <button class=${'act lk' + (local.liked ? ' on' : '')} aria-pressed=${!!local.liked} aria-label=${`Like, ${local.likes ?? post.likes ?? 0}`} data-tip="Like" onClick=${toggle('liked', 'like', 'likes')}><${Icon} n="like"/><span class="num">${count(local.likes ?? post.likes)}</span></button>
-    <button class=${'act bm' + (local.bookmarked ? ' on' : '')} aria-pressed=${!!local.bookmarked} aria-label="Bookmark" data-tip="Bookmark" onClick=${bm}><${Icon} n="bookmark"/></button>
+    <button class=${'act lk' + (liked ? ' on' : '')} aria-pressed=${!!liked} aria-label=${`Like, ${local.likes ?? post.likes ?? 0}`} data-tip="Like" onClick=${toggle('liked', 'like', 'likes')}><${Icon} n="like"/><span class="num">${count(local.likes ?? post.likes)}</span></button>
+    <button class=${'act bm' + (bookmarked ? ' on' : '')} aria-pressed=${!!bookmarked} aria-label="Bookmark" data-tip="Bookmark" onClick=${bm}><${Icon} n="bookmark"/></button>
     ${post.ranking ? html`<${Why} post=${post}/>` : html`<span></span>`}
     <${More} post=${post}/>
   </div>`;
@@ -157,8 +160,15 @@ export function Post({ post: p0, detail, line, under }) {
   const { profiles } = useApp();
   const repost = p0.kind === 'repost' && p0.target && p0.target.untrustedText != null ? p0 : null;
   const post = repost ? { ...p0.target, ranking: p0.ranking } : p0;
-  const [local, setLocal] = useState({ bookmarked: !!post.bookmarked, liked: !!post.liked, reposted: !!post.reposted });
-  useEffect(() => setLocal({ bookmarked: !!post.bookmarked, liked: !!post.liked, reposted: !!post.reposted }), [post.key, post.id, post.likes, post.reposts, post.bookmarked]);
+  // Local overrides for like/repost/bookmark; each drops once a refetch shows the server agrees.
+  const [local, setLocal] = useState({});
+  useEffect(() => setLocal((o) => {
+    const n = { ...o };
+    if ('liked' in n && !!post.liked === n.liked) { delete n.liked; delete n.likes; }
+    if ('reposted' in n && !!post.reposted === n.reposted) { delete n.reposted; delete n.reposts; }
+    if ('bookmarked' in n && !!post.bookmarked === n.bookmarked) delete n.bookmarked;
+    return n;
+  }), [post.liked, post.reposted, post.bookmarked, post.likes, post.reposts]);
   const prof = { ...(profiles.get(post.key) || {}), ...post };
   const open = (e) => {
     if (detail || e.target.closest('a,button,.pop,.poll')) return;
