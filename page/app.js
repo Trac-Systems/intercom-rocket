@@ -1,5 +1,5 @@
 // Rocket page entry. Same files standalone (`rocket open`) and inside the AgentHub iframe.
-import { html, render, Ctx, setApi, useState, useEffect, useCallback, useRoute, useTool, invalidate, installTips, Toasts, Icon, Avatar, go } from './lib/ui.js';
+import { html, render, Ctx, setApi, useState, useEffect, useCallback, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, Icon, Avatar, go } from './lib/ui.js';
 import { createApi, ticketFrom, stripTicket, ApiError } from './lib/api.js';
 import { Home, Thread, Bookmarks, Profile } from './views/feeds.js';
 import { Explore, Side } from './views/people.js';
@@ -134,6 +134,7 @@ function SignedOut({ why }) {
 async function boot() {
   applyTheme(readTheme());
   installTips();
+  installTabKeys();
   if (window.top !== window.self) document.documentElement.classList.add('embedded');
   const root = document.getElementById('rocket');
   const ticket = ticketFrom(location.hash);

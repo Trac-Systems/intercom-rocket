@@ -147,3 +147,29 @@ test('runs inside the AgentHub iframe sandbox', async () => {
   await f.locator('.post').first().waitFor();
   await ctx.close();
 });
+
+test('a scrolled reader gets a New posts pill instead of a jump', async () => {
+  const pg = await page();
+  await pg.getByRole('tab', { name: 'Latest' }).click();
+  await settle(pg);
+  await pg.mouse.wheel(0, 3000);
+  await pg.waitForTimeout(300);
+  const w = env.server.world;
+  w.mk(w.accounts[3], Date.now(), { untrustedText: 'Fresh post while you read' });
+  env.server.change('feed');
+  await pg.waitForSelector('.newposts');
+  assert.ok(!(await pg.textContent('main')).includes('Fresh post while you read'));
+  await pg.click('.newposts');
+  await pg.waitForFunction(() => document.querySelector('.post .txt')?.textContent.includes('Fresh post while you read'));
+  await pg.context().close();
+});
+
+test('tabs move with arrow keys', async () => {
+  const pg = await page();
+  await pg.getByRole('tab', { name: 'For you' }).focus();
+  await pg.keyboard.press('ArrowRight');
+  assert.equal(await pg.getByRole('tab', { name: 'Following' }).getAttribute('aria-selected'), 'true');
+  await pg.keyboard.press('End');
+  assert.equal(await pg.getByRole('tab', { name: 'Latest' }).getAttribute('aria-selected'), 'true');
+  await pg.context().close();
+});

@@ -50,7 +50,7 @@ export function useTool(op, args, areas = []) {
  * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value.
  * Refresh keeps already loaded pages' length.
  */
-export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at)) {
+export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null) {
   const { api } = useApp();
   const argKey = JSON.stringify(args);
   const [st, setSt] = useState({ rows: [], data: null, error: null, loading: true, done: false });
@@ -86,8 +86,12 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at)) {
     );
   }, [op, argKey]);
   useEffect(() => { setSt({ rows: [], data: null, error: null, loading: true, done: false }); first(); }, [first]);
-  useAreas(areas, first);
-  return { ...st, more, reload: first };
+  // While the reader is scrolled down, a change only raises `pending`; `flush()` applies it.
+  const [pending, setPending] = useState(false);
+  const onChange = useCallback(() => { if (hold?.()) setPending(true); else first(); }, [first]);
+  useAreas(areas, onChange);
+  const flush = useCallback(() => { setPending(false); first(); }, [first]);
+  return { ...st, more, reload: first, pending, flush };
 }
 
 const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));
@@ -271,6 +275,20 @@ export function installTips() {
   document.addEventListener('focusout', hide);
   document.addEventListener('scroll', hide, true);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+}
+
+/* ---------- tablists: arrow keys move between tabs (WAI-ARIA pattern) ---------- */
+export function installTabKeys() {
+  document.addEventListener('keydown', (e) => {
+    const tab = /** @type {HTMLElement} */ (e.target).closest?.('[role="tab"]');
+    if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = [...tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]')];
+    const i = tabs.indexOf(tab);
+    const j = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    e.preventDefault();
+    /** @type {HTMLElement} */ (tabs[j]).focus();
+    /** @type {HTMLElement} */ (tabs[j]).click();
+  });
 }
 
 /* ---------- toast ---------- */

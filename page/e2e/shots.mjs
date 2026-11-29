@@ -62,6 +62,18 @@ try {
       await pg.context().close();
     }
   }
+  // AgentHub dashboard tab (sandboxed iframe), desktop, both themes.
+  for (const theme of ['dark', 'light']) {
+    const ctx = await env.browser.newContext({ ...DESKTOP, colorScheme: theme });
+    const pg = await ctx.newPage();
+    await pg.goto(env.base + 'dev/hub');
+    await pg.frameLocator('iframe').locator('.post').first().waitFor();
+    await pg.waitForTimeout(400);
+    const file = join(OUT, `hub-embedded--desktop--${theme}.png`);
+    await pg.screenshot({ path: file });
+    files.push(file);
+    await ctx.close();
+  }
 } finally { await env.close(); }
 console.log(files.length + ' screenshots in ' + OUT);
 if (problems.length) { console.log(problems.join('\n')); process.exitCode = 1; }

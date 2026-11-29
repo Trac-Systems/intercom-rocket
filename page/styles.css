@@ -116,6 +116,8 @@ main { width: 600px; flex: none; min-height: 100dvh; border-left: 1px solid var(
 .tabs > .on::after { content: ""; position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); width: min(56px, 70%); height: 4px; border-radius: 2px; background: var(--grad); }
 .tabs.sticky2 { border-bottom: 1px solid var(--line); }
 .sect { font-size: 19px; font-weight: 700; padding: 18px 16px 8px; display: flex; align-items: center; gap: 6px; }
+.newposts { position: sticky; top: calc(var(--top) + 118px); z-index: 4; display: flex; align-items: center; gap: 6px; margin: 8px auto -44px; height: 36px; padding: 0 16px; border: 0; border-radius: 999px; background: var(--grad); color: var(--on-grad); font-weight: 700; cursor: pointer; box-shadow: 0 8px 20px -8px rgba(197, 68, 89, .7); }
+.newposts .i { width: 16px; height: 16px; stroke-width: 2.2; }
 .notice { padding: 10px 16px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--surface); }
 
 /* ---------- controls ---------- */
@@ -131,6 +133,7 @@ main { width: 600px; flex: none; min-height: 100dvh; border-left: 1px solid var(
 .btn.danger { background: var(--bad); color: #fff; }
 .btn.danger-t { color: var(--bad); }
 .btn:disabled { opacity: .45; cursor: default; filter: none; }
+.btn.primary:disabled { background: var(--surface-2); color: var(--faint); opacity: 1; }
 .btn.following:hover { color: var(--bad); border-color: var(--bad-soft); background: var(--bad-soft); }
 .iconbtn { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; border: 0; background: none; color: var(--ink); cursor: pointer; flex: none; }
 .iconbtn:hover { background: var(--hover); }
@@ -403,6 +406,13 @@ button.po:hover { background: var(--accent-soft); }
 .gate code { background: var(--surface); padding: 2px 6px; border-radius: 6px; }
 
 /* ---------- responsive ---------- */
+.nav > * { flex: none; }
+@media (max-height: 760px) and (min-width: 701px) {
+  .brand { padding-bottom: 6px; }
+  .nav-i { padding-top: 7px; padding-bottom: 7px; font-size: 16px; }
+  .post-btn { margin-top: 8px; height: 44px; }
+  .me-card { margin-top: 12px; }
+}
 @media (max-width: 1280px) {
   .nav { width: 88px; align-items: center; padding: 10px 8px; }
   .nav .nl, .brand .word { display: none; }

@@ -27,12 +27,13 @@ function useSeen(on) {
 export function Feed({ args, empty, label = 'Posts', top, exclude }) {
   // For You is a ranked local 48-hour view: one ranked page, no time cursor.
   const ranked = args?.scope === 'for_you';
-  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed']);
+  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => scrollY > 400);
   const seen = useSeen(ranked);
   const rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
+    ${f.pending && html`<button class="newposts" onClick=${() => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); }}><${Icon} n="up"/>New posts</button>`}
     ${f.data?.notice && html`<div class="notice">${f.data.notice}</div>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
