@@ -240,7 +240,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
           </div></fieldset>`}
         <div class="cbar">
           ${mode === 'post' && !poll && html`<button class="iconbtn sm" aria-label="Add poll" data-tip="Poll" onClick=${() => setPoll({ options: ['', ''], hours: 24 })}><${Icon} n="poll"/></button>`}
-          ${mode === 'edit' && html`<span class="muted sm">Edits are signed and allowed for 15 minutes</span>`}
+          ${mode === 'edit' && html`<span class="info" tabindex="0" data-tip="Edits are signed and allowed for 15 minutes after posting. Nodes that saw the original may keep it."><${Icon} n="info"/></span>`}
           <span class="grow"></span>
           <span class=${'left num' + (left < 0 ? ' over' : left < 40 ? ' warn' : '')} aria-live="polite">${left < 60 ? left : ''}</span>
           <button class="btn primary" disabled=${!ok} onClick=${send}>${mode === 'reply' ? 'Reply' : mode === 'edit' ? 'Save' : 'Post'}</button>

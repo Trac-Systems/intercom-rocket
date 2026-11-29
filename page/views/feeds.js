@@ -86,7 +86,7 @@ export function Thread({ keyHex, id }) {
 
 export function Bookmarks() {
   const b = usePaged('bookmarks', {}, (d) => d.posts, ['bookmarks', 'feed']);
-  return html`<${Head} title="Bookmarks" sub="Only on this device"/>
+  return html`<${Head} title="Bookmarks" right=${html`<span class="info" tabindex="0" data-tip="Bookmarks stay on your node and are never shared"><${Icon} n="info"/></span>`}/>
     ${b.loading ? html`<${Loading}/>` : b.error ? html`<${Err} e=${b.error} retry=${b.reload}/>` : b.rows.length
       ? html`<${VList} items=${b.rows} keyOf=${pkey} label="Bookmarks" onEnd=${b.more} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} title="Save posts for later" sub="Bookmark a post and it shows up here."/>`}`;
