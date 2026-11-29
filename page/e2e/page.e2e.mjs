@@ -185,18 +185,18 @@ test('context notes: shown on the card, rated and added in the thread', async ()
   await pg.waitForSelector('.cnote');
   assert.match(await pg.textContent('.cnote'), /wash trades/);
   await go(pg, `post/${key}/${id}`);
-  await pg.waitForSelector('.notes .note');
-  assert.equal(await pg.locator('.notes .note').count(), 2);
-  assert.equal(await pg.locator('.notes .note.shown .badge.good').count(), 1);
-  const second = pg.locator('.notes .note').filter({ hasText: 'source is not named' });
+  await pg.waitForSelector('.notes .cxn');
+  assert.equal(await pg.locator('.notes .cxn').count(), 2);
+  assert.equal(await pg.locator('.notes .cxn.shown .badge.good').count(), 1);
+  const second = pg.locator('.notes .cxn').filter({ hasText: 'source is not named' });
   const before = w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful;
   await second.getByRole('button', { name: /Yes/ }).click();
-  await pg.waitForFunction(() => document.querySelector('.notes .note:not(.shown) .chipbtn[aria-pressed="true"]'));
+  await pg.waitForFunction(() => document.querySelector('.notes .cxn:not(.shown) .chipbtn[aria-pressed="true"]'));
   assert.equal(w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful, before + 1);
   await pg.getByRole('button', { name: 'Add note' }).click();
   await pg.fill('#note-ta', 'Volume source: example.org/venue-report');
   await pg.locator('dialog[open] button.primary').click();
-  await pg.waitForFunction(() => document.querySelectorAll('.notes .note').length === 3);
+  await pg.waitForFunction(() => document.querySelectorAll('.notes .cxn').length === 3);
   assert.ok(w.notes.get(k).some((n) => n.key === w.me.key));
   assert.equal(await pg.getByRole('button', { name: 'Add note' }).count(), 0);
   assert.deepEqual(pg.errors, []);
@@ -256,6 +256,27 @@ test('a community feed opens after joining', async () => {
   await pg.locator('.chead').getByRole('button', { name: 'Join' }).click();
   await pg.waitForSelector('main .composer');
   await settle(pg);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('For You keeps the posts being read after they are marked seen; new ones come through the pill', async () => {
+  const w = env.server.world;
+  const pg = await page();
+  await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg);
+  const first = await pg.locator('.post a.tm').first().getAttribute('href');
+  await pg.waitForTimeout(2200); // feed_seen fires after 1.5 s and the node emits a feed change
+  assert.ok(w.seen?.size > 0);
+  assert.equal(await pg.locator('.post a.tm').first().getAttribute('href'), first);
+  assert.equal(await pg.locator('.newposts').count(), 0);
+  const a = w.accounts.find((x) => x.handle === 'priya');
+  w.now = Date.now();
+  const p = w.mk(a, Date.now(), { untrustedText: 'Fresh for the ranked feed' }); p.likes = 400;
+  env.server.change('feed');
+  await pg.waitForSelector('.newposts');
+  await pg.click('.newposts');
+  await pg.waitForFunction(() => document.querySelector('.post .txt')?.textContent.includes('Fresh for the ranked feed'));
+  assert.ok(await pg.locator(`.post a.tm[href="${first}"]`).count() === 1);
   assert.deepEqual(pg.errors, []);
   await pg.context().close();
 });

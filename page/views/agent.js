@@ -83,16 +83,16 @@ function Owner() {
     ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => html`<section class="card" key=${name} aria-label=${name}>
       <div class="card-h"><${Icon} n="bot"/><b>${name}</b></div>
       ${RULES.filter(([k]) => k in r || k === 'posting' || k === 'dm').map(([k, l, tip]) => html`<div class="setrow" key=${k}>
-        <div><b>${l}</b><div class="muted sm">${tip}</div></div><${Switch} on=${r[k] !== false} label=${name + ' ' + l} onChange=${(v) => save('agents', name, { [k]: v })}/></div>`)}
+        <b tabindex="0" data-tip=${tip}>${l}</b><${Switch} on=${r[k] === true} label=${name + ' ' + l} onChange=${(v) => save('agents', name, { [k]: v })}/></div>`)}
       <div class="caps">
         <${Cap} label="Posts per hour" value=${r.postsPerHour} onSave=${(v) => save('agents', name, { postsPerHour: v })}/>
         <${Cap} label="Messages per hour" value=${r.dmsPerHour} onSave=${(v) => save('agents', name, { dmsPerHour: v })}/>
-      </div></section>`) : html`<p class="muted pad">No agents connected.</p>`}
+      </div></section>`) : html`<p class="muted pad">No agents yet.</p>`}
     <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that may post events to your timeline"><${Icon} n="info"/></span></h2>
     ${Object.keys(apps).length ? html`<section class="card">${Object.entries(apps).map(([name, r]) => html`<div class="setrow" key=${name}>
-        <div><b>${name}</b><div class="muted sm">${r.posting === false ? 'Not allowed to post' : (r.postsPerHour ? r.postsPerHour + ' posts per hour max' : 'Allowed to post')}</div></div>
-        <${Switch} on=${r.posting !== false} label=${'Allow ' + name + ' to post'} onChange=${(v) => save('apps', name, { posting: v })}/></div>`)}</section>`
-      : html`<p class="muted pad">No apps have asked to post.</p>`}`;
+        <div><b>${name}</b>${r.posting === true && r.postsPerHour ? html`<div class="muted sm num">${r.postsPerHour} per hour</div>` : ''}</div>
+        <${Switch} on=${r.posting === true} label=${'Allow ' + name + ' to post'} onChange=${(v) => save('apps', name, { posting: v })}/></div>`)}</section>`
+      : html`<p class="muted pad">No apps yet.</p>`}`;
 }
 
 function Cap({ label, value, onSave }) {
@@ -197,7 +197,7 @@ function TrustSeeds({ r }) {
           const known = !!(p.handle || p.untrustedName);
           return html`<div class="setrow seed" key=${k}>
             <a class="row gap-s grow" href=${profileHref(k)}><${Avatar} p=${p} size=${28}/>
-              ${k === me?.key ? html`<b>You</b>` : known ? html`<span><b>${nameOf(p)}</b> <span class="muted sm">${at(p.handle, k)}</span></span>` : html`<span class="mono muted">${shortKey(k)}</span>`}</a>
+              ${k === me?.key ? html`<b>You</b>` : known ? html`<span><b>${nameOf(p)}</b> <span class="muted sm">${at(p.handle, k)}</span></span>` : html`<span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(k)}</span>`}</a>
             <button class="iconbtn" aria-label=${'Stop trusting ' + (k === me?.key ? 'yourself' : at(p.handle, k))} data-tip="Remove" onClick=${() => save(seeds.filter((x) => x !== k))}><${Icon} n="x"/></button></div>`;
         })}
         <form class="row gap" onSubmit=${submit}>
@@ -236,7 +236,7 @@ function Display() {
     <div class="setrow"><div><b>Theme</b></div>
       <div class="seg" role="radiogroup" aria-label="Theme">${[['system', 'System'], ['dark', 'Dark'], ['light', 'Light']].map(([k, l]) =>
         html`<button role="radio" aria-checked=${theme === k} class=${theme === k ? 'on' : ''} onClick=${() => setTheme(k)}>${l}</button>`)}</div></div>
-    <div class="setrow"><div><b>Sign out of this browser</b><div class="muted sm">Open Rocket again from your agent or AgentHub to sign back in</div></div>
+    <div class="setrow"><b tabindex="0" data-tip="Open Rocket from AgentHub or run rocket open to sign in again">Sign out of this browser</b>
       <button class="btn ghost" onClick=${() => act(() => api.endSession()).then(() => location.reload())}>Sign out</button></div>
   </section>`;
 }

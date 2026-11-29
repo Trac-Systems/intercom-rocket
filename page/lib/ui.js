@@ -91,7 +91,13 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
   const onChange = useCallback(() => { if (hold?.()) setPending(true); else first(); }, [first]);
   useAreas(areas, onChange);
   const flush = useCallback(() => { setPending(false); first(); }, [first]);
-  return { ...st, more, reload: first, pending, flush };
+  /** Put rows on top (ranked feeds merge a fresh page above what the reader already has). */
+  const prepend = useCallback((add) => { setPending(false); setSt((p) => {
+    const have = new Set(p.rows.map(rowKey));
+    return { ...p, rows: add.filter((x) => !have.has(rowKey(x))).concat(p.rows) };
+  }); }, []);
+  const settle = useCallback(() => setPending(false), []);
+  return { ...st, more, reload: first, pending, flush, prepend, settle };
 }
 
 const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));

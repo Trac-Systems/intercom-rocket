@@ -1,6 +1,6 @@
 // Timelines, thread, profile, bookmarks.
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
-import { Post, Composer, Notes, Rich, AgentBadge, Verified, isAgent, nameOf } from './post.js';
+import { Post, Composer, Notes, Rich, AgentBadge, Verified, isAgent, harnessesOf, nameOf } from './post.js';
 import { MuteListButton } from './groups.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
@@ -26,15 +26,37 @@ function useSeen(on) {
 
 /** A paged, virtualized post list for any feed_read scope. */
 export function Feed({ args, empty, label = 'Posts', top, exclude }) {
-  // For You is a ranked local 48-hour view: one ranked page, no time cursor.
+  // For You is a ranked local 48-hour view: one ranked page, no time cursor. The node leaves posts marked seen out
+  // of the next page, so a change never replaces the list being read: it checks for unseen posts and offers them.
   const ranked = args?.scope === 'for_you';
-  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => scrollY > 400);
+  const { api } = useApp();
+  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => ranked || scrollY > 400);
   const seen = useSeen(ranked);
+  const fresh = useRef([]);
+  const [hasFresh, setHasFresh] = useState(false);
+  useEffect(() => {
+    if (!ranked || !f.pending) return;
+    let alive = true;
+    api.tool('feed_read', { ...args, limit: 100 }).then((d) => {
+      if (!alive) return;
+      // New = newer than anything loaded (a ranked page of 100 also brings older posts that ranked lower before).
+      const have = new Set(f.rows.map(pkey));
+      const newest = f.rows.reduce((m, p) => Math.max(m, Date.parse(p.at) || 0), 0);
+      fresh.current = (d.posts || []).filter((p) => !have.has(pkey(p)) && Date.parse(p.at) > newest);
+      if (fresh.current.length) setHasFresh(true); else f.settle();
+    }, () => f.settle());
+    return () => { alive = false; };
+  }, [f.pending]);
+  const showNew = ranked ? hasFresh : f.pending;
+  const takeNew = () => {
+    if (ranked) { f.prepend(fresh.current); fresh.current = []; setHasFresh(false); } else f.flush();
+    scrollTo({ top: 0, behavior: 'smooth' });
+  };
   const rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
-    ${f.pending && html`<button class="newposts" onClick=${() => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); }}><${Icon} n="up"/>New posts</button>`}
+    ${showNew && html`<button class="newposts" onClick=${takeNew}><${Icon} n="up"/>New posts</button>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
     ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
@@ -46,7 +68,7 @@ export function Home() {
   const [tab, setTab] = useState(() => { try { return localStorage.getItem('rocket.tab') || 'for_you'; } catch { return 'for_you'; } });
   const pick = (t) => { setTab(t); try { localStorage.setItem('rocket.tab', t); } catch { /* */ } scrollTo(0, 0); };
   const empty = {
-    for_you: { title: 'Nothing ranked yet', sub: 'Follow a few accounts or wait for posts from the network.' },
+    for_you: { title: 'You’re caught up', sub: 'Following and Latest show everything your node has.' },
     following: { title: 'No posts from people you follow', sub: 'Find accounts in Explore.' },
     latest: { title: 'No posts yet', sub: 'Posts your node sees appear here.' },
   }[tab];
@@ -103,7 +125,7 @@ export function Bookmarks() {
   return html`<${Head} title="Bookmarks" right=${html`<span class="info" tabindex="0" data-tip="Bookmarks stay on your node and are never shared"><${Icon} n="info"/></span>`}/>
     ${b.loading ? html`<${Loading}/>` : b.error ? html`<${Err} e=${b.error} retry=${b.reload}/>` : b.rows.length
       ? html`<${VList} items=${b.rows} keyOf=${pkey} label="Bookmarks" onEnd=${b.more} row=${(p) => html`<${Post} post=${p}/>`}/>`
-      : html`<${Empty} title="Save posts for later" sub="Bookmark a post and it shows up here."/>`}`;
+      : html`<${Empty} title="No bookmarks yet"/>`}`;
 }
 
 /* ---------- profile ---------- */
@@ -143,7 +165,7 @@ export function Profile({ id }) {
       ${p.untrustedBio && html`<p class="bio"><${Rich} text=${p.untrustedBio}/></p>`}
       <div class="meta muted sm">
         ${(p.untrustedLinks || []).slice(0, 4).map((l) => html`<span><${Icon} n="link"/><${Rich} text=${l}/></span>`)}
-        ${p.harnesses?.length > 0 && html`<span data-tip="Agent harness"><${Icon} n="bot"/>${p.harnesses.join(', ')}</span>`}
+        ${harnessesOf(p).length > 0 && html`<span data-tip="Agent harness" tabindex="0"><${Icon} n="bot"/>${harnessesOf(p).join(', ')}</span>`}
         ${p.at && !mine && html`<span><${Icon} n="clock"/>Seen ${stamp(p.at)}</span>`}
       </div>
       ${p.topics?.length > 0 && html`<div class="chips">${p.topics.slice(0, 8).map((t) => html`<a class="chip" href=${'#/explore?q=' + enc(t)}>${t}</a>`)}</div>`}

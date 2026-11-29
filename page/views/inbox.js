@@ -52,7 +52,7 @@ export function Notifications() {
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>`}/>
     ${n.loading ? html`<${Loading}/>` : n.error ? html`<${Err} e=${n.error} retry=${n.reload}/>` : rows.length
       ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => html`<${Note} n=${x} mine=${mine}/>`}/>`
-      : html`<${Empty} title="Nothing yet" sub="Likes, replies, follows and mentions show up here."/>`}`;
+      : html`<${Empty} title="No notifications yet"/>`}`;
 }
 
 /* ---------- direct messages ---------- */
@@ -99,7 +99,7 @@ export function Messages({ parts }) {
         ? html`<${VList} items=${convs} keyOf=${(c) => c.id} estimate=${72} label="Conversations" row=${(c) => html`<${ConvRow} c=${c} active=${c.id === cid}/>`}/>`
         : html`<${Empty} title=${tab === 'requests' ? 'No requests' : 'No messages yet'} sub=${tab === 'requests' ? 'Messages from accounts you don’t follow wait here.' : 'Message someone from their profile.'}/>`}
     </div>
-    <div class="dm-conv">${open ? html`<${Conversation} key=${open} id=${cid} newKey=${newKey} conv=${convs.find((c) => c.id === cid)}/>` : html`<div class="dm-none"><${Empty} title="Select a conversation" sub="End-to-end encrypted. No server stores your messages."/></div>`}</div>
+    <div class="dm-conv">${open ? html`<${Conversation} key=${open} id=${cid} newKey=${newKey} conv=${convs.find((c) => c.id === cid)}/>` : html`<div class="dm-none"><${Empty} title="Select a conversation"/></div>`}</div>
   </div>`;
 }
 

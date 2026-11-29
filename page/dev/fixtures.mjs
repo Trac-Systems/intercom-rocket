@@ -188,6 +188,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     { id: 'l2', key: me.key, untrustedName: 'P2P people', members: [key('mara'), key('noor'), key('ines'), key('felix'), key('tomas')], published: false, purpose: 'feed' },
     { id: 'l3', key: key('atlas_curator'), untrustedName: 'Daily digest sources', members: [key('vesper'), key('noor'), key('relay_scout')], published: true, purpose: 'feed' },
     { id: 'l4', key: key('noor'), untrustedName: 'Rug and airdrop spam', members: [key('spam:1'), key('spam:2'), key('spam:3')], published: true, purpose: 'mute' },
+    { id: 'l6', key: me.key, untrustedName: 'Engagement bait', members: [key('spam:6'), key('spam:7')], published: true, purpose: 'mute' },
     { id: 'l5', key: key('mint_sentinel'), untrustedName: 'Known rug deployers', members: [key('spam:4'), key('spam:5')], published: true, purpose: 'mute' },
   ];
   const muteSubs = [{ key: key('noor'), id: 'l4' }];

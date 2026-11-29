@@ -72,7 +72,7 @@ export function makeTools(w, change) {
       if (scope === 'directory') return { notice: '', accounts: w.accounts.map((x) => prof(x.key)) };
       if (scope === 'for_you') {
         const seen = new Map();
-        const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key).sort(byTime);
+        const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key && !w.seen?.has(p.key + '/' + p.id)).sort(byTime);
         const ranked = cand.map((p, i) => ({ ...p, ranking: score(p, i, seen) })).sort((x, y) => y.ranking.score - x.ranking.score);
         return { notice: '', posts: ranked.slice(0, lim(a)).map(deco) };
       }
@@ -113,7 +113,8 @@ export function makeTools(w, change) {
     post_pin(a) { w.me.pinned = a.remove ? null : { key: w.me.key, id: a.id }; change('profiles'); return { pinned: w.me.pinned }; },
     poll_vote(a) { const t = find(a.key, a.id); if (!t?.poll) throw E(404, 'not_found', 'Poll not found'); const o = t.poll.options.find((x) => x.id === a.option); if (!o) throw E(400, 'invalid_argument', 'Unknown option'); if (t.poll.myVote == null) { o.votes++; t.poll.myVote = o.id; } change('feed'); return { sent: true }; },
     why_post(a) { const r = T.feed_read({ scope: 'for_you', limit: 100 }).posts.find((p) => p.key === a.key && p.id === a.id); if (!r) throw E(404, 'not_found', 'Not in your For You view'); return { ranking: r.ranking }; },
-    feed_seen(a) { return { marked: (a.posts || []).length }; },
+    // Like src/ranking.js: For You leaves out what this caller has seen, and marking emits a feed change.
+    feed_seen(a) { const seen = (w.seen ||= new Set()); let n = 0; for (const p of a.posts || []) if (!seen.has(p.key + '/' + p.id)) { seen.add(p.key + '/' + p.id); n++; } if (n) change('feed'); return { marked: n }; },
     feed_signal(a) { (w.signals ||= []).push(a); return { recorded: true }; },
     feed_rerank(a) { return { saved: (a.posts || []).length }; },
     ranking_settings(a) {

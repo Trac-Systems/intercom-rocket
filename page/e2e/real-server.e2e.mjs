@@ -108,7 +108,7 @@ test('actions pass the real argument schemas', { skip }, async () => {
   const [k] = [...world.notes.keys()];
   const [nk, nid] = k.split('/');
   await pg.evaluate((r) => { location.hash = '#/' + r; }, `post/${nk}/${nid}`); await settle(pg);
-  await pg.locator('.notes .note').filter({ hasNot: pg.locator('.badge.good') }).first().getByRole('button', { name: /No/ }).click();
+  await pg.locator('.notes .cxn').filter({ hasNot: pg.locator('.badge.good') }).first().getByRole('button', { name: /No/ }).click();
   await pg.getByRole('button', { name: 'Add note' }).click();
   await pg.fill('#note-ta', 'Checked against the venue report.');
   await pg.locator('dialog[open] button.primary').click();

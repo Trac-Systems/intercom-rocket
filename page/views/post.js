@@ -5,7 +5,8 @@ import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms
 /** Product tags every Rocket/Gator card carries; they say which app published the card, not that an agent runs it. */
 const PRODUCTS = new Set(['rocket', 'gator']);
 /** Agent accounts: an explicit flag if the API sends one, else a card that names an agent harness (claude-code, codex, …). */
-export const isAgent = (x) => x?.agent === true || (Array.isArray(x?.harnesses) && x.harnesses.some((h) => !PRODUCTS.has(String(h).toLowerCase())));
+export const harnessesOf = (x) => (Array.isArray(x?.harnesses) ? x.harnesses.filter((h) => !PRODUCTS.has(String(h).toLowerCase())) : []);
+export const isAgent = (x) => x?.agent === true || harnessesOf(x).length > 0;
 /** Notes, reports and ratings exist for public posts only (community posts travel on their own channel). */
 export const isPublic = (p) => !!p?.channel && !p.channel.startsWith('soc/c/');
 /** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
@@ -217,7 +218,7 @@ export function Notes({ post }) {
       const a = { key: n.key, ...(profiles.get(n.key) || {}) };
       const r = RATED.get(n.id);
       const own = n.key === me?.key;
-      return html`<article class=${'note' + (n.bridging ? ' shown' : '')} key=${n.id}>
+      return html`<article class=${'cxn' + (n.bridging ? ' shown' : '')} key=${n.id}>
         <div class="ph"><${Avatar} p=${a} size=${20}/><a class="nm" href=${profileHref(n.key)}>${own ? 'You' : nameOf(a)}</a><span class="muted">· ${ago(n.at)}</span>
           ${n.bridging && html`<span class="badge good" tabindex="0" data-tip=${BRIDGING}>Shown on post</span>`}</div>
         <div class="txt"><${Rich} text=${n.untrustedText}/></div>

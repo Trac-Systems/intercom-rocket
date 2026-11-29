@@ -50,7 +50,7 @@ function ListEdit({ list, onClose }) {
       html`<button role="radio" aria-checked=${purpose === k} class=${purpose === k ? 'on' : ''} onClick=${() => setPurpose(k)}>${l}</button>`)}</div>`}
     <label class="field"><span>Name</span><input value=${name} maxlength="80" onInput=${(e) => setName(e.target.value)}/></label>
     <label class="field"><span>Add accounts</span><input value=${add} placeholder="@handle, @handle" onInput=${(e) => setAdd(e.target.value)}/></label>
-    <div class="setrow"><div><b>Publish</b><div class="muted sm">Signed and shared, up to 20 accounts</div></div><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
+    <div class="setrow"><b tabindex="0" data-tip="Signed and shared on your channel, up to 20 accounts">Publish</b><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
     <div class="row end gap">${list.id && html`<button class="btn ghost danger-t" onClick=${() => act(() => api.tool('list_set', { id: list.id, remove: true }), 'List deleted').then(() => { onClose(); go('lists'); })}>Delete</button>`}
       <span class="grow"></span><button class="btn primary" disabled=${!name.trim()} onClick=${save}>Save</button></div>
   <//>`;
@@ -81,7 +81,7 @@ function ListView({ id, by }) {
   const by_ = theirs ? profiles.get(by) || known.get(by) : null;
   const sub = x ? (mute ? 'Mute list · ' : '') + members(x.members.length) + (theirs ? ' · ' + at(by_?.handle, by) : '') : '';
   if (l.loading) return html`<${Head} title="List" back/><${Loading}/>`;
-  if (!x) return html`<${Head} title="List" back/><${Empty} title="List not found" sub=${theirs ? 'It may have been removed.' : ''}/>`;
+  if (!x) return html`<${Head} title="List" back/><${Empty} title="List not found"/>`;
   return html`<${Head} title=${x.untrustedName} sub=${sub} back
       right=${theirs ? (mute && html`<${MuteListButton} l=${x}/>`) : html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}
       tabs=${!mute && html`<div class="tabs" role="tablist" aria-label="List">${[['posts', 'Posts'], ['members', 'Accounts']].map(([k, lb]) =>
@@ -110,7 +110,7 @@ function CommunityIndex() {
     ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : html`
       ${joined.length > 0 && html`<h2 class="sect">Joined</h2>${joined.map(row)}`}
       ${other.length > 0 && html`<h2 class="sect">Discover</h2>${other.map(row)}`}
-      ${!items.length && html`<${Empty} title="No communities seen yet" sub="Create one, or wait for others to appear on the network."/>`}`}
+      ${!items.length && html`<${Empty} title="No communities yet"/>`}`}
     ${make && html`<${CommunityCreate} onClose=${() => setMake(false)}/>`}`;
 }
 
