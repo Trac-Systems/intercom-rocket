@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import DHT from 'hyperdht';
 import Hyperswarm from 'hyperswarm';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet } from '../../../test/loopback.js';
 import { keyFromSeed } from '../src/index.js';
 import { SidechannelTransport } from '../src/sidechannel-transport.js';
 import { relayFaults } from './helpers/blind-relay-faults.js';
@@ -16,8 +16,8 @@ const wallet = () => keyFromSeed(randomBytes(32).toString('hex'));
 // Every gator channel (official, own social, directory, price data) is a topic on the same Hyperswarm connection
 // between two peers, so one relayed connection must carry all of them. B accepts no direct connection at all.
 test('a peer that cannot connect directly gets social, directory and data channels through the relay', { timeout: 120_000 }, async t => {
-  const net = await createTestnet(3, { host: '127.0.0.1' });
-  const dir = mkdtempSync(join(import.meta.dirname, 'relay-ch-'));
+  const net = await createTestnet(3);
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'relay-ch-'));
   const nodes = [];
   t.after(async () => {
     try { await Promise.all(nodes.map(n => n.transport.close())); }

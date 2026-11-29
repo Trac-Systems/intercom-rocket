@@ -7,7 +7,7 @@ import { Hub } from './hub.js';
 export async function fixture(t) {
   const hub = new Hub();
   const root = hub.peer();
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const peers = [];
   t.after(async () => {

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMemoryHub, keyFromSeed, MemoryTransport } from '@gator/net';
+import { localPort } from '../../../test/loopback.js';
 import { startAddon } from '../src/addon.js';
 
 export const ROOT_SEED = '11'.repeat(32);
@@ -21,7 +22,7 @@ export async function until(check, { timeout = 8000, step = 10 } = {}) {
 /** Addons on one in-memory Intercom network (real framing, signatures and admission; PoW skipped). */
 export async function network(t) {
   const hub = createMemoryHub();
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   const running = [];
   t.after(async () => {
     for (const item of running.reverse()) await item.close().catch(() => {});
@@ -38,7 +39,7 @@ export async function network(t) {
     },
     async addon(options = {}) {
       const transport = options.transport ?? this.transport();
-      const addon = await startAddon({ dataDir: join(dir, 'peer' + n++), rootKey: ROOT, proofs: false,
+      const addon = await startAddon({ dataDir: join(dir, 'peer' + n++), rootKey: ROOT, proofs: false, controlPort: localPort(),
         profile: 'small', product: 'dex', ...options, transport });
       running.push(addon);
       return addon;

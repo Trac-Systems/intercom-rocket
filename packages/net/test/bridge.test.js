@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import test from 'node:test';
+import { localPort } from '../../../test/loopback.js';
 import { WebSocketServer } from 'ws';
 import { BridgeTransport, MemoryTransport, createMemoryHub, keyFromSeed } from '../src/index.js';
 
 async function fakeBridge(t, { requiresAuth = true, binary = false } = {}) {
   const wallet = keyFromSeed(randomBytes(32).toString('hex'));
   const token = randomBytes(24).toString('hex');
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const server = new WebSocketServer({ host: '127.0.0.1', port: localPort() });
   await once(server, 'listening');
   const host = {
     publicKey: wallet.publicKey.toString('hex'), token, url: 'ws://127.0.0.1:' + server.address().port,

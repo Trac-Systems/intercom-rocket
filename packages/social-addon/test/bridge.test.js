@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { localPort } from '../../../test/loopback.js';
 import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
@@ -28,7 +29,7 @@ function rootFrame(channel, message, ts = Date.now()) {
 
 /** A minimal SC-Bridge host (the protocol intercom-dex and RESET peers speak). */
 async function fakeHost(t) {
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: localPort() });
   await new Promise(resolve => wss.once('listening', resolve));
   const host = { joined: new Set(), sent: [], sessions: [], peer: HOST, url: `ws://127.0.0.1:${wss.address().port}` };
   wss.on('connection', socket => {
@@ -72,7 +73,7 @@ async function fakeHost(t) {
 }
 
 async function scratch(t) {
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   const cleanups = [];
   t.after(async () => {
     try { for (const cleanup of cleanups.reverse()) await cleanup(); }
@@ -86,7 +87,7 @@ async function scratch(t) {
 test('bridge mode uses the host peer key over SC-Bridge', async t => {
   const host = await fakeHost(t);
   const { dir, tokenFile, beforeRemove } = await scratch(t);
-  const addon = await startAddon({ dataDir: join(dir, 'data'), bridge: { url: host.url, tokenFile }, rootKey: ROOT,
+  const addon = await startAddon({ controlPort: localPort(), dataDir: join(dir, 'data'), bridge: { url: host.url, tokenFile }, rootKey: ROOT,
     product: 'reset', agentPosting: true, proofs: false, profile: 'small' });
   beforeRemove(() => addon.close());
   assert.equal(addon.mode, 'bridge');
@@ -116,13 +117,13 @@ test('bridge failures: wrong token, readable token file, remote ws URL', async t
   const { dir, tokenFile } = await scratch(t);
   const bad = join(dir, 'bad-token');
   writeFileSync(bad, 'wrong-token', { mode: 0o600 });
-  await assert.rejects(startAddon({ dataDir: join(dir, 'a'), bridge: { url: host.url, tokenFile: bad }, rootKey: ROOT }),
+  await assert.rejects(startAddon({ controlPort: localPort(), dataDir: join(dir, 'a'), bridge: { url: host.url, tokenFile: bad }, rootKey: ROOT }),
     /Bridge connection failed/);
   assert.equal(existsSync(join(dir, 'a', 'run.lock')), false);
   if (process.platform !== 'win32') {
     const open = join(dir, 'open-token');
     writeFileSync(open, TOKEN, { mode: 0o644 });
-    await assert.rejects(startAddon({ dataDir: join(dir, 'b'), bridge: { url: host.url, tokenFile: open }, rootKey: ROOT }), /chmod 600/);
+    await assert.rejects(startAddon({ controlPort: localPort(), dataDir: join(dir, 'b'), bridge: { url: host.url, tokenFile: open }, rootKey: ROOT }), /chmod 600/);
   }
   assert.throws(() => checkBridgeUrl('ws://192.0.2.1:9000'), /ws:\/\/127\.0\.0\.1/);
   assert.equal(checkBridgeUrl('wss://peer.example:9000/'), 'wss://peer.example:9000/');
@@ -143,7 +144,7 @@ test('`gator-social run --bridge … --mcp` end to end through the CLI', async t
   stdout.on('data', c => { out += c; });
   stderr.on('data', c => { err += c; });
   const run = main(['run', '--data', join(dir, 'cli'), '--product', 'dmw', '--bridge', host.url, '--token-file', tokenFile,
-    '--agent-posting', '--profile', 'small', '--mcp'], { stdin, stdout, stderr, signals: false });
+    '--agent-posting', '--profile', 'small', '--mcp'], { stdin, stdout, stderr, signals: false, controlPort: localPort() });
   await until(() => err.includes('gator-social running'));
   assert.match(err, /"mode":"bridge"/);
   assert.match(err, new RegExp(HOST));
@@ -171,7 +172,7 @@ test('the bin as a child process stops when its parent closes stdin', { timeout:
   const data = join(dir, 'child');
   const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'bin', 'gator-social.js'), 'run', '--data', data,
     '--product', 'dex', '--bridge', host.url, '--token-file', tokenFile, '--profile', 'small', '--exit-on-stdin-close'],
-  { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, GATOR_IDENTITY_LOCKS: join(dir, 'locks') } });
+  { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, GATOR_IDENTITY_LOCKS: join(dir, 'locks'), GATOR_SOCIAL_PORT: String(localPort()) } });
   let out = '';
   child.stdout.on('data', c => { out += c; });
   const exited = new Promise(resolve => child.once('exit', code => resolve(code)));
@@ -194,7 +195,7 @@ test('run keeps serving its local feed and restores subscriptions on a new bridg
   const data = join(dir, 'lost'), stdin = new PassThrough(), client = socialClient(data);
   const run = main(['run', '--data', data, '--bridge', host.url, '--token-file', tokenFile,
     '--profile', 'small', '--agent-posting', '--exit-on-stdin-close'],
-    { stdin, stdout: new PassThrough(), stderr: new PassThrough(), signals: false });
+    { stdin, stdout: new PassThrough(), stderr: new PassThrough(), signals: false, controlPort: localPort() });
   beforeRemove(async () => { stdin.end(); await run; });
   await until(() => existsSync(join(data, 'control.json')));
   const remove = 'ef'.repeat(32);
@@ -231,7 +232,7 @@ test('run keeps serving its local feed and restores subscriptions on a new bridg
 test('recovery rejects a different peer identity and retries an incomplete channel restore', async t => {
   const host = await fakeHost(t);
   const { dir, tokenFile, beforeRemove } = await scratch(t);
-  const addon = await startAddon({ dataDir: dir, bridge: { url: host.url, tokenFile }, rootKey: ROOT, proofs: false });
+  const addon = await startAddon({ controlPort: localPort(), dataDir: dir, bridge: { url: host.url, tokenFile }, rootKey: ROOT, proofs: false });
   beforeRemove(() => addon.close());
   const wanted = new Set(addon.transport.channels());
   host.peer = 'cd'.repeat(32);
@@ -254,7 +255,7 @@ test('recovery rejects a different peer identity and retries an incomplete chann
 test('shutdown cancels a reconnect during the replacement handshake', async t => {
   const host = await fakeHost(t);
   const { dir, tokenFile, beforeRemove } = await scratch(t);
-  const addon = await startAddon({ dataDir: dir, bridge: { url: host.url, tokenFile }, rootKey: ROOT, proofs: false });
+  const addon = await startAddon({ controlPort: localPort(), dataDir: dir, bridge: { url: host.url, tokenFile }, rootKey: ROOT, proofs: false });
   beforeRemove(() => addon.close());
   host.holdHello = true;
   host.sessions[0].socket.terminate();

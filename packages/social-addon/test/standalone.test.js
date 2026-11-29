@@ -4,14 +4,14 @@ import { existsSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet, localPort } from '../../../test/loopback.js';
 import { startAddon } from '../src/addon.js';
 import { call, ROOT, until } from './helpers.js';
 
 // Real Hyperswarm on a local HyperDHT testnet: own keys, real PoW, signatures and owner-only checks.
 test('standalone mode: own key, posts reach a follower over Hyperswarm', { timeout: 120_000 }, async t => {
   const testnet = await createTestnet(3);
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   const running = [];
   t.after(async () => {
     for (const addon of running.reverse()) await addon.close();
@@ -19,7 +19,7 @@ test('standalone mode: own key, posts reach a follower over Hyperswarm', { timeo
     await rm(dir, { recursive: true, force: true });
   });
   const start = async name => {
-    const addon = await startAddon({ dataDir: join(dir, name), bootstrap: testnet.bootstrap, rootKey: ROOT,
+    const addon = await startAddon({ dataDir: join(dir, name), bootstrap: testnet.bootstrap, swarmPort: localPort(), controlPort: localPort(), rootKey: ROOT,
       product: 'gator', agentPosting: true, proofs: false, profile: 'small', identityLock: { dir: join(dir, 'locks') } });
     running.push(addon);
     return addon;

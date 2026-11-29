@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet, localPort } from '../../../test/loopback.js';
 import PeerWallet from 'trac-wallet';
 import { MemoryTransport, SwarmTransport, createMemoryHub, keyFromSeed, policyFor } from '../src/index.js';
 import { MAX_RELAY_TTL } from '../src/sidechannel-transport.js';
@@ -40,7 +40,7 @@ for (const kind of ['Swarm', 'Memory']) {
   test(kind + 'Transport over two and three peers', { timeout: 60_000 }, async t => {
     const net = kind === 'Swarm' ? await createTestnet(3) : null;
     const hub = createMemoryHub();
-    const dir = mkdtempSync(join(import.meta.dirname, 'peers-'));
+    const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'peers-'));
     const peers = [];
     t.after(async () => {
       try {
@@ -55,7 +55,7 @@ for (const kind of ['Swarm', 'Memory']) {
     function peer(wallet = newWallet(), options = {}) {
       const p = net
         ? new SwarmTransport({ dataDir: join(dir, wallet.publicKey.toString('hex')), wallet,
-          bootstrap: net.bootstrap, rootKey, ...options })
+          port: localPort(), bootstrap: net.bootstrap, rootKey, ...options })
         : new MemoryTransport({ hub, wallet, rootKey, ...options });
       peers.push(p);
       return p;

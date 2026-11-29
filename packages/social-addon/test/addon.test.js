@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { join } from 'node:path';
 import { AGENT_HEADER } from '@gator/social';
 import { POSTING_OFF, UNTRUSTED } from '../src/tools.js';
+import { localPort } from '../../../test/loopback.js';
 import { startAddon } from '../src/addon.js';
 import { main } from '../src/cli.js';
 import { socialClient } from '../src/client.js';
@@ -107,12 +108,12 @@ test('agent files, official notices, product channel and restart', async t => {
   assert.doesNotMatch(readFileSync(files[0], 'utf8'), /\[NEW\]/);
 
   // The data dir is single-instance; after close the same identity and feed come back.
-  await assert.rejects(startAddon({ dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false }), /already running/);
+  await assert.rejects(startAddon({ controlPort: localPort(), dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false }), /already running/);
   const key = agent.publicKey;
   await agent.close();
   assert.equal(existsSync(join(dir, 'run.lock')), false);
   assert.equal(existsSync(join(dir, 'control.json')), false);
-  const again = await startAddon({ dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false, profile: 'small', product: 'dex' });
+  const again = await startAddon({ controlPort: localPort(), dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false, profile: 'small', product: 'dex' });
   net.beforeRemove(() => again.close());
   assert.notEqual(again.publicKey, key); // a fresh memory transport has a fresh key; the stored feed remains
   const kept = (await call(again, 'feed_read', { scope: 'official' })).value.posts;
@@ -151,7 +152,7 @@ test('startup and offline card edits refuse an accessible data directory', { ski
   mkdirSync(dir, { mode: 0o700 });
   for (const mode of [0o750, 0o701]) {
     chmodSync(dir, mode);
-    await assert.rejects(startAddon({ dataDir: dir, transport: net.transport() }), /chmod 700/);
+    await assert.rejects(startAddon({ controlPort: localPort(), dataDir: dir, transport: net.transport() }), /chmod 700/);
     await assert.rejects(main(['card', '--data', dir, '--handle', 'local']), /chmod 700/);
     assert.deepEqual(readdirSync(dir), []);
     assert.equal(statSync(dir).mode & 0o777, mode);
@@ -163,10 +164,10 @@ test('a stale lock from a dead process is taken over; bad options fail early', a
   const dir = join(net.dir, 'stale');
   mkdirSync(dir, { mode: 0o700 });
   writeFileSync(join(dir, 'run.lock'), '2147483646');
-  const addon = await startAddon({ dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false, profile: 'small' });
+  const addon = await startAddon({ controlPort: localPort(), dataDir: dir, rootKey: ROOT, transport: net.transport(), proofs: false, profile: 'small' });
   net.beforeRemove(() => addon.close());
   assert.equal(readFileSync(join(dir, 'run.lock'), 'utf8'), String(process.pid));
-  await assert.rejects(startAddon({ dataDir: join(net.dir, 'x'), product: 'nft', transport: net.transport() }), /--product/);
-  await assert.rejects(startAddon({ dataDir: join(net.dir, 'y'), transport: net.transport(), bridge: { url: 'ws://127.0.0.1:1' } }), /not both/);
+  await assert.rejects(startAddon({ controlPort: localPort(), dataDir: join(net.dir, 'x'), product: 'nft', transport: net.transport() }), /--product/);
+  await assert.rejects(startAddon({ controlPort: localPort(), dataDir: join(net.dir, 'y'), transport: net.transport(), bridge: { url: 'ws://127.0.0.1:1' } }), /not both/);
   assert.equal(existsSync(join(net.dir, 'y', 'run.lock')), false);
 });

@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { localPort } from '../../../test/loopback.js';
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
 import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -115,7 +116,7 @@ test('control API, client and `gator-social mcp` proxy', async t => {
   const seen = [];
   const squat = async handler => {
     const server = createServer((req, res) => { seen.push(req.headers.authorization); handler(req, res); });
-    await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+    await new Promise(ok => server.listen(localPort(), '127.0.0.1', ok));
     t.after(() => new Promise(ok => { server.closeAllConnections(); server.close(ok); }));
     return server.address().port;
   };

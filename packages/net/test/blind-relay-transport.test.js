@@ -4,14 +4,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet, localPort } from '../../../test/loopback.js';
 import { SwarmTransport, keyFromSeed } from '../src/index.js';
 
 const wallet = () => keyFromSeed(randomBytes(32).toString('hex'));
 
 test('a serving node relays, clients carry the release list, and direct traffic still flows', { timeout: 60_000 }, async t => {
   const net = await createTestnet(3);
-  const dir = mkdtempSync(join(import.meta.dirname, 'relay-'));
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'relay-'));
   const peers = [];
   t.after(async () => {
     try { await Promise.all(peers.map(p => p.close())); }
@@ -19,7 +19,7 @@ test('a serving node relays, clients carry the release list, and direct traffic 
   });
   const owner = wallet(), rootKey = owner.publicKey.toString('hex');
   const make = (w, blindRelay) => {
-    const p = new SwarmTransport({ dataDir: join(dir, w.publicKey.toString('hex')), wallet: w, bootstrap: net.bootstrap,
+    const p = new SwarmTransport({ dataDir: join(dir, w.publicKey.toString('hex')), wallet: w, port: localPort(), bootstrap: net.bootstrap,
       rootKey, blindRelay });
     peers.push(p);
     return p;
@@ -27,7 +27,7 @@ test('a serving node relays, clients carry the release list, and direct traffic 
   // The relay ships its own key in the release list: a node never relays through itself.
   const relayWallet = wallet();
   const relayDir = join(dir, relayWallet.publicKey.toString('hex'));
-  const probe = new SwarmTransport({ dataDir: relayDir, wallet: relayWallet, bootstrap: net.bootstrap, rootKey });
+  const probe = new SwarmTransport({ dataDir: relayDir, wallet: relayWallet, port: localPort(), bootstrap: net.bootstrap, rootKey });
   const relayKey = probe.swarmPublicKey;
   await probe.close();
   const relay = make(relayWallet, { serve: true, defaults: [relayKey] });

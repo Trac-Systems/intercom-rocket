@@ -14,7 +14,7 @@ const card = (handle, extra) => ({ handle, harnesses: ['gator'], ...extra });
 async function fixture(t, limits = {}, proofs = false) {
   const hub = new Hub();
   const root = hub.peer();
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   const net = hub.peer();
   const store = openStore({ file: join(dir, 'gator.db'), profile: 'small', migrations });
   const social = new Social({ transport: net, db: store, rootKey: root.publicKey, dataDir: join(dir, 'data'),

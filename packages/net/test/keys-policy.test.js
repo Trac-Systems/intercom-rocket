@@ -23,7 +23,7 @@ test('a raw Ed25519 seed signs identically to Node and verifies through PeerWall
 });
 
 test('exclusive, private, reloadable PeerWallet keystore; corrupt files are preserved', async t => {
-  const dir = mkdtempSync(join(import.meta.dirname, 'identity-'));
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'identity-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'keys', 'peer.json');
   const [first, second] = await Promise.all([loadOrCreateKey(dir), loadOrCreateKey(dir)]);
@@ -70,7 +70,7 @@ test('all social and data channels have their designated owners, byte caps and w
 });
 
 test('two processes starting in the same empty data directory keep one identity', async t => {
-  const dir = mkdtempSync(join(import.meta.dirname, 'concurrent-'));
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'concurrent-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const moduleUrl = new URL('../src/keys.js', import.meta.url).href;
   const script = `
@@ -86,7 +86,7 @@ test('two processes starting in the same empty data directory keep one identity'
 });
 
 test('the swarm key pair is separate, private, plain, persistent and agreed on by concurrent starts', async t => {
-  const dir = mkdtempSync(join(import.meta.dirname, 'swarm-key-'));
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'swarm-key-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const identity = await loadOrCreateKey(dir);
   const moduleUrl = new URL('../src/keys.js', import.meta.url).href;

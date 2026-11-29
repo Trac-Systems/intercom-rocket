@@ -393,7 +393,7 @@ test('signed echoes share one canonical reply and reject conflicting contents an
 });
 
 test('store handle uses WAL reader and writer, registers pruning and releases only social resources', async t => {
-  const dir = await mkdtemp(join(import.meta.dirname, 'wal-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'wal-'));
   const filename = join(dir, 'peer.db');
   const writer = new DatabaseSync(filename);
   writer.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON');

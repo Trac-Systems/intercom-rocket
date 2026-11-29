@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import DHT from 'hyperdht';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet } from '../../../test/loopback.js';
 import BlindRelay from '../vendor/intercom-blind-relay/index.js';
 import { relayFaults } from './helpers/blind-relay-faults.js';
 
@@ -14,7 +14,7 @@ async function until(check) {
 }
 
 test('native relay keeps simultaneous pairs alive through one pair closing and a control reconnect', { timeout: 60000 }, async t => {
-  const net = await createTestnet(3, { host: '127.0.0.1' }), peers = [], isolated = DHT.keyPair();
+  const net = await createTestnet(3), peers = [], isolated = DHT.keyPair();
   t.after(async () => {
     for (const p of peers) { await p.blindRelay.stop(); await p.swarm.destroy(); }
     await net.destroy();

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import createTestnet from 'hyperdht/testnet.js';
+import { createTestnet, localPort } from '../../../test/loopback.js';
 import PeerWallet from 'trac-wallet';
 import { MemoryTransport, SwarmTransport, createMemoryHub, keyFromSeed } from '../src/index.js';
 import { receivedEnvelope } from '../src/sidechannel-transport.js';
@@ -24,10 +24,10 @@ async function until(check, description, ms = 8000) {
 for (const kind of ['Swarm', 'Memory']) {
   test(kind + 'Transport echoes a successful send with no peers and nothing else', { timeout: 60_000 }, async t => {
     const net = kind === 'Swarm' ? await createTestnet(3) : null;
-    const dir = mkdtempSync(join(import.meta.dirname, 'solo-'));
+    const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'solo-'));
     const wallet = newWallet();
     const solo = net
-      ? new SwarmTransport({ dataDir: dir, wallet, bootstrap: net.bootstrap })
+      ? new SwarmTransport({ dataDir: dir, wallet, port: localPort(), bootstrap: net.bootstrap })
       : new MemoryTransport({ wallet });
     t.after(async () => {
       try {
@@ -108,11 +108,11 @@ test('own sends queue behind a backpressured session and arrive in order', async
 
 async function swarmPair(t) {
   const net = await createTestnet(3);
-  const dir = mkdtempSync(join(import.meta.dirname, 'pair-'));
+  const dir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'pair-'));
   const owner = newWallet();
   const rootKey = owner.publicKey.toString('hex');
   const peers = [owner, newWallet()].map(wallet => new SwarmTransport({
-    dataDir: join(dir, wallet.publicKey.toString('hex')), wallet, bootstrap: net.bootstrap, rootKey }));
+    dataDir: join(dir, wallet.publicKey.toString('hex')), wallet, port: localPort(), bootstrap: net.bootstrap, rootKey }));
   t.after(async () => {
     try {
       await Promise.all(peers.map(peer => peer.close()));

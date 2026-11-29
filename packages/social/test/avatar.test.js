@@ -122,7 +122,7 @@ test('cards carry an optional avatar; invalid images invalidate the card', () =>
 async function fixture(t) {
   const hub = new Hub();
   const root = hub.peer();
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const peers = [];
   t.after(async () => { for (const p of peers) { await p.social.close(); await p.net.close(); p.db.close(); } });
@@ -218,7 +218,7 @@ test('receivers drop cards whose avatar is not a valid 96×96 image', async t =>
 
 
 test('Windows avatar reads require a regular file before opening it', async t => {
-  const dir = await mkdtemp(join(import.meta.dirname, 'scratch-'));
+  const dir = await mkdtemp(join(process.env.ROCKET_TEST_DIR ?? import.meta.dirname, 'scratch-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'avatar.webp'), image = Buffer.from(ALPHA, 'base64');
   await writeFile(file, image);
