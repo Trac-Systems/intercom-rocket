@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { fixture, until, wallet } from './fixture.js';
+import { fixture, tool, until, wallet } from './fixture.js';
 
 function canonical(input) {
   if (input === null || typeof input !== 'object') return JSON.stringify(input);
@@ -113,6 +113,7 @@ test('hot reads and retention scans use ordered indexes', async t => {
     ['SELECT * FROM rocket_notifications WHERE ts<? AND read=0 ORDER BY ts DESC,id DESC LIMIT 20', [1]],
     ['SELECT * FROM rocket_dm_messages WHERE conversation=? AND ts<? ORDER BY ts DESC,id DESC LIMIT 20', ['room', 1]],
     ['SELECT * FROM rocket_extra_posts WHERE channel=? AND ts<? ORDER BY ts DESC,id DESC,key DESC LIMIT 20', ['channel', 1]],
+    ['SELECT key,id FROM rocket_extensions WHERE receipt_window=?', [1]],
   ];
   for (const [sql, args] of plans) {
     const explain = store.writer.prepare('EXPLAIN QUERY PLAN ' + sql);
@@ -120,4 +121,26 @@ test('hot reads and retention scans use ordered indexes', async t => {
     assert.doesNotMatch(plan, /TEMP B-TREE/u, sql);
     assert.match(plan, /INDEX|PRIMARY KEY/u, sql);
   }
+});
+
+test('extension quotas make room by retiring an entire old receipt window', async t => {
+  const env = await fixture(t);
+  let now = Date.now();
+  const reader = await env.node('reader', { clock: () => now, limits: { laneRows: 5 } });
+  const sender = await env.node('sender');
+  const usage = reader.store.reader.prepare('SELECT n,bytes FROM rocket_extension_usage');
+  const windows = reader.store.reader.prepare('SELECT window,n FROM rocket_extension_windows ORDER BY window');
+  for (let i = 0; i < 6; i++) await tool(sender, 'list_set', { name: 'Course ' + i, publish: true });
+  await until(() => usage.get().n === 5);
+  const first = windows.all();
+  assert.equal(first.length, 1);
+  assert.ok(usage.get().bytes > 0);
+
+  now += 6 * 60_000;
+  await tool(sender, 'list_set', { name: 'Fresh course', publish: true });
+  await until(() => usage.get().n === 1);
+  const recent = windows.all();
+  assert.equal(recent.length, 1);
+  assert.ok(recent[0].window > first[0].window);
+  assert.equal(recent[0].n, 1);
 });

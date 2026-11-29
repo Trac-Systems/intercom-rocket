@@ -8,8 +8,8 @@ const TRANSIENT = 8;
 export class RocketNetwork {
   #joined = new Set();
   #transient = new Map();
-  #pending = [];
-  #timer;
+  #pending = { public: [], direct: [] };
+  #timers = new Map();
   #replayTimer;
   #replayCursor;
   #communityReplay = new Map();
@@ -19,7 +19,7 @@ export class RocketNetwork {
   #rate = new Map();
   #byAuthor = new Map();
 
-  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, log, transaction }) {
+  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, log, transaction, batchMs }) {
     this.transport = transport;
     this.social = social;
     this.now = now;
@@ -45,9 +45,14 @@ export class RocketNetwork {
         else this.#answerCommunity(channel, now);
         return;
       }
-      this.#pending.push([channel, envelope]);
-      if (this.#pending.length >= 128) this.flush();
-      else this.#timer ??= setTimeout(() => this.flush(), 1000).unref();
+      const kind = channel === this.inbox ? 'direct' : 'public';
+      const batch = this.#pending[kind];
+      batch.push([channel, envelope]);
+      if (!batchMs || batch.length >= 128) this.flush(kind);
+      else if (!this.#timers.has(kind)) {
+        const ms = kind === 'direct' ? Math.min(1000, batchMs) : batchMs;
+        this.#timers.set(kind, setTimeout(() => this.flush(kind), ms).unref());
+      }
     };
     this.onPeer = count => {
       if (!count || this.#closed) return;
@@ -186,10 +191,10 @@ export class RocketNetwork {
     this.#replayTimer = setTimeout(step, 1700).unref();
   }
 
-  flush() {
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    const batch = this.#pending.splice(0);
+  flush(kind) {
+    clearTimeout(this.#timers.get(kind));
+    this.#timers.delete(kind);
+    const batch = this.#pending[kind].splice(0);
     if (!batch.length) return;
     try {
       this.transaction(() => {
@@ -203,7 +208,8 @@ export class RocketNetwork {
   async close() {
     this.#closed = true;
     clearTimeout(this.#replayTimer);
-    this.flush();
+    this.flush('public');
+    this.flush('direct');
     this.transport.off('message', this.onMessage);
     this.transport.off('peer', this.onPeer);
     this.social.off('network-settings', this.onSettings);

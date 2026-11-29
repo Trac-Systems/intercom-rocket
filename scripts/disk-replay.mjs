@@ -26,6 +26,7 @@ async function traffic(peers, refs) {
   const start = performance.now();
   let postSends = 0;
   let likeSends = 0;
+  let noteSends = 0;
   // Round-robin writes over exactly thirty seconds, with distinct texts even for one author.
   const words = ['airfield','bridge','current','delta','ember','forest','garden','harbor','ivory','jacket',
     'kernel','lantern','meadow','needle','orchard','plaza','quartz','river','summit','tunnel',
@@ -40,10 +41,12 @@ async function traffic(peers, refs) {
       if (post && peer.send('soc/all', { t: 'share', v: 1, original: post })) postSends++;
       const ref = refs[(Math.floor((second * 3 + j) / peers.length) + i) % refs.length];
       if (peer.send('soc/r/' + ref.key, { t: 'like', v: 1, target: ref })) likeSends++;
+      if (!j && peer.send('soc/x', { t: 'rocket_event', v: 1, kind: 'note', post: ref,
+        text: 'Additional context from the network replay' })) noteSends++;
     }
     await delay(Math.max(0, start + (second + 1) * 1000 - performance.now()));
   }
-  return { postSends, likeSends };
+  return { postSends, likeSends, noteSends };
 }
 
 try {
@@ -67,7 +70,7 @@ try {
     peers.push(new SwarmTransport({ dataDir, wallet: wallet(), bootstrap: net.bootstrap, port: base + 5 + i }));
   }
   await Promise.all(peers.map(async peer => {
-    await Promise.all([peer.join('soc/u/' + peer.publicKey), peer.join('soc/all'), peer.join('soc/r/' + ready.key)]);
+    await Promise.all([peer.join('soc/u/' + peer.publicKey), peer.join('soc/all'), peer.join('soc/r/' + ready.key), peer.join('soc/x')]);
   }));
   await until(async () => (await owner('GET', 'status')).network.peers >= 3, { timeout: 25000 });
   await delay(5500);
@@ -76,12 +79,14 @@ try {
   await delay(5500);
   const posts = (await owner('POST', 'tools/search', { q: '#rocketbench', limit: 100 })).posts.length;
   const likes = (await owner('POST', 'tools/notifications', { limit: 100 })).items.filter(row => row.kind === 'like').length;
-  console.log(JSON.stringify({ ...counts, posts, likes, windowSeconds: 30 }));
+  const notes = (await Promise.all(refs.map(ref => owner('POST', 'tools/post_notes', ref))))
+    .reduce((total, result) => total + result.notes.length, 0);
+  console.log(JSON.stringify({ ...counts, posts, likes, notes, windowSeconds: 30 }));
   const observed = measurement.stdout.trim();
   if (!observed) throw new Error('proc_pid_rusage did not return a sample');
   console.log(observed);
   const rate = /rate ([\d.]+) MB\/s write/u.exec(observed)?.[1];
-  if (posts + likes < 80 || rate === undefined || Number(rate) >= 0.2) throw new Error('The replay missed its traffic or write budget');
+  if (posts + likes < 80 || notes < 10 || rate === undefined || Number(rate) >= 0.2) throw new Error('The replay missed its traffic or write budget');
 } finally {
   if (child && child.exitCode === null) {
     try { await client(dir, { kind: 'stop' })('POST', 'stop', {}); }

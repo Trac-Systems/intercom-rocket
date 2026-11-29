@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
+import { LANE_LIMITS } from '../packages/social/src/retention.js';
 import { queries, rocketMigrations } from './database.js';
 import { DirectMessages } from './direct.js';
 import { Moderation } from './moderation.js';
@@ -29,7 +30,7 @@ function parseSearch(q) {
 }
 
 class RocketService extends EventEmitter {
-  constructor({ social, store, transport, wallet, tools, status, dataDir, log }) {
+  constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs }) {
     super();
     this.social = social;
     this.store = store;
@@ -47,11 +48,13 @@ class RocketService extends EventEmitter {
     };
     const blocked = key => this.blocked(key);
     const notify = value => this.notify(value);
-    this.publicEvents = new PublicEvents({ social, sql: this.sql, now: this.now, blocked, notify, changed: this.changed });
+    const { laneRows: rowLimit, laneBytes: byteLimit } = { ...LANE_LIMITS[store.profile], ...limits };
+    this.publicEvents = new PublicEvents({ social, sql: this.sql, now: this.now, blocked, notify, changed: this.changed,
+      rowLimit, byteLimit });
     this.moderation = new Moderation({ sql: this.sql, me: this.me, social, publicEvents: this.publicEvents,
       now: this.now, post: ref => this.getPost(ref), changed: this.changed });
     this.publicEvents.moderation = this.moderation;
-    const network = new RocketNetwork({ transport, social, now: this.now, log,
+    const network = new RocketNetwork({ transport, social, now: this.now, log, batchMs,
       transaction: store.transaction, retry: () => this.direct.kick(),
       receive: (channel, envelope) => {
         try {
@@ -592,13 +595,14 @@ class RocketService extends EventEmitter {
 }
 
 export async function startRocket(options) {
-  const { dataDir, bootstrap, blindRelayServe, blindRelays, log = error => console.error(error.message), wallet, ...rest } = options;
+  const { dataDir, bootstrap, blindRelayServe, blindRelays, log = error => console.error(error.message), wallet,
+    batchMs = 5000, ...rest } = options;
   return startAddon({ ...rest, dataDir, bootstrap, identityWallet: wallet, product: 'rocket', agentPosting: true,
-    control: false, batchMs: options.batchMs ?? 5000, extraMigrations: rocketMigrations,
+    control: false, batchMs, extraMigrations: rocketMigrations,
     blindRelay: { serve: !!blindRelayServe, relays: blindRelays ?? [], defaults: bootstrap === undefined ? RELAYS : [] },
     log: (_kind, message) => log(new Error(message)),
     extend: async dependencies => {
-      const service = new RocketService({ ...dependencies, dataDir, log });
+      const service = new RocketService({ ...dependencies, dataDir, log, batchMs, limits: options.limits });
       dependencies.onClose(() => service.close());
       await service.start();
       return service;

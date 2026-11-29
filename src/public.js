@@ -12,6 +12,7 @@ const kinds = {
   feedback: ['key', 'id', 'active'], note: ['post', 'text'], note_rate: ['note', 'helpful'],
 };
 const cap = 30 * DAY;
+const RECEIPT_WINDOW = 300_000;
 const communityId = (author, nonce) => digest(JSON.stringify(['rocket-community-v1', author, nonce]));
 export const optionsValid = options => Array.isArray(options) && options.length >= 2 && options.length <= 4 &&
   options.every(option => short(option, 80)) && options.length === new Set(options.map(text => text.trim().toLowerCase())).size;
@@ -51,8 +52,8 @@ const newer = (table, incoming = 'excluded') =>
 export class PublicEvents {
   #subscriptions = Promise.resolve();
 
-  constructor({ social, sql, now, blocked, notify, changed }) {
-    Object.assign(this, { social, sql, now, blocked, notify, changed });
+  constructor({ social, sql, now, blocked, notify, changed, rowLimit, byteLimit }) {
+    Object.assign(this, { social, sql, now, blocked, notify, changed, rowLimit, byteLimit });
     this.me = social.publicKey;
   }
 
@@ -73,8 +74,15 @@ export class PublicEvents {
       const poll = this.sql('SELECT ts,closes,options FROM rocket_polls WHERE key=? AND id=?').get(m.post.key, m.post.id);
       if (poll && (ts < poll.ts || ts > poll.closes || m.option >= JSON.parse(poll.options).length)) return;
     }
-    if (!this.sql('INSERT OR IGNORE INTO rocket_extensions VALUES(?,?,?,?,?)')
-      .run(from, event, ts, channel, JSON.stringify(envelope)).changes) return;
+    const text = JSON.stringify(envelope);
+    let window = null;
+    if (from !== this.me) {
+      if (this.sql('SELECT 1 FROM rocket_extensions WHERE key=? AND id=?').get(from, event)) return;
+      window = Math.floor(this.now() / RECEIPT_WINDOW);
+      if (!this.#reserve(window, 128 + Buffer.byteLength(text))) return;
+    }
+    if (!this.sql('INSERT OR IGNORE INTO rocket_extensions(key,id,ts,channel,envelope,receipt_window) VALUES(?,?,?,?,?,?)')
+      .run(from, event, ts, channel, text, window).changes) return;
     switch (m.kind) {
       case 'edit': {
         if (!this.sql(`INSERT INTO rocket_edits VALUES(?,?,?,?,?) ON CONFLICT(key,id)
@@ -149,6 +157,22 @@ export class PublicEvents {
         key: from, ts, post: { key: from, id: event } });
     }
     this.changed('feed', 'notifications');
+  }
+
+  #reserve(window, bytes) {
+    if (bytes > this.byteLimit) return false;
+    const usage = this.sql('SELECT n,bytes FROM rocket_extension_usage');
+    const fits = ({ n, bytes: used }) => n < this.rowLimit && used + bytes <= this.byteLimit;
+    if (fits(usage.get())) return true;
+    const oldest = this.sql('SELECT window FROM rocket_extension_windows WHERE window<? ORDER BY window LIMIT 1').get(window);
+    if (!oldest) return false;
+    this.#forgetWindow(oldest.window);
+    return fits(usage.get());
+  }
+
+  #forgetWindow(window) {
+    this.sql('DELETE FROM rocket_extensions WHERE receipt_window=?').run(window);
+    this.sql('DELETE FROM rocket_extension_windows WHERE window=?').run(window);
   }
 
   originalTime({ key, id }) {
@@ -422,8 +446,11 @@ export class PublicEvents {
   }
 
   expire(now) {
+    const oldest = Math.floor((now - cap) / RECEIPT_WINDOW);
+    const windows = this.sql('SELECT window FROM rocket_extension_windows WHERE window<? ORDER BY window LIMIT 2').all(oldest);
+    for (const { window } of windows) this.#forgetWindow(window);
     this.sql(`DELETE FROM rocket_extensions WHERE rowid IN (
-      SELECT e.rowid FROM rocket_extensions e WHERE e.ts<?
+      SELECT e.rowid FROM rocket_extensions e WHERE e.receipt_window IS NULL AND e.ts<?
       AND NOT EXISTS(SELECT 1 FROM rocket_communities c WHERE c.key=e.key AND c.event=e.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_lists l WHERE l.key=e.key AND l.event=e.id)
       LIMIT 1024)`).run(now - cap);

@@ -216,6 +216,31 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_note_ratings_time ON rocket_note_ratings(ts);
     `);
   },
+}, {
+  id: 'rocket-003',
+  up(db) {
+    db.exec(`
+      ALTER TABLE rocket_extensions ADD COLUMN receipt_window INTEGER;
+      CREATE INDEX rocket_extensions_receipts ON rocket_extensions(receipt_window) WHERE receipt_window IS NOT NULL;
+      CREATE TABLE rocket_extension_windows (window INTEGER PRIMARY KEY,n INTEGER NOT NULL,bytes INTEGER NOT NULL);
+      CREATE TABLE rocket_extension_usage (n INTEGER NOT NULL,bytes INTEGER NOT NULL);
+      UPDATE rocket_extensions SET receipt_window=ts/300000
+        WHERE key<>(SELECT json_extract(value,'$') FROM social_state WHERE name='quotaOwner');
+      INSERT INTO rocket_extension_windows
+        SELECT receipt_window,count(*),sum(128+octet_length(envelope))
+        FROM rocket_extensions WHERE receipt_window IS NOT NULL GROUP BY receipt_window;
+      INSERT INTO rocket_extension_usage SELECT coalesce(sum(n),0),coalesce(sum(bytes),0) FROM rocket_extension_windows;
+      CREATE TRIGGER rocket_extension_charge AFTER INSERT ON rocket_extensions WHEN NEW.receipt_window IS NOT NULL BEGIN
+        INSERT INTO rocket_extension_windows VALUES(NEW.receipt_window,1,128+octet_length(NEW.envelope))
+          ON CONFLICT(window) DO UPDATE SET n=n+1,bytes=bytes+excluded.bytes;
+        UPDATE rocket_extension_usage SET n=n+1,bytes=bytes+128+octet_length(NEW.envelope);
+      END;
+      CREATE TRIGGER rocket_extension_release AFTER DELETE ON rocket_extensions WHEN OLD.receipt_window IS NOT NULL BEGIN
+        UPDATE rocket_extension_windows SET n=n-1,bytes=bytes-128-octet_length(OLD.envelope) WHERE window=OLD.receipt_window;
+        UPDATE rocket_extension_usage SET n=n-1,bytes=bytes-128-octet_length(OLD.envelope);
+      END;
+    `);
+  },
 }];
 
 export function queries(db) {
