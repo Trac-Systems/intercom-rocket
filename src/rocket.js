@@ -7,6 +7,7 @@ import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
 import { queries, rocketMigrations } from './database.js';
 import { DirectMessages } from './direct.js';
+import { Moderation } from './moderation.js';
 import { COMMUNITY, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
 import { Ranking } from './ranking.js';
@@ -47,6 +48,9 @@ class RocketService extends EventEmitter {
     const blocked = key => this.blocked(key);
     const notify = value => this.notify(value);
     this.publicEvents = new PublicEvents({ social, sql: this.sql, now: this.now, blocked, notify, changed: this.changed });
+    this.moderation = new Moderation({ sql: this.sql, me: this.me, social, publicEvents: this.publicEvents,
+      now: this.now, post: ref => this.getPost(ref), changed: this.changed });
+    this.publicEvents.moderation = this.moderation;
     const network = new RocketNetwork({ transport, social, now: this.now, log,
       transaction: store.transaction, retry: () => this.direct.kick(),
       receive: (channel, envelope) => {
@@ -79,9 +83,9 @@ class RocketService extends EventEmitter {
     this.publicEvents.network = network;
     this.direct = new DirectMessages({ wallet, me: this.me, sql: this.sql, transaction: store.transaction, onCommit: store.onCommit, log,
       followed: key => this.followed(key), blocked, notify, network, now: this.now, changed: this.changed });
-    this.ranking = new Ranking({ sql: this.sql, social, me: this.me, now: this.now,
-      post: ref => this.getPost(ref), filtered: (value, words) => this.filtered(value, words),
-      keywordRules: caller => this.keywordRules(caller) });
+    this.ranking = new Ranking({ sql: this.sql, social, me: this.me, now: this.now, moderation: this.moderation,
+      post: ref => this.getPost(ref), filtered: (value, rules) => this.filtered(value, rules),
+      visibilityRules: caller => this.visibilityRules(caller) });
     this.ownFollows = new Map();
     this.baseTools = new Map(tools.map(tool => [tool.name, tool.call.bind(tool)]));
     this.onActivity = activity => this.activity(activity);
@@ -192,8 +196,11 @@ class RocketService extends EventEmitter {
     return { blocked: !unblock, changed: !!changes };
   }
 
-  keywordRules(caller) {
-    return this.sql('SELECT word FROM rocket_keywords WHERE caller IN (?,?)').all(ownerCaller, caller);
+  visibilityRules(caller) {
+    return {
+      words: this.sql('SELECT word FROM rocket_keywords WHERE caller IN (?,?)').all(ownerCaller, caller),
+      mutedKeys: this.moderation.mutedKeys(caller),
+    };
   }
 
   keywordMutes(caller, { add = [], remove = [] }) {
@@ -208,8 +215,11 @@ class RocketService extends EventEmitter {
     return { keywords: words };
   }
 
-  filtered(post, words = []) {
-    if (!post || this.blocked(post.key) || post.target && this.blocked(post.target.key) || post.parent && this.blocked(post.parent.key)) return true;
+  filtered(post, { words = [], mutedKeys } = {}) {
+    if (!post) return true;
+    for (const key of [post.key, post.target?.key, post.parent?.key]) {
+      if (key && (this.blocked(key) || mutedKeys?.has(key))) return true;
+    }
     if (!words.length) return false;
     const body = normalized([post.untrustedText, post.untrustedOriginalText].filter(Boolean).join(' '));
     return words.some(({ word }) => body.includes(word));
@@ -238,7 +248,7 @@ class RocketService extends EventEmitter {
     return { ...result, profile: { ...result.profile, blocked: false, pinned: this.publicEvents.pinned(key) } };
   }
 
-  thread({ key, id, limit }, words) {
+  thread({ key, id, limit }, rules) {
     requireThat(id, 'invalid_argument', 'A thread needs a post id');
     if (!key) {
       const base = this.sql('SELECT key FROM posts WHERE id=? LIMIT 2').all(id);
@@ -246,7 +256,7 @@ class RocketService extends EventEmitter {
       key = base[0].key;
     }
     const selected = this.getPost({ key, id });
-    if (this.filtered(selected, words)) return [];
+    if (this.filtered(selected, rules)) return [];
     if (limit === 1) return [selected];
     const extra = selected.channel.startsWith(COMMUNITY);
     const children = this.sql('SELECT key,id FROM ' + (extra ? 'rocket_extra_posts' : 'posts') +
@@ -254,7 +264,7 @@ class RocketService extends EventEmitter {
     const seen = new Set();
     const rows = [];
     const add = post => {
-      if (this.filtered(post, words) || extra && post.channel !== selected.channel) return false;
+      if (this.filtered(post, rules) || extra && post.channel !== selected.channel) return false;
       const identity = post.key + '/' + post.id;
       if (seen.has(identity) || rows.length >= limit) return false;
       rows.push(post);
@@ -276,8 +286,8 @@ class RocketService extends EventEmitter {
   feed(caller, { scope = 'following', key, id, q, before, limit = 20 }) {
     if (scope === 'directory') return this.directory({ q, before, limit });
     if (scope === 'for_you') return data({ posts: this.ranking.feed(caller, { before, limit }) });
-    const words = this.keywordRules(caller);
-    if (scope === 'thread') return data({ posts: this.thread({ key, id, limit }, words) });
+    const rules = this.visibilityRules(caller);
+    if (scope === 'thread') return data({ posts: this.thread({ key, id, limit }, rules) });
     let rows;
     if (scope === 'list') {
       const row = !key || key === this.me ? this.publicEvents.localListRow(caller, id ?? '') ??
@@ -293,7 +303,7 @@ class RocketService extends EventEmitter {
       key ??= this.me;
       rows = this.social.timeline({ scope, key, before, limit: 100 }).map(row => this.publicEvents.decorate(gatorPost(row, this.me)));
     }
-    const posts = rows.filter(row => !this.filtered(row, words));
+    const posts = rows.filter(row => !this.filtered(row, rules));
     posts.sort(compare);
     return data({ posts: posts.slice(0, limit) });
   }
@@ -302,8 +312,8 @@ class RocketService extends EventEmitter {
     const match = parseSearch(q);
     const read = type => this.sql(`SELECT key,id FROM rocket_search WHERE rocket_search MATCH ? AND kind=?
       ORDER BY rank LIMIT ?`).all(match, type, limit * 4);
-    const words = this.keywordRules(caller);
-    const posts = kind === 'people' ? [] : read('post').map(ref => this.getPost(ref)).filter(post => !this.filtered(post, words)).slice(0, limit);
+    const rules = this.visibilityRules(caller);
+    const posts = kind === 'people' ? [] : read('post').map(ref => this.getPost(ref)).filter(post => !this.filtered(post, rules)).slice(0, limit);
     let accounts = [];
     if (kind !== 'posts') {
       const rows = read('person').map(row => this.showAccount(this.social.profile(row.key))).filter(Boolean);
@@ -326,9 +336,9 @@ class RocketService extends EventEmitter {
       row.count++;
       all.set(label, row);
     };
-    const words = this.keywordRules(caller);
+    const rules = this.visibilityRules(caller);
     for (const row of posts) {
-      if (this.filtered(row, words)) continue;
+      if (this.filtered(row, rules)) continue;
       for (const tag of row.tags ?? []) add('tag', tag);
       for (const ticker of row.tickers ?? []) add('ticker', ticker);
     }
@@ -390,8 +400,8 @@ class RocketService extends EventEmitter {
   bookmarks(caller, { before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
     const rows = this.sql('SELECT key,id FROM rocket_bookmarks WHERE ts<? ORDER BY ts DESC,id DESC,key DESC LIMIT ?')
       .all(before, Math.min(500, limit * 4));
-    const words = this.keywordRules(caller);
-    return data({ posts: rows.map(ref => this.getPost(ref)).filter(post => !this.filtered(post, words)).slice(0, limit) });
+    const rules = this.visibilityRules(caller);
+    return data({ posts: rows.map(ref => this.getPost(ref)).filter(post => !this.filtered(post, rules)).slice(0, limit) });
   }
 
   bookmark({ key, id, remove = false }) {
@@ -471,6 +481,7 @@ class RocketService extends EventEmitter {
   bindHandlers() {
     const local = this.publicEvents;
     const direct = this.direct;
+    const moderation = this.moderation;
     return {
       feed_read: (args, caller) => this.feed(this.callerId(caller), args),
       feed_post: args => this.publish(args),
@@ -511,6 +522,11 @@ class RocketService extends EventEmitter {
       },
       block: args => this.block(args),
       keyword_mutes: (args, caller) => this.keywordMutes(this.callerId(caller), args),
+      peer_feedback: args => moderation.feedback(args),
+      mute_list_use: (args, caller) => moderation.listSubscriptions(this.callerId(caller), args),
+      post_notes: (args, caller) => data(moderation.notes(args, this.ranking.trust(this.callerId(caller)))),
+      note_add: args => moderation.note(args),
+      note_rate: args => moderation.rate(args),
       search: (args, caller) => this.search(this.callerId(caller), args),
       trending: (args, caller) => this.trending(this.callerId(caller), args),
       who_to_follow: ({ limit = 20 }, caller) => data({ accounts: this.ranking.who(this.callerId(caller), limit, this.directory({ limit: 100 }).accounts) }),
@@ -544,7 +560,8 @@ class RocketService extends EventEmitter {
     const now = this.now();
     this.store.transaction(() => {
       for (const table of ['rocket_follow_edges', 'rocket_votes', 'rocket_moderation', 'rocket_community_reactions', 'rocket_edits', 'rocket_tombstones',
-        'rocket_notifications', 'rocket_reranks', 'rocket_impressions', 'rocket_signals', 'rocket_shares']) {
+        'rocket_notifications', 'rocket_reranks', 'rocket_impressions', 'rocket_signals', 'rocket_shares',
+        'rocket_peer_feedback', 'rocket_post_notes', 'rocket_note_ratings']) {
         const real = table === 'rocket_moderation' ? 'rocket_community_moderation' : table;
         this.sql('DELETE FROM ' + real + ' WHERE ts<?').run(now - (table === 'rocket_tombstones' ? 2 * MAX_HISTORY : MAX_HISTORY));
       }

@@ -188,6 +188,34 @@ export const rocketMigrations = [{
       }
     }
   },
+}, {
+  id: 'rocket-002',
+  up(db) {
+    db.exec(`
+      ALTER TABLE rocket_lists ADD COLUMN purpose TEXT NOT NULL DEFAULT 'feed';
+      ALTER TABLE rocket_local_lists ADD COLUMN purpose TEXT NOT NULL DEFAULT 'feed';
+      CREATE TABLE rocket_mute_list_subscriptions (
+        caller TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(caller,key,id)
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_peer_feedback (
+        target TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,
+        active INTEGER NOT NULL,PRIMARY KEY(target,id,author)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_feedback_time ON rocket_peer_feedback(ts);
+      CREATE INDEX rocket_feedback_target ON rocket_peer_feedback(target,id,ts DESC,author) WHERE active=1;
+      CREATE TABLE rocket_post_notes (
+        key TEXT NOT NULL,id TEXT NOT NULL,target_key TEXT NOT NULL,target_id TEXT NOT NULL,
+        text TEXT NOT NULL,ts INTEGER NOT NULL,PRIMARY KEY(key,id),UNIQUE(key,target_key,target_id)
+      );
+      CREATE INDEX rocket_notes_target ON rocket_post_notes(target_key,target_id,ts DESC,id DESC,key DESC);
+      CREATE INDEX rocket_notes_time ON rocket_post_notes(ts);
+      CREATE TABLE rocket_note_ratings (
+        key TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,helpful INTEGER NOT NULL,ts INTEGER NOT NULL,event TEXT NOT NULL,
+        PRIMARY KEY(key,id,author)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_note_ratings_time ON rocket_note_ratings(ts);
+    `);
+  },
 }];
 
 export function queries(db) {

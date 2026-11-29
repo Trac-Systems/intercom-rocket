@@ -44,8 +44,8 @@ function weightsValid(weights) {
 export class Ranking {
   #ranked = new Map();
 
-  constructor({ sql, social, me, now, post, filtered, keywordRules }) {
-    Object.assign(this, { sql, social, me, now, post, filtered, keywordRules });
+  constructor({ sql, social, me, now, post, filtered, visibilityRules, moderation }) {
+    Object.assign(this, { sql, social, me, now, post, filtered, visibilityRules, moderation });
   }
 
   settings(caller, { weights, trustSeeds } = {}) {
@@ -123,6 +123,8 @@ export class Ranking {
     return { caller, now, weights, ...this.#graph(trustSeeds, now) };
   }
 
+  trust(caller) { return this.#context(caller).trust; }
+
   #score(post, context) {
     const { caller, now, weights, followed, trust, mutual, affinity, friends } = context;
     const inNetwork = post.key === this.me || post.key === this.social.rootKey || followed.has(post.key) || post.channel.startsWith('soc/p/');
@@ -139,10 +141,11 @@ export class Ranking {
     const signals = this.sql('SELECT click,dwell,report FROM rocket_signals WHERE caller=? AND key=? AND id=?').get(caller, post.key, post.id);
     const shares = this.sql(`SELECT count(*) AS n FROM rocket_shares WHERE key=? AND id=?
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=author)`).get(post.key, post.id).n;
+    const moderation = this.moderation.scores(post, trust);
     const engagementSignals = {
       reply: post.replies ?? 0, quote: quotes, share: shares, repost: post.reposts ?? 0, like: post.likes ?? 0,
       click: signals?.click ?? 0, link: /https?:\/\//u.test(post.untrustedText ?? '') ? 1 : 0,
-      dwell: Math.min(30, (signals?.dwell ?? 0) / 1000), report: signals?.report ?? 0,
+      dwell: Math.min(30, (signals?.dwell ?? 0) / 1000), report: (signals?.report ?? 0) + moderation.reports + moderation.mutes,
     };
     const engagement = Object.entries(engagementSignals).reduce((score, [name, value]) => score + weights[name] * value, 0);
     const affinityFactor = 1 + Math.min(2, Math.log1p(affinity.get(post.key) ?? 0) / 2);
@@ -157,14 +160,14 @@ export class Ranking {
     const score = (0.5 + engagement) * affinityFactor * (1 + Math.min(4, reputation * 50)) *
       mutualFactor * networkFactor * newAuthorFactor * socialProofFactor * (0.25 + 0.75 * freshness) + agentAdjustment;
     return { score, source, engagement, engagementSignals, affinity: affinityFactor, trust: reputation, mutualFactor,
-      networkFactor, newAuthorFactor, diversityFactor: 1, agentAdjustment, freshness, socialProofFactor,
+      networkFactor, newAuthorFactor, diversityFactor: 1, agentAdjustment, freshness, socialProofFactor, moderation,
       ...(agent?.label && { label: agent.label }), ...(agent?.summary && { summary: agent.summary }),
       eligible: inNetwork || Boolean(proof) || post.kind === 'post' && (reputation > 0.0005 || friends.has(post.key)) };
   }
 
   feed(caller, { before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
     const context = this.#context(caller);
-    const words = this.keywordRules(caller);
+    const rules = this.visibilityRules(caller);
     const seen = this.sql('SELECT 1 FROM rocket_impressions WHERE caller=? AND key=? AND id=?');
     const candidates = [];
     const scores = new Map();
@@ -174,13 +177,13 @@ export class Ranking {
       return scores.get(identity);
     };
     for (const post of this.#candidates(before, context)) {
-      if (this.filtered(post, words) || seen.get(caller, post.key, post.id)) continue;
+      if (this.filtered(post, rules) || seen.get(caller, post.key, post.id)) continue;
       let parent = post.parent;
       let branch = refKey(post);
       let depth = 0;
       while (parent && depth++ < 16) {
         const ancestor = this.post(parent);
-        if (!ancestor || context.now - Date.parse(ancestor.at) > AGE || this.filtered(ancestor, words) ||
+        if (!ancestor || context.now - Date.parse(ancestor.at) > AGE || this.filtered(ancestor, rules) ||
           seen.get(caller, parent.key, parent.id) || !score(ancestor).eligible) break;
         branch = refKey(ancestor);
         parent = ancestor.parent;
@@ -219,7 +222,7 @@ export class Ranking {
 
   why(caller, ref) {
     const post = this.post(ref);
-    requireThat(post && !this.filtered(post, this.keywordRules(caller)), 'not_found', 'Unknown post');
+    requireThat(post && !this.filtered(post, this.visibilityRules(caller)), 'not_found', 'Unknown post');
     const cached = this.#ranked.get(caller + '/' + refKey(ref));
     return { ranking: cached && this.now() - cached.at < 20 * 60_000 ? cached.ranking : this.#score(post, this.#context(caller)) };
   }

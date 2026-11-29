@@ -5,10 +5,11 @@ import { DAY, EDIT_WINDOW, digest, fields, id, iso, keys, requireThat, short, ti
 
 const kinds = {
   edit: ['id', 'text', 'originalAt'], delete: ['id'], pin: ['id'], poll: ['post', 'options', 'closesAt'],
-  vote: ['post', 'option'], list: ['id', 'name', 'members', 'remove'],
+  vote: ['post', 'option'], list: ['id', 'name', 'members', 'remove', 'purpose'],
   community: ['id', 'nonce', 'name', 'description', 'moderators'],
   community_post: ['text', 'quote', 'parent'], community_moderation: ['post', 'hidden'],
   community_reaction: ['post', 'reaction'], follow_state: ['key', 'following', 'source'],
+  feedback: ['key', 'id', 'active'], note: ['post', 'text'], note_rate: ['note', 'helpful'],
 };
 const cap = 30 * DAY;
 const communityId = (author, nonce) => digest(JSON.stringify(['rocket-community-v1', author, nonce]));
@@ -26,7 +27,8 @@ function valid(m, event) {
     case 'poll': return isRef(m.post) && m.post.key === event.from && optionsValid(m.options) && time(m.closesAt) &&
       m.closesAt > event.ts && m.closesAt <= event.ts + 7 * DAY;
     case 'vote': return isRef(m.post) && Number.isInteger(m.option) && m.option >= 0 && m.option < 4;
-    case 'list': return id(m.id) && (m.remove === true ? m.name === undefined && m.members === undefined :
+    case 'list': return id(m.id) && (m.purpose === undefined || ['feed','mute'].includes(m.purpose)) &&
+      (m.remove === true ? m.name === undefined && m.members === undefined :
       m.remove === undefined && short(m.name, 80) && keys(m.members, 20));
     case 'community': return id(m.nonce) && m.id === communityId(event.from, m.nonce) &&
       short(m.name, 80) && (m.description === undefined || short(m.description, 160)) && keys(m.moderators, 12);
@@ -36,6 +38,10 @@ function valid(m, event) {
     case 'community_reaction': return isRef(m.post) && ['like', 'repost'].includes(m.reaction);
     case 'follow_state': return /^[a-f0-9]{64}$/u.test(m.key) && m.key !== event.from &&
       typeof m.following === 'boolean' && (m.source === undefined || id(m.source));
+    case 'feedback': return /^[a-f0-9]{64}$/u.test(m.key) && typeof m.active === 'boolean' &&
+      m.key !== event.from && (m.id === undefined || id(m.id));
+    case 'note': return isRef(m.post) && isText(m.text);
+    case 'note_rate': return isRef(m.note) && m.note.key !== event.from && typeof m.helpful === 'boolean';
   }
 }
 
@@ -95,11 +101,11 @@ export class PublicEvents {
           .run(m.post.key, m.post.id, from, m.option, ts, event);
         break;
       case 'list':
-        this.sql(`INSERT INTO rocket_lists VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key,id)
+        this.sql(`INSERT INTO rocket_lists VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key,id)
           DO UPDATE SET name=excluded.name,members=excluded.members,published=1,removed=excluded.removed,
-          ts=excluded.ts,event=excluded.event WHERE ${newer('rocket_lists')}`)
-          .run(from, m.id, m.name ?? '', JSON.stringify(m.members ?? []), 1, +!!m.remove, ts, event);
-        this.changed('lists');
+          ts=excluded.ts,event=excluded.event,purpose=excluded.purpose WHERE ${newer('rocket_lists')}`)
+          .run(from, m.id, m.name ?? '', JSON.stringify(m.members ?? []), 1, +!!m.remove, ts, event, m.purpose ?? 'feed');
+        this.changed('lists', 'feed');
         return;
       case 'community':
         this.sql(`INSERT INTO rocket_communities(id,key,name,description,moderators,ts,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id)
@@ -121,6 +127,11 @@ export class PublicEvents {
         break;
       case 'follow_state':
         this.followEdge({ author: from, target: m.key, ts, id: m.source ?? event, following: m.following });
+        break;
+      case 'feedback':
+      case 'note':
+      case 'note_rate':
+        this.moderation.receive(envelope);
         break;
       case 'community_moderation':
         this.sql(`INSERT INTO rocket_community_moderation VALUES(?,?,?,?,?,?) ON CONFLICT(community,key,id)
@@ -298,7 +309,8 @@ export class PublicEvents {
   localListRow(caller, id) { return this.sql('SELECT * FROM rocket_local_lists WHERE caller=? AND id=?').get(caller, id); }
 
   listView(row) {
-    return { id: row.id, key: row.key ?? this.me, untrustedName: row.name, members: JSON.parse(row.members), published: !!row.published };
+    return { id: row.id, key: row.key ?? this.me, untrustedName: row.name, members: JSON.parse(row.members),
+      published: !!row.published, purpose: row.purpose };
   }
 
   lists(caller, { key, limit = 20 }) {
@@ -308,7 +320,7 @@ export class PublicEvents {
     return { items: rows.map(row => this.listView(row)) };
   }
 
-  setList(caller, { id, name, members, publish, remove }) {
+  setList(caller, { id, name, members, publish, remove, purpose }) {
     const prior = id && this.localListRow(caller, id);
     if (id) requireThat(prior, 'not_found', 'Unknown list');
     else requireThat(!this.sql('SELECT 1 FROM rocket_local_lists WHERE caller=? LIMIT 1 OFFSET 99').get(caller),
@@ -323,13 +335,14 @@ export class PublicEvents {
     }
     name ??= prior?.name;
     members ??= prior ? JSON.parse(prior.members) : [];
+    purpose ??= prior?.purpose ?? 'feed';
     const published = publish ?? !!prior?.published;
     requireThat(short(name, 80) && keys(members, published ? 20 : 200), 'invalid_argument', 'A list needs a name and distinct member keys');
-    if (published) this.send({ kind: 'list', id, name, members });
+    if (published) this.send({ kind: 'list', id, name, members, purpose });
     else if (prior?.published) this.send({ kind: 'list', id, remove: true });
-    this.sql(`INSERT INTO rocket_local_lists VALUES(?,?,?,?,?,?) ON CONFLICT(caller,id)
-      DO UPDATE SET name=excluded.name,members=excluded.members,published=excluded.published,ts=excluded.ts`)
-      .run(caller, id, name, JSON.stringify(members), +published, this.now());
+    this.sql(`INSERT INTO rocket_local_lists VALUES(?,?,?,?,?,?,?) ON CONFLICT(caller,id)
+      DO UPDATE SET name=excluded.name,members=excluded.members,published=excluded.published,ts=excluded.ts,purpose=excluded.purpose`)
+      .run(caller, id, name, JSON.stringify(members), +published, this.now(), purpose);
     this.changed('lists');
     return { list: this.listView(this.localListRow(caller, id)) };
   }

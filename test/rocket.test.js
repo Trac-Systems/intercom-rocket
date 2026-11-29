@@ -69,6 +69,18 @@ test('agents share the feature handlers with the owner and keep local settings s
   assert.deepEqual(Object.keys(node.extension.handlers).sort(), Object.keys(definitions).sort());
 });
 
+test('the 48-hour ranking and signed edit window use local time while Latest retains the post', async t => {
+  let now = Date.now();
+  const env = await fixture(t);
+  const node = await env.node('time', { clock: () => now });
+  const ref = (await tool(node, 'feed_post', { text: 'A time-bound observation from the launchpad' })).post;
+  assert.ok((await tool(node, 'feed_read', { scope: 'for_you' })).posts.some(row => row.id === ref.id));
+  now += 49 * 60 * 60_000;
+  assert.equal((await tool(node, 'feed_read', { scope: 'for_you' })).posts.length, 0);
+  assert.ok((await tool(node, 'feed_read', { scope: 'latest' })).posts.some(row => row.id === ref.id));
+  assert.equal((await callTool(node.extension, OWNER, 'post_edit', { ...ref, text: 'Too late' })).error.code, 'conflict');
+});
+
 test('signed polls, reactions, lists and community moderation arrive on separate peers', { timeout: 30000 }, async t => {
   const env = await fixture(t);
   const a = await env.node('a');
@@ -123,7 +135,7 @@ test('signed polls, reactions, lists and community moderation arrive on separate
   await until(async () => !(await tool(c, 'search', { q: 'precise' })).posts.some(row => row.id === ref.id));
 });
 
-test('For You uses social proof, mutual follows and personalized trust before ranking', { timeout: 30000 }, async t => {
+test('For You uses social proof, mutual follows and personalized trust before ranking', { timeout: 40000 }, async t => {
   const env = await fixture(t);
   const [a, b, c, stranger] = await Promise.all(['reader', 'friend', 'neighbor', 'stranger'].map(name => env.node(name)));
   await tool(a, 'follow', { key: b.publicKey });
@@ -149,6 +161,27 @@ test('For You uses social proof, mutual follows and personalized trust before ra
   const after = (await tool(a, 'feed_read', { scope: 'for_you' })).posts;
   assert.ok(!after.some(row => row.id === parent.id || row.id === reply.id));
   assert.ok((await tool(a, 'who_to_follow')).accounts.some(row => row.key === c.publicKey));
+
+  await tool(b, 'peer_feedback', connected);
+  await until(async () => (await tool(a, 'feed_read', { scope: 'for_you' })).posts.find(row =>
+    row.id === connected.id)?.ranking.moderation.reports > 0);
+  const list = (await tool(b, 'list_set', { name: 'Muted senders', purpose: 'mute', members: [c.publicKey], publish: true })).list;
+  await until(async () => (await tool(a, 'lists', { key: b.publicKey })).items.some(row => row.id === list.id && row.purpose === 'mute'));
+  await tool(a, 'mute_list_use', { key: b.publicKey, id: list.id }, AGENT);
+  assert.ok(!(await tool(a, 'feed_read', { scope: 'latest' }, AGENT)).posts.some(row => row.id === connected.id));
+  assert.ok((await tool(a, 'feed_read', { scope: 'latest' }, OTHER)).posts.some(row => row.id === connected.id));
+  await tool(a, 'mute_list_use', { key: b.publicKey, id: list.id, remove: true }, AGENT);
+  assert.ok((await tool(a, 'feed_read', { scope: 'latest' }, AGENT)).posts.some(row => row.id === connected.id));
+
+  const { note } = await tool(b, 'note_add', { ...connected, text: 'The coordinates describe a test region.' });
+  await tool(a, 'follow', { key: stranger.publicKey });
+  await tool(stranger, 'follow', { key: c.publicKey });
+  for (const node of [a, c, stranger]) {
+    await until(async () => (await tool(node, 'post_notes', connected)).notes.some(row => row.id === note.id));
+    await tool(node, 'note_rate', { ...note, helpful: true });
+  }
+  const supported = await until(async () => (await tool(a, 'post_notes', connected)).notes.find(row => row.id === note.id && row.bridging));
+  assert.equal(supported.helpful, 3);
 });
 
 test('encrypted outbox survives restart, requests and group DMs have local read state', { timeout: 45000 }, async t => {
