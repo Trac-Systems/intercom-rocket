@@ -79,7 +79,7 @@ function App({ me0 }) {
     : r.name === 'notifications' ? html`<${Notifications}/>`
     : r.name === 'messages' ? html`<${Messages} parts=${r.parts}/>`
     : r.name === 'bookmarks' ? html`<${Bookmarks}/>`
-    : r.name === 'lists' ? html`<${Lists} key=${r.parts[1]} parts=${r.parts}/>`
+    : r.name === 'lists' ? html`<${Lists} key=${r.parts[1] + (r.query.get("by") || "")} parts=${r.parts} query=${r.query}/>`
     : r.name === 'communities' ? html`<${Communities} key=${r.parts[1]} parts=${r.parts}/>`
     : r.name === 'agent' ? html`<${Agent}/>`
     : r.name === 'settings' ? html`<${Settings} parts=${r.parts}/>`

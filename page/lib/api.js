@@ -57,6 +57,9 @@ export function createApi(opts = {}) {
   const status = () => http('GET', '/status');
   /** Call a tool: POST /tools/<op> with one JSON argument object. */
   const tool = (op, args = {}) => http('POST', '/tools/' + encodeURIComponent(op), args);
+  /** Names of the tools this node serves (cached): lets views skip operations an older node lacks. */
+  let names = null;
+  const has = (op) => (names ??= http('GET', '/tools').then((d) => new Set((d.tools || []).map((t) => t.name)), (e) => { names = null; throw e; })).then((n) => n.has(op));
 
   /**
    * Live invalidation stream. `on(areas)` gets the changed areas, or ['*'] on reset/reconnect.
@@ -81,5 +84,5 @@ export function createApi(opts = {}) {
 
   const avatarUrl = (hash) => (hash && /^[0-9a-f]{64}$/.test(hash) ? base + '/avatars/' + hash : null);
 
-  return { session, endSession, status, tool, events, avatarUrl };
+  return { session, endSession, status, tool, has, events, avatarUrl };
 }

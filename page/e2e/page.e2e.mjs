@@ -175,3 +175,87 @@ test('tabs move with arrow keys', async () => {
   assert.equal(await pg.getByRole('tab', { name: 'Latest' }).getAttribute('aria-selected'), 'true');
   await pg.context().close();
 });
+
+test('context notes: shown on the card, rated and added in the thread', async () => {
+  const w = env.server.world;
+  const [k] = [...w.notes.keys()].filter((x) => w.notes.get(x).some((n) => n.bridging));
+  const [key, id] = k.split('/');
+  const author = w.byKey.get(key).handle;
+  const pg = await page({ route: 'p/@' + author });
+  await pg.waitForSelector('.cnote');
+  assert.match(await pg.textContent('.cnote'), /wash trades/);
+  await go(pg, `post/${key}/${id}`);
+  await pg.waitForSelector('.notes .note');
+  assert.equal(await pg.locator('.notes .note').count(), 2);
+  assert.equal(await pg.locator('.notes .note.shown .badge.good').count(), 1);
+  const second = pg.locator('.notes .note').filter({ hasText: 'source is not named' });
+  const before = w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful;
+  await second.getByRole('button', { name: /Yes/ }).click();
+  await pg.waitForFunction(() => document.querySelector('.notes .note:not(.shown) .chipbtn[aria-pressed="true"]'));
+  assert.equal(w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful, before + 1);
+  await pg.getByRole('button', { name: 'Add note' }).click();
+  await pg.fill('#note-ta', 'Volume source: example.org/venue-report');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForFunction(() => document.querySelectorAll('.notes .note').length === 3);
+  assert.ok(w.notes.get(k).some((n) => n.key === w.me.key));
+  assert.equal(await pg.getByRole('button', { name: 'Add note' }).count(), 0);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('reports are signed; mute lists can be made and subscribed; trust seeds change', async () => {
+  const w = env.server.world;
+  const pg = await page({ route: 'p/@ledger_lens' });
+  const post = pg.locator('.post').filter({ hasNot: pg.locator('.ctx') }).first();
+  const href = await post.locator('a.tm').getAttribute('href');
+  await post.getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Report' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Reported');
+  const [, , key, id] = href.split('/');
+  assert.ok(w.feedback.some((f) => f.key === key && f.id === decodeURIComponent(id)));
+  assert.ok(w.signals.some((s) => s.action === 'report' && s.key === key));
+  // Someone else's mute list: subscribed from the start, unsubscribe and subscribe again from their profile.
+  await go(pg, 'p/@noor');
+  await pg.getByRole('tab', { name: 'Lists' }).click(); await settle(pg);
+  const row = pg.locator('.rowlink').filter({ hasText: 'Rug and airdrop spam' });
+  await row.getByRole('button', { name: 'Subscribed' }).click();
+  await pg.waitForFunction(() => [...document.querySelectorAll('.rowlink button')].some((b) => b.textContent === 'Subscribe'));
+  assert.equal(w.muteSubs.length, 0);
+  await row.getByRole('button', { name: 'Subscribe' }).click();
+  await pg.waitForFunction(() => [...document.querySelectorAll('.rowlink button')].some((b) => b.textContent === 'Subscribed'));
+  assert.equal(w.muteSubs.length, 1);
+  // Their list opens with its accounts.
+  await row.click(); await settle(pg);
+  assert.match(await pg.textContent('.chead'), /Mute list · 3 accounts/);
+  // My own mute list.
+  await go(pg, 'lists');
+  await pg.getByRole('button', { name: 'New list' }).click();
+  await pg.getByRole('radio', { name: 'Mute list' }).click();
+  await pg.locator('dialog[open] .field input').first().fill('Price spam');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  assert.equal(w.lists.find((l) => l.untrustedName === 'Price spam')?.purpose, 'mute');
+  // Trust seeds in Settings › Feed.
+  await go(pg, 'settings/feed');
+  await pg.fill('#ts', '@mara');
+  await pg.getByRole('button', { name: 'Trust', exact: true }).click();
+  await pg.waitForFunction(() => document.querySelectorAll('.setrow.seed').length === 4);
+  assert.equal(w.trustSeeds.length, 4);
+  await pg.getByRole('button', { name: 'Stop trusting @mara' }).click();
+  await pg.waitForFunction(() => document.querySelectorAll('.setrow.seed').length === 3);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('a community feed opens after joining', async () => {
+  const w = env.server.world;
+  const c = w.communities.find((x) => !x.joined);
+  const pg = await page({ route: 'communities/' + c.id });
+  assert.match(await pg.textContent('main'), /Join to read and post/);
+  await pg.locator('.chead').getByRole('button', { name: 'Join' }).click();
+  await pg.waitForSelector('main .composer');
+  await settle(pg);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});

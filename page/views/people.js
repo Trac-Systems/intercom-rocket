@@ -29,7 +29,7 @@ export function Trending({ limit = 8, box }) {
   const items = t.data?.items || [];
   const body = t.loading ? html`<${Loading}/>` : !items.length ? html`<div class="muted sm pad">Nothing trending yet</div>` : items.map((x, i) => {
     const v = x.kind === 'ticker' ? '$' + x.value.replace(/^\$/, '') : x.kind === 'tag' ? '#' + x.value.replace(/^#/, '') : x.value;
-    return html`<a class="trend" href=${'#/explore?q=' + enc(v)} key=${v}><span class="muted sm">${i + 1} · ${x.kind === 'ticker' ? 'Ticker' : x.kind === 'tag' ? 'Tag' : 'Topic'}</span><b>${v}</b><span class="muted sm">${count(x.count)} posts</span></a>`;
+    return html`<a class="trend" href=${'#/explore?q=' + enc(v)} key=${v}><span class="muted sm">${i + 1} · ${x.kind === 'ticker' ? 'Ticker' : x.kind === 'tag' ? 'Tag' : 'Topic'}</span><b>${v}</b><span class="muted sm">${count(x.count)} ${x.count === 1 ? 'post' : 'posts'}</span></a>`;
   });
   return box ? html`<section class="box" aria-labelledby="tr-h"><h2 id="tr-h" data-tip="From posts your node has seen in the last 48 hours">Trending</h2>${body}</section>` : body;
 }

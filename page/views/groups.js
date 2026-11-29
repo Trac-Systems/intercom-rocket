@@ -1,26 +1,30 @@
 // Lists and communities.
-import { html, useApp, useState, useEffect, useTool, Icon, Loading, Err, Empty, Modal, Switch, act, toast, go, enc } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
 import { Composer } from './post.js';
 import { Account } from './people.js';
-import { at } from '../lib/format.js';
+import { at, shortKey } from '../lib/format.js';
 
 /* ---------- lists ---------- */
-export function Lists({ parts }) {
-  return parts[1] ? html`<${ListView} id=${parts[1]}/>` : html`<${ListIndex}/>`;
+export function Lists({ parts, query }) {
+  return parts[1] ? html`<${ListView} id=${parts[1]} by=${query?.get('by') || ''}/>` : html`<${ListIndex}/>`;
 }
 
+const members = (n) => n + (n === 1 ? ' account' : ' accounts');
+
 function ListIndex() {
-  const { me, profiles } = useApp();
-  const l = useTool('lists', {}, ['lists']);
+  const l = useTool('lists', { limit: 100 }, ['lists']);
   const [edit, setEdit] = useState(null);
   const items = l.data?.items || [];
+  const feed = items.filter((x) => x.purpose !== 'mute'), mute = items.filter((x) => x.purpose === 'mute');
+  const row = (x) => html`<a class="rowlink" key=${x.id} href=${'#/lists/' + enc(x.id)}><span class="tile"><${Icon} n=${x.purpose === 'mute' ? 'mute' : 'list'}/></span>
+    <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${members(x.members.length)}</div></div>
+    ${x.published && html`<span class="badge" tabindex="0" data-tip="Signed and shared on your channel">Published</span>`}</a>`;
   return html`<${Head} title="Lists" right=${html`<button class="btn ghost sm" onClick=${() => setEdit({})}><${Icon} n="plus"/>New list</button>`}/>
-    ${l.loading ? html`<${Loading}/>` : l.error ? html`<${Err} e=${l.error} retry=${l.reload}/>` : items.length ? items.map((x) => html`
-      <a class="rowlink" key=${x.id} href=${'#/lists/' + enc(x.id)}><span class="tile"><${Icon} n="list"/></span>
-        <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${x.members.length} members${x.key !== me?.key ? ' · by ' + at(profiles.get(x.key)?.handle, x.key) : ''}</div></div>
-        ${x.published && html`<span class="badge" data-tip="Signed and shared on your channel">Published</span>`}</a>`)
-      : html`<${Empty} title="No lists yet" sub="Group accounts into a timeline of their own."/>`}
+    ${l.loading ? html`<${Loading}/>` : l.error ? html`<${Err} e=${l.error} retry=${l.reload}/>` : items.length ? html`
+      ${feed.length > 0 && html`<h2 class="sect">Timelines</h2>${feed.map(row)}`}
+      ${mute.length > 0 && html`<h2 class="sect">Mute lists <span class="info" tabindex="0" data-tip="Accounts on these lists are hidden from your views. Publish one so others can subscribe."><${Icon} n="info"/></span></h2>${mute.map(row)}`}`
+      : html`<${Empty} title="No lists yet" sub="Group accounts into a timeline, or into a mute list others can subscribe to."/>`}
     ${edit && html`<${ListEdit} list=${edit} onClose=${() => setEdit(null)}/>`}`;
 }
 
@@ -28,43 +32,66 @@ function ListEdit({ list, onClose }) {
   const { api } = useApp();
   const [name, setName] = useState(list.untrustedName || '');
   const [pub, setPub] = useState(!!list.published);
+  const [purpose, setPurpose] = useState(list.purpose || 'feed');
   const [add, setAdd] = useState('');
   const save = async () => {
-    let members = list.members || [];
+    let next = list.members || [];
     for (const h of add.split(/[\s,]+/).map((x) => x.replace(/^@/, '')).filter(Boolean)) {
       const r = await api.tool('profile', /^[0-9a-f]{64}$/.test(h) ? { key: h } : { handle: h }).catch(() => null);
-      if (r?.profile && !members.includes(r.profile.key)) members = [...members, r.profile.key];
+      if (!r?.profile) { toast('No account @' + h + ' seen yet'); return; }
+      if (!next.includes(r.profile.key)) next = [...next, r.profile.key];
     }
-    if (pub && members.length > 20) { toast('Published lists hold up to 20 members'); return; }
-    const r = await act(() => api.tool('list_set', { id: list.id, name, members, publish: pub }), list.id ? 'List saved' : 'List created');
+    if (pub && next.length > 20) { toast('Published lists hold up to 20 accounts'); return; }
+    const r = await act(() => api.tool('list_set', { ...(list.id && { id: list.id }), name, members: next, publish: pub, ...(!list.id && { purpose }) }), list.id ? 'List saved' : 'List created');
     if (r) { onClose(); if (!list.id && r.list) go('lists/' + enc(r.list.id)); }
   };
   return html`<${Modal} title=${list.id ? 'Edit list' : 'New list'} onClose=${onClose} cls="small">
-    <label class="field"><span>Name</span><input value=${name} maxlength="40" onInput=${(e) => setName(e.target.value)}/></label>
-    <label class="field"><span>Add members</span><input value=${add} placeholder="@handle, @handle" onInput=${(e) => setAdd(e.target.value)}/></label>
-    <div class="setrow"><div><b>Publish</b><div class="muted sm">Signed and shared, up to 20 members</div></div><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
+    ${!list.id && html`<div class="seg wide" role="radiogroup" aria-label="Type">${[['feed', 'Timeline'], ['mute', 'Mute list']].map(([k, l]) =>
+      html`<button role="radio" aria-checked=${purpose === k} class=${purpose === k ? 'on' : ''} onClick=${() => setPurpose(k)}>${l}</button>`)}</div>`}
+    <label class="field"><span>Name</span><input value=${name} maxlength="80" onInput=${(e) => setName(e.target.value)}/></label>
+    <label class="field"><span>Add accounts</span><input value=${add} placeholder="@handle, @handle" onInput=${(e) => setAdd(e.target.value)}/></label>
+    <div class="setrow"><div><b>Publish</b><div class="muted sm">Signed and shared, up to 20 accounts</div></div><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
     <div class="row end gap">${list.id && html`<button class="btn ghost danger-t" onClick=${() => act(() => api.tool('list_set', { id: list.id, remove: true }), 'List deleted').then(() => { onClose(); go('lists'); })}>Delete</button>`}
       <span class="grow"></span><button class="btn primary" disabled=${!name.trim()} onClick=${save}>Save</button></div>
   <//>`;
 }
 
-function ListView({ id }) {
-  const { api, me } = useApp();
-  const l = useTool('lists', {}, ['lists']);
+/** Subscribe to (or leave) someone's published mute list. */
+export function MuteListButton({ l }) {
+  const { api } = useApp();
+  const subs = useTool('mute_list_use', {}, ['lists']);
+  const on = (subs.data?.lists || []).some((x) => x.key === l.key && x.id === l.id);
+  if (subs.loading) return null;
+  return html`<button class=${'btn sm ' + (on ? 'ghost' : 'light')} aria-pressed=${on}
+    onClick=${(e) => { e.preventDefault(); e.stopPropagation(); act(() => api.tool('mute_list_use', on ? { key: l.key, id: l.id, remove: true } : { key: l.key, id: l.id }), on ? 'Unsubscribed' : 'Subscribed').then(subs.reload); }}>${on ? 'Subscribed' : 'Subscribe'}</button>`;
+}
+
+function ListView({ id, by }) {
+  const { api, me, profiles } = useApp();
+  const theirs = !!by && by !== me?.key;
+  const l = useTool('lists', theirs ? { key: by, limit: 100 } : { limit: 100 }, ['lists']);
   const x = (l.data?.items || []).find((i) => i.id === id);
+  const mute = x?.purpose === 'mute';
   const [tab, setTab] = useState('posts');
   const [edit, setEdit] = useState(false);
-  const mine = !x || x.key === me?.key;
-  const members = useTool('directory', { limit: 100 }, ['directory']);
-  const accts = (members.data?.accounts || []).filter((a) => x?.members.includes(a.key));
-  return html`<${Head} title=${x?.untrustedName || 'List'} sub=${x ? x.members.length + ' members' : ''} back
-      right=${x && mine && html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}
-      tabs=${html`<div class="tabs" role="tablist" aria-label="List">${[['posts', 'Posts'], ['members', 'Members']].map(([k, lb]) =>
+  const shown = mute ? 'members' : tab;
+  const dir = useTool('directory', { limit: 100 }, ['directory']);
+  const known = new Map((dir.data?.accounts || []).map((a) => [a.key, a]));
+  const accts = (x?.members || []).map((k) => known.get(k) || profiles.get(k) || { key: k, unknown: true });
+  const by_ = theirs ? profiles.get(by) || known.get(by) : null;
+  const sub = x ? (mute ? 'Mute list · ' : '') + members(x.members.length) + (theirs ? ' · ' + at(by_?.handle, by) : '') : '';
+  if (l.loading) return html`<${Head} title="List" back/><${Loading}/>`;
+  if (!x) return html`<${Head} title="List" back/><${Empty} title="List not found" sub=${theirs ? 'It may have been removed.' : ''}/>`;
+  return html`<${Head} title=${x.untrustedName} sub=${sub} back
+      right=${theirs ? (mute && html`<${MuteListButton} l=${x}/>`) : html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}
+      tabs=${!mute && html`<div class="tabs" role="tablist" aria-label="List">${[['posts', 'Posts'], ['members', 'Accounts']].map(([k, lb]) =>
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${lb}</button>`)}</div>`}/>
-    ${tab === 'posts' ? html`<${Feed} args=${{ scope: 'list', id }} empty=${{ title: 'No posts from this list yet' }}/>`
-      : accts.length ? accts.map((a) => html`<div class="row member" key=${a.key}><${Account} p=${a} compact/>
-          ${mine && html`<button class="iconbtn" aria-label=${'Remove ' + at(a.handle, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)
-      : html`<${Empty} title="No members"/>`}
+    ${shown === 'posts' ? html`<${Feed} args=${theirs ? { scope: 'list', id, key: by } : { scope: 'list', id }} empty=${{ title: 'No posts from this list yet' }}/>`
+      : accts.length ? accts.map((a) => html`<div class="row member" key=${a.key}>${a.unknown
+          ? html`<div class="acct compact"><${Avatar} p=${a} size=${40}/><div class="acct-m"><span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(a.key)}</span></div></div>`
+          : html`<${Account} p=${a} compact/>`}
+          ${!theirs && html`<button class="iconbtn" aria-label=${'Remove ' + at(a.handle, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)
+      : html`<${Empty} title="No accounts yet" sub=${theirs ? '' : 'Add accounts with Edit.'}/>`}
     ${edit && html`<${ListEdit} list=${x} onClose=${() => setEdit(false)}/>`}`;
 }
 
@@ -118,6 +145,7 @@ function CommunityView({ id }) {
   return html`<${Head} title=${x?.untrustedName || 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
       right=${x && html`<button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button>`}/>
     ${x?.untrustedDescription && html`<p class="pad muted">${x.untrustedDescription}</p>`}
-    ${x?.joined && html`<${Composer} inline community=${id}/>`}
-    <${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: x?.joined ? 'Start the conversation.' : 'Join to post.' }}/>`;
+    ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : !x ? html`<${Empty} title="Community not found"/>`
+      : x.joined ? html`<${Composer} inline community=${id}/><${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: 'Start the conversation.' }}/>`
+      : html`<${Empty} title="Join to read and post"/>`}`;
 }

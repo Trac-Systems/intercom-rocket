@@ -28,7 +28,8 @@ export function makeTools(w, change) {
     const { agent, ...p } = a; // `agent` is fixture-internal; the API marks agents via harnesses
     return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k) };
   };
-  const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
+  const listMuted = (k) => w.muteSubs.some((s) => w.lists.find((l) => l.key === s.key && l.id === s.id)?.members.includes(k));
+  const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !listMuted(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
   const deco = (p) => ({ ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.id) });
   const byTime = (a, b) => ms(b.at) - ms(a.at);
   const find = (k, id) => w.posts.find((p) => p.key === k && p.id === id);
@@ -52,7 +53,7 @@ export function makeTools(w, change) {
     const s = (1 + engagement) * affinity * (1 + trust) * mutualFactor * networkFactor * newAuthorFactor * socialProofFactor * diversityFactor * (0.25 + 0.75 * freshness) + agentAdjustment;
     return { score: +s.toFixed(3), source: inNet ? 'following' : proof ? 'social_proof' : 'public', engagement: +engagement.toFixed(2), engagementSignals,
       affinity: +affinity.toFixed(2), trust: +trust.toFixed(5), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment,
-      freshness: +freshness.toFixed(2), socialProofFactor, eligible: true, ...rerank };
+      freshness: +freshness.toFixed(2), socialProofFactor, moderation: { reports: w.feedback.filter((f) => f.key === p.key && f.id === p.id).length ? 1 : 0, mutes: 0 }, eligible: true, ...rerank };
   }
 
   const T = {
@@ -79,15 +80,15 @@ export function makeTools(w, change) {
       else if (scope === 'latest') rows = rows.filter((p) => p.kind !== 'reply');
       else if (scope === 'profile') rows = rows.filter((p) => p.key === a.key);
       else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
-      else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
-      else if (scope === 'community') rows = rows.filter((p) => p.community === a.id);
+      else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id && (!a.key || x.key === a.key)); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
+      else if (scope === 'community') { if (!w.communities.find((c) => c.id === a.id)?.joined) throw E(404, 'not_found', 'Join the community to read its feed'); rows = rows.filter((p) => p.community === a.id); }
       else if (scope === 'official') rows = rows.filter((p) => p.verified && w.byKey.get(p.key)?.agent);
       return { notice: '', posts: page(rows.sort(byTime), a).map(deco) };
     },
     feed_post(a) {
       if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
-      const extra = { untrustedText: a.text, community: a.community };
-      if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.kind = 'quote'; extra.target = { key: t.key, id: t.id }; } }
+      const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community.slice(0, 16) }) };
+      if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.target = { key: t.key, id: t.id }; } }
       if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
       w.now = Date.now();
       const p = w.mk(w.me, Date.now(), extra); p.likes = 0; p.reposts = 0;
@@ -115,10 +116,17 @@ export function makeTools(w, change) {
     feed_seen(a) { return { marked: (a.posts || []).length }; },
     feed_signal(a) { (w.signals ||= []).push(a); return { recorded: true }; },
     feed_rerank(a) { return { saved: (a.posts || []).length }; },
-    ranking_settings(a) { if (a.weights) { w.weights = { ...w.weights, ...a.weights }; change('settings', 'feed'); } return { weights: w.weights, trustSeeds: [w.me.key] }; },
+    ranking_settings(a) {
+      if (a.weights) w.weights = { ...w.weights, ...a.weights };
+      if (a.trustSeeds) { if (a.trustSeeds.length > 16) throw E(400, 'invalid_argument', 'Up to 16 trust seeds'); w.trustSeeds = [...new Set(a.trustSeeds)]; }
+      if (a.weights || a.trustSeeds) change('settings', 'feed');
+      return { weights: w.weights, trustSeeds: w.trustSeeds };
+    },
     profile(a) {
       if (a.set) {
         const s = a.set;
+        if (s.topics && (s.topics.length > 5 || s.topics.some((t) => !/^[\p{L}\p{N}_-]{1,40}$/u.test(t)))) throw E(400, 'invalid_argument', 'arguments.set.topics has the wrong format');
+        if (s.name != null && s.name.length > 80) throw E(400, 'invalid_argument', 'arguments.set.name is too long');
         if (s.name != null) w.me.untrustedName = s.name;
         if (s.bio != null) w.me.untrustedBio = s.bio;
         if (s.handle) w.me.handle = s.handle;
@@ -173,11 +181,12 @@ export function makeTools(w, change) {
     dm_group_create(a) { const c = { id: w.key('dm:group:' + w.conversations.length), members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() }; w.conversations.push(c); w.messages.set(c.id, []); change('dm'); return { conversation: c }; },
     dm_request(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (!c) throw E(404, 'not_found', 'Conversation not found'); if (a.accept) c.request = false; else w.conversations.splice(w.conversations.indexOf(c), 1); change('dm'); return { request: a.accept ? 'accepted' : 'declined' }; },
     dm_read(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (c) c.unread = 0; change('dm'); return { marked: 1 }; },
-    lists(a) { return { notice: '', items: w.lists.filter((l) => (a.key ? l.key === a.key && l.published : true)).slice(0, lim(a)) }; },
+    lists(a) { return { notice: '', items: w.lists.filter((l) => (a.key ? l.key === a.key && l.published : l.key === w.me.key)).slice(0, lim(a)) }; },
     list_set(a) {
       let l = a.id && w.lists.find((x) => x.id === a.id);
       if (a.remove) { if (l) w.lists.splice(w.lists.indexOf(l), 1); change('lists'); return { list: null }; }
-      if (!l) { l = { id: 'l' + (w.lists.length + 10), key: w.me.key, untrustedName: a.name || 'List', members: [], published: false }; w.lists.push(l); }
+      if (!l) { l = { id: 'l' + (w.lists.length + 10), key: w.me.key, untrustedName: a.name || 'List', members: [], published: false, purpose: a.purpose || 'feed' }; w.lists.push(l); }
+      if (a.purpose) l.purpose = a.purpose;
       if (a.name != null) l.untrustedName = a.name; if (a.members) l.members = a.members; if (a.publish != null) l.published = !!a.publish;
       change('lists'); return { list: l };
     },
@@ -189,6 +198,46 @@ export function makeTools(w, change) {
     owner_settings(a) {
       if (a.set) { for (const kind of ['agents', 'apps']) for (const [n, r] of Object.entries(a.set[kind] || {})) w.owner[kind][n] = { ...w.owner[kind][n], ...r }; change('settings'); }
       return w.owner;
+    },
+    peer_feedback(a) {
+      if (a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose a different account');
+      if (a.id && !a.remove && !find(a.key, a.id)) throw E(404, 'not_found', 'Unknown public post');
+      w.feedback = w.feedback.filter((f) => !(f.key === a.key && (f.id || '') === (a.id || '')));
+      if (!a.remove) w.feedback.push({ key: a.key, id: a.id || '' });
+      return { sent: true };
+    },
+    mute_list_use(a) {
+      if (a.key || a.id || a.remove) {
+        if (!a.key || !a.id) throw E(400, 'invalid_argument', 'Choose a mute list and its publisher');
+        w.muteSubs = w.muteSubs.filter((x) => !(x.key === a.key && x.id === a.id));
+        if (!a.remove) {
+          if (!w.lists.some((l) => l.key === a.key && l.id === a.id && l.purpose === 'mute' && l.published)) throw E(404, 'not_found', 'Unknown published mute list');
+          w.muteSubs.push({ key: a.key, id: a.id });
+        }
+        change('feed', 'lists');
+      }
+      return { lists: w.muteSubs.map(({ key, id }) => ({ key, id })) };
+    },
+    post_notes(a) {
+      const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
+      return { notice: '', notes: (w.notes.get(a.key + '/' + a.id) || []).filter((n) => !w.blocked.has(n.key)).slice().sort(byTime).slice(0, lim(a)) };
+    },
+    note_add(a) {
+      const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
+      const list = w.notes.get(a.key + '/' + a.id) || [];
+      if (list.some((n) => n.key === w.me.key)) throw E(409, 'conflict', 'This account already added a note for the post');
+      const n = { key: w.me.key, id: w.me.key + ':' + Date.now() + ':n', post: { key: a.key, id: a.id }, at: new Date().toISOString(), untrustedText: a.text, helpful: 0, unhelpful: 0, bridging: false };
+      w.notes.set(a.key + '/' + a.id, [...list, n]); change('feed');
+      return { sent: true, note: { key: n.key, id: n.id } };
+    },
+    note_rate(a) {
+      const n = [...w.notes.values()].flat().find((x) => x.key === a.key && x.id === a.id);
+      if (!n) throw E(404, 'not_found', 'Unknown note');
+      if (a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose another account’s note');
+      const prev = (w.rated ||= new Map()).get(a.id);
+      if (prev !== undefined) n[prev ? 'helpful' : 'unhelpful']--;
+      n[a.helpful ? 'helpful' : 'unhelpful']++; w.rated.set(a.id, a.helpful); change('feed');
+      return { sent: true };
     },
     // Proposed (not yet in docs/API.md): what the local agents did, with their stated reason.
     agent_activity(a) { return { notice: '', items: page(w.activity, a) }; },
@@ -235,6 +284,7 @@ export function startServer({ port = 59950, live = false, now } = {}) {
         const av = /^\/api\/v1\/avatars\/([0-9a-f]{64})$/.exec(p);
         if (av) { const png = w.avatars.get(av[1]); if (!png) throw E(404, 'not_found', 'No avatar'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(png); }
         if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
+        if (p === '/api/v1/tools' && req.method === 'GET') return json(res, 200, { ok: true, data: { tools: Object.keys(T).map((name) => ({ name, description: '', inputSchema: { type: 'object' } })) } });
         if (p === '/api/v1/events') {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
           // Like src/server.js: every connection starts with a reset carrying the current revision.

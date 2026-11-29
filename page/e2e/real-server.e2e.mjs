@@ -54,8 +54,7 @@ async function openPage(device = DESKTOP) {
     const u = new URL(r.url());
     if (r.status() >= 400 && u.pathname.startsWith('/api/v1/')) {
       let body = ''; try { body = JSON.stringify((await r.json()).error); } catch { /* */ }
-      // agent_activity is not in the API yet; the page shows a notice for it.
-      if (!(u.pathname.endsWith('/agent_activity') && r.status() === 404)) problems.push(`${r.status()} ${u.pathname} ${body}`);
+      problems.push(`${r.status()} ${u.pathname} ${body}`);
     }
     if (r.status() >= 400 && !u.pathname.startsWith('/api/')) problems.push(`${r.status()} static ${u.pathname}`);
   });
@@ -103,6 +102,29 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.evaluate(() => { location.hash = '#/settings/feed'; }); await settle(pg);
   await pg.fill('#mw', 'moon'); await pg.getByRole('button', { name: 'Mute', exact: true }).click();
   await pg.locator('#w-like').fill('1.5'); await pg.getByRole('button', { name: 'Save' }).click();
+  await pg.fill('#ts', '@mara'); await pg.getByRole('button', { name: 'Trust', exact: true }).click();
+  await pg.waitForFunction(() => document.querySelectorAll('.setrow.seed').length === 4);
+  // Notes, reports and mute lists through the real schemas.
+  const [k] = [...world.notes.keys()];
+  const [nk, nid] = k.split('/');
+  await pg.evaluate((r) => { location.hash = '#/' + r; }, `post/${nk}/${nid}`); await settle(pg);
+  await pg.locator('.notes .note').filter({ hasNot: pg.locator('.badge.good') }).first().getByRole('button', { name: /No/ }).click();
+  await pg.getByRole('button', { name: 'Add note' }).click();
+  await pg.fill('#note-ta', 'Checked against the venue report.');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  await pg.locator('#focus .post').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Report' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
+  await pg.evaluate(() => { location.hash = '#/p/@mint_sentinel'; }); await settle(pg);
+  await pg.getByRole('tab', { name: 'Lists' }).click(); await settle(pg);
+  await pg.getByRole('button', { name: 'Subscribe' }).click();
+  await pg.evaluate(() => { location.hash = '#/lists'; }); await settle(pg);
+  await pg.getByRole('button', { name: 'New list' }).click();
+  await pg.getByRole('radio', { name: 'Mute list' }).click();
+  await pg.locator('dialog[open] .field input').first().fill('Price spam');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
   await pg.waitForTimeout(400);
   assert.deepEqual(problems, []);
   await ctx.close();

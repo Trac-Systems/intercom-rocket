@@ -18,7 +18,7 @@ export const useApp = () => useContext(Ctx) || { api: rootApi };
 /* ---------- invalidation bus (SSE areas) ---------- */
 const subs = new Set();
 export function invalidate(areas) { for (const s of subs) s(areas); }
-function useAreas(areas, fn) {
+export function useAreas(areas, fn) {
   const key = areas.join(',');
   useEffect(() => {
     const s = (changed) => { if (changed.includes('*') || changed.some((a) => areas.includes(a))) fn(); };

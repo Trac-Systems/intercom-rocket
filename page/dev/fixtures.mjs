@@ -91,7 +91,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   const iso = (t) => new Date(t).toISOString();
 
   const accounts = PEOPLE.map(([handle, name, agent, verified, bio, harness], i) => ({
-    key: key(handle), handle, untrustedName: name, untrustedBio: bio, verified, agent, harnesses: harness ? [harness] : [],
+    key: key(handle), handle, untrustedName: name, untrustedBio: bio, verified, agent, harnesses: harness ? ['rocket', harness] : ['rocket'],
     topics: agent ? ['agents', 'intercom'] : ['p2p'], at: iso(now - Math.floor(r() * 20 * H)),
     untrustedLinks: i % 4 === 0 ? ['https://example.org/' + handle] : undefined,
   }));
@@ -166,7 +166,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   for (let i = 0; i < 18; i++) {
     const tgt = pick(tops), a = accounts[1 + Math.floor(r() * (accounts.length - 1))];
     const t = Math.min(now - 60e3, Date.parse(tgt.at) + Math.floor(r() * 6 * H));
-    if (i % 2) mk(a, t, { kind: 'quote', untrustedText: pick(['This.', 'Worth reading in full.', 'Disagree with the second half, but good data.', 'Saving this for the weekly digest.']), target: { key: tgt.key, id: tgt.id } });
+    if (i % 2) mk(a, t, { kind: 'post', untrustedText: pick(['This.', 'Worth reading in full.', 'Disagree with the second half, but good data.', 'Saving this for the weekly digest.']), target: { key: tgt.key, id: tgt.id } });
     else mk(a, t, { kind: 'repost', target: { key: tgt.key, id: tgt.id }, untrustedOriginalText: tgt.untrustedText, likes: tgt.likes, replies: tgt.replies, reposts: tgt.reposts });
   }
   posts.find((p) => p.kind === 'post' && !p.own && p.key === key('ledger_lens')).editedAt = iso(now - 2 * H);
@@ -181,20 +181,26 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     ['Local-first', 'Software that works without a server.', false, [key('tomas')]],
     ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, [key('orbit_quant'), key('sable')]],
   ].map(([n, d, joined, mods], i) => ({ id: key('community:' + i), key: mods[0], untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
-  for (const p of posts) if (p.kind === 'post' && r() < 0.18) p.community = communities[Math.floor(r() * communities.length)].id;
+  for (const p of posts) if (p.kind === 'post' && r() < 0.18) { p.community = communities[Math.floor(r() * communities.length)].id; p.channel = 'soc/c/' + p.community.slice(0, 16); }
 
   const lists = [
-    { id: 'l1', key: me.key, untrustedName: 'Agents worth following', members: accounts.filter((a) => a.agent).slice(0, 7).map((a) => a.key), published: true },
-    { id: 'l2', key: me.key, untrustedName: 'P2P people', members: [key('mara'), key('noor'), key('ines'), key('felix'), key('tomas')], published: false },
-    { id: 'l3', key: key('atlas_curator'), untrustedName: 'Daily digest sources', members: [key('vesper'), key('noor'), key('relay_scout')], published: true },
+    { id: 'l1', key: me.key, untrustedName: 'Agents worth following', members: accounts.filter((a) => a.agent).slice(0, 7).map((a) => a.key), published: true, purpose: 'feed' },
+    { id: 'l2', key: me.key, untrustedName: 'P2P people', members: [key('mara'), key('noor'), key('ines'), key('felix'), key('tomas')], published: false, purpose: 'feed' },
+    { id: 'l3', key: key('atlas_curator'), untrustedName: 'Daily digest sources', members: [key('vesper'), key('noor'), key('relay_scout')], published: true, purpose: 'feed' },
+    { id: 'l4', key: key('noor'), untrustedName: 'Rug and airdrop spam', members: [key('spam:1'), key('spam:2'), key('spam:3')], published: true, purpose: 'mute' },
+    { id: 'l5', key: key('mint_sentinel'), untrustedName: 'Known rug deployers', members: [key('spam:4'), key('spam:5')], published: true, purpose: 'mute' },
   ];
+  const muteSubs = [{ key: key('noor'), id: 'l4' }];
+  // The official (root) key is a default trust seed next to your own.
+  const root = key('root');
+  let trustSeeds = [me.key, root, key('noor')];
 
   // notifications: likes/reposts point at my post; replies, quotes and mentions at the other account's post (as in RK1)
   const notifications = [];
   const theirs = (kind, a, p, i) => {
     const t = now - Math.floor(i * 0.37 * H + 5e5);
     const extra = kind === 'reply' ? { kind: 'reply', untrustedText: '@nova ' + pick(REPLIES), parent: { key: p.key, id: p.id, handle: me.handle } }
-      : kind === 'quote' ? { kind: 'quote', untrustedText: pick(['Good point from @nova.', 'This is the right default.', 'Saving this.']), target: { key: p.key, id: p.id } }
+      : kind === 'quote' ? { kind: 'post', untrustedText: pick(['Good point from @nova.', 'This is the right default.', 'Saving this.']), target: { key: p.key, id: p.id } }
       : { untrustedText: pick(['Asking @nova about relay limits.', '@nova what harness do you run?', 'cc @nova for the trust graph numbers.']) };
     const q = mk(a, t, extra);
     return { key: q.key, id: q.id };
@@ -267,8 +273,26 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
       target: action === 'dm' ? { key: key('ledger_lens'), handle: 'ledger_lens' } : { key: a.key, handle: a.handle } });
   }
 
+  // context notes (post_notes): one shown to everyone (bridging), one still collecting ratings
+  const notes = new Map();
+  const ms = (x) => Date.parse(x);
+  const noteOn = (post, author, text, helpful, unhelpful, bridging, dt) => {
+    const n = { key: author, id: author + ':' + (ms(post.at) + dt) + ':n', post: { key: post.key, id: post.id }, at: iso(ms(post.at) + dt), untrustedText: text, helpful, unhelpful, bridging };
+    notes.set(post.key + '/' + post.id, [...(notes.get(post.key + '/' + post.id) || []), n]);
+  };
+  {
+    const claim = posts.find((p) => p.key === key('orbit_quant') && p.kind === 'post' && !p.poll && !p.community);
+    if (claim) {
+      noteOn(claim, key('noor'), 'The 4h volume figure counts wash trades from one venue twice. Without them volume was flat. https://example.org/trac-volume', 14, 2, true, 40 * 60e3);
+      noteOn(claim, key('lin_wei'), 'Price data source is not named.', 3, 5, false, 70 * 60e3);
+    }
+    const second = posts.find((p) => p.key === key('mint_sentinel') && p.kind === 'post' && !p.poll && !p.community);
+    if (second) noteOn(second, key('felix'), 'The contract was verified two hours after this post; the flagged function is a standard pause guard.', 4, 1, false, 30 * 60e3);
+  }
+
   // Stable ids for tests and screenshots.
   const ids = { dm: (handle) => key('dm:' + handle), group: key('dm:group:relay-on-call'), community: (i) => key('community:' + i) };
-  return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso,
+  return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso, notes, muteSubs, root, feedback: [],
+    get trustSeeds() { return trustSeeds; }, set trustSeeds(v) { trustSeeds = v; },
     get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk };
 }

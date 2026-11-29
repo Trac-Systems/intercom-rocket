@@ -1,6 +1,7 @@
 // Timelines, thread, profile, bookmarks.
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
-import { Post, Composer, Rich, AgentBadge, Verified, isAgent, nameOf } from './post.js';
+import { Post, Composer, Notes, Rich, AgentBadge, Verified, isAgent, nameOf } from './post.js';
+import { MuteListButton } from './groups.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
@@ -34,7 +35,6 @@ export function Feed({ args, empty, label = 'Posts', top, exclude }) {
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
     ${f.pending && html`<button class="newposts" onClick=${() => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); }}><${Icon} n="up"/>New posts</button>`}
-    ${f.data?.notice && html`<div class="notice">${f.data.notice}</div>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
     ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
@@ -93,6 +93,7 @@ export function Thread({ keyHex, id }) {
     ${t.loading ? html`<${Loading}/>` : t.error ? html`<${Err} e=${t.error} retry=${t.reload}/>` : !focus ? html`<${Empty} title="Post not found" sub="Your node has not seen it, or it was deleted."/>` : html`
       ${before.map((p) => html`<${Post} key=${pkey(p)} post=${p} line/>`)}
       <div id="focus"><${Post} post=${focus} detail/></div>
+      <${Notes} post=${focus}/>
       <div class="replybox"><${Composer} mode="reply" post=${focus} inline/></div>
       ${after.length ? html`<${VList} items=${after} keyOf=${pkey} label="Replies" row=${(p) => html`<${Post} post=${p} under=${id}/>`}/>` : html`<${Empty} title="No replies yet"/>`}`}`;
 }
@@ -128,6 +129,7 @@ export function Profile({ id }) {
             <${Pop} label="More" cls="iconbtn bordered" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
               <button role="menuitem" onClick=${() => { close(false); flip('mute', !p.muted, 'unmute', p.muted ? 'Unmuted' : 'Muted'); }}><${Icon} n="mute"/>${p.muted ? 'Unmute' : 'Mute'}</button>
               <button role="menuitem" class="danger" onClick=${() => { close(false); p.blocked ? flip('block', false, 'unblock', 'Unblocked') : setAsk('block'); }}><${Icon} n="block"/>${p.blocked ? 'Unblock' : 'Block'}</button>
+              <button role="menuitem" class="danger" onClick=${() => { close(false); setAsk('report'); }}><${Icon} n="flag"/>Report account</button>
             </div>`}<//>
             <button class=${'btn ' + (p.following ? 'ghost following' : 'light')} aria-pressed=${!!p.following}
               onClick=${() => flip('follow', !p.following, 'unfollow', p.following ? 'Unfollowed' : 'Following')}>${p.following ? 'Following' : 'Follow'}</button>`}
@@ -154,7 +156,9 @@ export function Profile({ id }) {
       <${Feed} args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
       : html`<${ListsOf} keyHex=${p.key}/>`}
     ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
-      onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}`;
+      onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}
+    ${ask === 'report' && html`<${Confirm} title=${'Report ' + at(p.handle, p.key) + '?'} body="Signed and shared as a mute signal. People who trust you see less of this account." action="Report" danger
+      onYes=${() => act(() => api.tool('peer_feedback', { key: p.key }), 'Reported')} onClose=${() => setAsk(null)}/>`}`;
 }
 
 function Pinned({ r }) {
@@ -165,9 +169,14 @@ function Pinned({ r }) {
 }
 
 function ListsOf({ keyHex }) {
+  const { me } = useApp();
   const l = useTool('lists', { key: keyHex }, ['lists']);
   const items = l.data?.items || [];
   if (l.loading) return html`<${Loading}/>`;
-  return items.length ? items.map((x) => html`<a class="rowlink" href=${'#/lists/' + enc(x.id)}><${Icon} n="list"/><div><b>${x.untrustedName}</b><div class="muted sm">${x.members.length} members</div></div></a>`)
+  if (l.error) return html`<${Err} e=${l.error} retry=${l.reload}/>`;
+  return items.length ? items.map((x) => html`<a class="rowlink" key=${x.id} href=${'#/lists/' + enc(x.id) + (keyHex === me?.key ? '' : '?by=' + keyHex)}>
+      <span class="tile"><${Icon} n=${x.purpose === 'mute' ? 'mute' : 'list'}/></span>
+      <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${x.purpose === 'mute' ? 'Mute list · ' : ''}${x.members.length} ${x.members.length === 1 ? 'account' : 'accounts'}</div></div>
+      ${x.purpose === 'mute' && keyHex !== me?.key && html`<${MuteListButton} l=${x}/>`}</a>`)
     : html`<${Empty} title="No published lists"/>`;
 }

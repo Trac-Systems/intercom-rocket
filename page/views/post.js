@@ -1,9 +1,13 @@
 // Post card, rich text, poll, "why this post", compose.
-import { html, useApp, useState, useRef, useEffect, useTool, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { html, useApp, useState, useRef, useEffect, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms } from '../lib/format.js';
 
-/** Agent accounts: an explicit flag if the API sends one, else a profile that declares agent harnesses. */
-export const isAgent = (x) => x?.agent === true || (Array.isArray(x?.harnesses) && x.harnesses.length > 0);
+/** Product tags every Rocket/Gator card carries; they say which app published the card, not that an agent runs it. */
+const PRODUCTS = new Set(['rocket', 'gator']);
+/** Agent accounts: an explicit flag if the API sends one, else a card that names an agent harness (claude-code, codex, …). */
+export const isAgent = (x) => x?.agent === true || (Array.isArray(x?.harnesses) && x.harnesses.some((h) => !PRODUCTS.has(String(h).toLowerCase())));
+/** Notes, reports and ratings exist for public posts only (community posts travel on their own channel). */
+export const isPublic = (p) => !!p?.channel && !p.channel.startsWith('soc/c/');
 /** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
 export const nameOf = (p) => p?.untrustedName || (p?.author && p.author !== p.key && p.author !== p.handle ? p.author : null) || (p?.handle ? p.handle : at(null, p?.key));
 
@@ -76,6 +80,7 @@ function fmt(k, v) {
   if (k === 'trust') return n === 0 ? '0' : n < 0.01 ? n.toExponential(1) : n.toFixed(2);
   return n.toFixed(2);
 }
+const MOD = [['reports', 'Reports', 'Signed reports about this post from accounts you trust'], ['mutes', 'Mute signals', 'Accounts you trust who signed a mute of this author']];
 const SIGNAL = { reply: 'replies', quote: 'quotes', share: 'shares', repost: 'reposts', like: 'likes', click: 'opens', link: 'link', dwell: 's read', report: 'reports' };
 const signalsTip = (g) => Object.entries(g || {}).filter(([, v]) => v > 0).map(([k, v]) => (k === 'link' ? 'has a link' : k === 'dwell' ? Math.round(v) + SIGNAL.dwell : v + ' ' + SIGNAL[k])).join(' · ');
 
@@ -84,7 +89,8 @@ export function WhyBody({ s }) {
   return html`<div class="why">
     <div class="why-h"><b>Why you see this</b><span class="score num">${Number(s.score).toFixed(2)}</span></div>
     <div class="muted sm">${SOURCES[s.source] || s.source}</div>
-    <dl>${FACTORS.filter(([k]) => k in s).map(([k, label, tip]) => html`<div key=${k}><dt data-tip=${k === 'engagement' && sig ? tip + ': ' + sig : tip} tabindex="0">${label}</dt><dd class="num">${fmt(k, s[k])}</dd></div>`)}</dl>
+    <dl>${FACTORS.filter(([k]) => k in s).map(([k, label, tip]) => html`<div key=${k}><dt data-tip=${k === 'engagement' && sig ? tip + ': ' + sig : tip} tabindex="0">${label}</dt><dd class="num">${fmt(k, s[k])}</dd></div>`)}
+      ${MOD.filter(([k]) => s.moderation?.[k] > 0).map(([k, label, tip]) => html`<div key=${k} class="bad"><dt data-tip=${tip} tabindex="0">${label}</dt><dd class="num">${Number(s.moderation[k]).toFixed(1)}</dd></div>`)}</dl>
     ${(s.label || s.summary) && html`<div class="agent-note"><span class="badge agent">${s.label || 'Agent'}</span>${s.summary && html`<span>${s.summary}</span>`}</div>`}
     <a class="sm lnk" href="#/settings/feed">Ranking weights</a>
   </div>`;
@@ -100,9 +106,13 @@ function Why({ post }) {
 }
 
 /* ---------- actions ---------- */
+/** Reports sent from this browser session (the API has no read-back), so the menu can offer to withdraw them. */
+const REPORTED = new Set();
+
 function More({ post }) {
   const { api, me, compose, mod } = useApp();
   const [ask, setAsk] = useState(null);
+  const rk = post.key + '/' + post.id;
   const ref = { key: post.key, id: post.id };
   const items = (close) => {
     const run = (f) => () => { close(false); f(); };
@@ -115,7 +125,9 @@ function More({ post }) {
     } else {
       list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
       list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
-      list.push(['Report', 'flag', run(() => setAsk('report')), true]);
+      if (isPublic(post)) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
+      list.push(REPORTED.has(rk) ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) REPORTED.delete(rk); }))]
+        : ['Report', 'flag', run(() => setAsk('report')), true]);
     }
     if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
     list.push(['Copy link', 'copy', run(() => { navigator.clipboard?.writeText(location.origin + location.pathname + postHref(post)).then(() => toast('Copied'), () => {}); })]);
@@ -129,8 +141,116 @@ function More({ post }) {
      onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted')} onClose=${() => setAsk(null)}/>`}
   ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
      onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}
-  ${ask === 'report' && html`<${Confirm} title="Report post?" body="Pushes it and similar posts far down your For You feed. The report stays on your node." action="Report" danger
-     onYes=${() => act(() => api.tool('feed_signal', { ...ref, action: 'report' }), 'Reported')} onClose=${() => setAsk(null)}/>`}`;
+  ${ask === 'report' && html`<${Confirm} title="Report post?" body=${isPublic(post) ? 'Your report is signed and shared. People who trust you see this post ranked lower.' : 'Ranks it far down your For You feed.'} action="Report" danger
+     onYes=${() => report(api, post).then((r) => { if (r) REPORTED.add(rk); })} onClose=${() => setAsk(null)}/>`}
+  ${ask === 'note' && html`<${NoteCompose} post=${post} onClose=${() => setAsk(null)}/>`}`;
+}
+
+/** Local ranking signal, plus a signed public report for public posts. */
+function report(api, post) {
+  const ref = { key: post.key, id: post.id };
+  return act(async () => {
+    await api.tool('feed_signal', { ...ref, action: 'report' });
+    if (isPublic(post)) await api.tool('peer_feedback', ref);
+    return true;
+  }, 'Reported');
+}
+
+/* ---------- context notes ---------- */
+// Card notes are fetched once per post per minute (cards remount while scrolling the virtual list).
+const NOTES = new Map();
+const RATED = new Map();
+function notesOf(api, ref, fresh) {
+  const k = ref.key + '/' + ref.id, c = NOTES.get(k);
+  if (!fresh && c && Date.now() - c.at < 60e3) return c.p;
+  const p = api.tool('post_notes', { key: ref.key, id: ref.id, limit: 20 }).then((d) => d.notes || [], () => []);
+  NOTES.set(k, { at: Date.now(), p });
+  if (NOTES.size > 400) NOTES.delete(NOTES.keys().next().value);
+  return p;
+}
+function useNotes(post, live) {
+  const { api } = useApp();
+  const [notes, setNotes] = useState(null);
+  const [tick, setTick] = useState(0);
+  const on = isPublic(post);
+  useEffect(() => {
+    if (!on) return;
+    let alive = true;
+    notesOf(api, post, tick > 0).then((n) => { if (alive) setNotes(n); });
+    return () => { alive = false; };
+  }, [post.key, post.id, tick, on]);
+  useAreas(live ? ['feed'] : [], () => setTick((t) => t + 1));
+  return [notes || [], () => setTick((t) => t + 1)];
+}
+
+const BRIDGING = 'Rated helpful by accounts you trust from both sides of this author\u2019s network';
+
+/** The note shown on a card: only one that people from different sides rated helpful. */
+function CardNote({ post }) {
+  const [notes] = useNotes(post, false);
+  const n = notes.find((x) => x.bridging);
+  if (!n) return null;
+  return html`<a class="cnote" href=${postHref(post)} onClick=${(e) => e.stopPropagation()}>
+    <div class="cn-h"><${Icon} n="note"/><b>Context</b><span class="info" tabindex="0" data-tip=${BRIDGING}><${Icon} n="info"/></span></div>
+    <div class="txt"><${Rich} text=${n.untrustedText}/></div></a>`;
+}
+
+/** All notes under the focused post: rate helpful / not helpful, add one. */
+export function Notes({ post }) {
+  const { api, me, profiles } = useApp();
+  const [notes, reload] = useNotes(post, true);
+  const [, force] = useState(0);
+  const [write, setWrite] = useState(false);
+  if (!isPublic(post)) return null;
+  const mine = notes.some((n) => n.key === me?.key);
+  const rate = (n, helpful) => {
+    const prev = RATED.get(n.id);
+    if (prev === helpful) return;
+    RATED.set(n.id, helpful); force((x) => x + 1);
+    act(() => api.tool('note_rate', { key: n.key, id: n.id, helpful }), 'Rating sent').then((r) => { if (r === undefined) { if (prev === undefined) RATED.delete(n.id); else RATED.set(n.id, prev); force((x) => x + 1); } else reload(); });
+  };
+  if (!notes.length && !write) return null;
+  return html`<section class="notes" id="notes" aria-label="Context notes">
+    <div class="notes-h"><${Icon} n="note"/><b>Context notes</b><span class="muted num">${notes.length}</span><span class="grow"></span>
+      ${!mine && html`<button class="btn ghost sm" onClick=${() => setWrite(true)}>Add note</button>`}</div>
+    ${notes.map((n) => {
+      const a = { key: n.key, ...(profiles.get(n.key) || {}) };
+      const r = RATED.get(n.id);
+      const own = n.key === me?.key;
+      return html`<article class=${'note' + (n.bridging ? ' shown' : '')} key=${n.id}>
+        <div class="ph"><${Avatar} p=${a} size=${20}/><a class="nm" href=${profileHref(n.key)}>${own ? 'You' : nameOf(a)}</a><span class="muted">· ${ago(n.at)}</span>
+          ${n.bridging && html`<span class="badge good" tabindex="0" data-tip=${BRIDGING}>Shown on post</span>`}</div>
+        <div class="txt"><${Rich} text=${n.untrustedText}/></div>
+        <div class="nrate">
+          ${own ? html`<span class="muted sm num">${n.helpful} helpful · ${n.unhelpful} not helpful</span>` : html`
+            <span class="muted sm">Helpful?</span>
+            <button class=${'chipbtn' + (r === true ? ' on' : '')} aria-pressed=${r === true} onClick=${() => rate(n, true)}>Yes <span class="num">${n.helpful}</span></button>
+            <button class=${'chipbtn' + (r === false ? ' on' : '')} aria-pressed=${r === false} onClick=${() => rate(n, false)}>No <span class="num">${n.unhelpful}</span></button>`}
+        </div></article>`;
+    })}
+    ${write && html`<${NoteCompose} post=${post} onClose=${() => { setWrite(false); reload(); }}/>`}
+  </section>`;
+}
+
+function NoteCompose({ post, onClose }) {
+  const { api } = useApp();
+  const [text, setText] = useState('');
+  const left = MAX_POST - [...text].length;
+  const ok = text.trim() && left >= 0;
+  const send = async () => {
+    if (!ok) return;
+    const r = await act(() => api.tool('note_add', { key: post.key, id: post.id, text }), 'Note sent');
+    if (r !== undefined) { NOTES.delete(post.key + '/' + post.id); onClose(); }
+  };
+  return html`<${Modal} title="Add context note" onClose=${onClose} cls="small">
+    <div class="ctxpost"><${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>
+    <label class="sr" for="note-ta">Note</label>
+    <textarea id="note-ta" rows="4" placeholder="Add facts and a source" value=${text} onInput=${(e) => setText(e.target.value)}
+      onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
+    <div class="row end gap"><span class="info" tabindex="0" data-tip="Signed and public. Shown on the post once accounts you trust from different sides rate it helpful."><${Icon} n="info"/></span>
+      <span class="grow"></span><span class=${'left num' + (left < 0 ? ' over' : '')}>${left < 60 ? left : ''}</span>
+      <button class="btn primary" disabled=${!ok} onClick=${send}>Add note</button></div>
+  <//>`;
 }
 
 function Actions({ post, local, setLocal }) {
@@ -220,6 +340,7 @@ export function Post({ post: p0, detail, line, under }) {
         ${post.untrustedText && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}
+        ${!detail && isPublic(post) && html`<${CardNote} post=${post}/>`}
         ${detail && html`<div class="muted sm stamp">${stamp(post.at)}${post.channel ? html` · <span data-tip="Intercom channel" tabindex="0" class="mono">${post.channel}</span>` : ''}</div>`}
         <${Actions} post=${post} local=${local} setLocal=${setLocal}/>
       </div>
