@@ -81,7 +81,7 @@ export function Thread({ keyHex, id }) {
       ${before.map((p) => html`<${Post} key=${pkey(p)} post=${p} line/>`)}
       <div id="focus"><${Post} post=${focus} detail/></div>
       <div class="replybox"><${Composer} mode="reply" post=${focus} inline/></div>
-      ${after.length ? html`<${VList} items=${after} keyOf=${pkey} label="Replies" row=${(p) => html`<${Post} post=${p}/>`}/>` : html`<${Empty} title="No replies yet"/>`}`}`;
+      ${after.length ? html`<${VList} items=${after} keyOf=${pkey} label="Replies" row=${(p) => html`<${Post} post=${p} under=${id}/>`}/>` : html`<${Empty} title="No replies yet"/>`}`}`;
 }
 
 export function Bookmarks() {

@@ -151,9 +151,9 @@ function Quoted({ q }) {
 
 /**
  * A post card. `detail` = the focused post in a thread (bigger text, full time).
- * @param {{post:any, detail?:boolean, line?:boolean}} props
+ * @param {{post:any, detail?:boolean, line?:boolean, under?:string}} props  `under`: id of the focused post in a thread
  */
-export function Post({ post: p0, detail, line }) {
+export function Post({ post: p0, detail, line, under }) {
   const { profiles } = useApp();
   const repost = p0.kind === 'repost' && p0.target && p0.target.untrustedText != null ? p0 : null;
   const post = repost ? { ...p0.target, ranking: p0.ranking } : p0;
@@ -176,7 +176,7 @@ export function Post({ post: p0, detail, line }) {
           ${!detail && html`<span class="muted">·</span><a class="muted tm" href=${postHref(post)} data-tip=${stamp(post.at)} onClick=${(e) => e.stopPropagation()}>${ago(post.at)}</a>`}
           ${post.editedAt && html`<span class="muted sm" data-tip=${'Edited ' + stamp(post.editedAt)} tabindex="0">· edited</span>`}
         </div>
-        ${post.kind === 'reply' && post.parent && !detail && !line && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
+        ${post.kind === 'reply' && post.parent && !detail && !line && post.parent.id !== under && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
         ${post.untrustedText && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}

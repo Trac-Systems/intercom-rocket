@@ -147,7 +147,7 @@ function Conversation({ id, newKey, conv }) {
     <header class="chead"><div class="ch-row">
       <a class="iconbtn only-narrow" href="#/messages" aria-label="Back to messages"><${Icon} n="back"/></a>
       <${Avatar} p=${p} size=${32}/>
-      <div class="ch-t"><h1 class="h-sm">${title}</h1>${others.length === 1 && html`<div class="muted sm">${at(p.handle, p.key)}</div>`}</div>
+      <div class="ch-t"><h1 class="h-sm">${title}</h1><div class="muted sm">${others.length === 1 ? at(p.handle, p.key) : others.length + 1 + ' people'}</div></div>
       <span class="grow"></span>
       ${others.length === 1 && html`<a class="iconbtn" href=${profileHref(others[0])} aria-label="Profile" data-tip="Profile"><${Icon} n="user"/></a>
         <button class="iconbtn" aria-label="Block" data-tip="Block" onClick=${() => setAsk(true)}><${Icon} n="block"/></button>`}

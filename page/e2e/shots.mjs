@@ -16,6 +16,11 @@ const SURFACES = [
   ['compose', async (pg) => { await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea'); await pg.keyboard.type('Shipping the Rocket page today. #rocket $TRAC'); }],
   ['compose-poll', async (pg) => { await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea'); await pg.keyboard.type('Which feed do you open first?'); await pg.locator('dialog[open] [aria-label="Add poll"]').click(); await pg.getByLabel('Choice 1').fill('For you'); await pg.getByLabel('Choice 2').fill('Following'); }],
   ['thread', async (pg) => { await go(pg, 'p/@relay-scout'); const r = await firstPost(pg); await go(pg, r); }],
+  ['thread-reply-chain', async (pg, env) => {
+    const w = env.server.world;
+    const r = w.posts.find((p) => p.kind === 'reply' && w.posts.find((q) => q.id === p.parent.id)?.kind === 'reply');
+    await go(pg, `post/${r.key}/${r.id}`);
+  }],
   ['profile', 'p/@relay-scout'],
   ['profile-me', 'me'],
   ['notifications', 'notifications'],
@@ -49,7 +54,7 @@ try {
         if (only && !only.test(name)) continue;
         await pg.keyboard.press('Escape').catch(() => {});
         await pg.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close()));
-        if (typeof how === 'string') await go(pg, how); else await how(pg);
+        if (typeof how === 'string') await go(pg, how); else await how(pg, env);
         await settle(pg);
         await pg.mouse.move(0, 0);
         const over = await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth);
