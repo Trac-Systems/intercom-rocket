@@ -1,5 +1,5 @@
 // Lists and communities.
-import { html, useApp, useState, useEffect, useTool, Icon, Loading, Err, Empty, Modal, Switch, act, go, enc } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, Icon, Loading, Err, Empty, Modal, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
 import { Composer } from './post.js';
 import { Account } from './people.js';
@@ -35,13 +35,14 @@ function ListEdit({ list, onClose }) {
       const r = await api.tool('profile', /^[0-9a-f]{64}$/.test(h) ? { key: h } : { handle: h }).catch(() => null);
       if (r?.profile && !members.includes(r.profile.key)) members = [...members, r.profile.key];
     }
+    if (pub && members.length > 20) { toast('Published lists hold up to 20 members'); return; }
     const r = await act(() => api.tool('list_set', { id: list.id, name, members, publish: pub }), list.id ? 'List saved' : 'List created');
     if (r) { onClose(); if (!list.id && r.list) go('lists/' + enc(r.list.id)); }
   };
   return html`<${Modal} title=${list.id ? 'Edit list' : 'New list'} onClose=${onClose} cls="small">
     <label class="field"><span>Name</span><input value=${name} maxlength="40" onInput=${(e) => setName(e.target.value)}/></label>
     <label class="field"><span>Add members</span><input value=${add} placeholder="@handle, @handle" onInput=${(e) => setAdd(e.target.value)}/></label>
-    <div class="setrow"><div><b>Publish</b><div class="muted sm">Others can see and follow this list</div></div><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
+    <div class="setrow"><div><b>Publish</b><div class="muted sm">Signed and shared, up to 20 members</div></div><${Switch} on=${pub} label="Publish" onChange=${setPub}/></div>
     <div class="row end gap">${list.id && html`<button class="btn ghost danger-t" onClick=${() => act(() => api.tool('list_set', { id: list.id, remove: true }), 'List deleted').then(() => { onClose(); go('lists'); })}>Delete</button>`}
       <span class="grow"></span><button class="btn primary" disabled=${!name.trim()} onClick=${save}>Save</button></div>
   <//>`;

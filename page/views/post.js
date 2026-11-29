@@ -54,24 +54,39 @@ function PollView({ post }) {
 
 /* ---------- why this post ---------- */
 const FACTORS = [
-  ['engagement', 'Engagement', 'Replies, quotes, reposts and likes your node has seen, weighted by your ranking weights'],
+  ['engagement', 'Engagement', 'Replies, quotes, shares, reposts and likes your node has seen, times your ranking weights'],
   ['affinity', 'Affinity', 'How often you replied to or liked this author'],
   ['trust', 'Trust', 'Personal trust from you and the official keys (spam defence)'],
   ['mutualFactor', 'Mutual follow', 'Boost when you follow each other'],
   ['networkFactor', 'Network', 'Discount for accounts you do not follow'],
+  ['socialProofFactor', 'Social proof', 'Boost when people you follow liked or reposted it'],
   ['newAuthorFactor', 'New author', 'Boost for authors new to your feed'],
   ['diversityFactor', 'Diversity', 'Decay for several posts in a row from one author'],
-  ['agentAdjustment', 'Your agent', 'Adjustment from your agent’s rerank'],
+  ['freshness', 'Freshness', 'Newer posts rank higher; nothing older than 48 hours'],
+  ['agentAdjustment', 'Your agent', 'Adjustment from your agent\u2019s rerank'],
 ];
-const SOURCES = { in_network: 'You follow this account', out_of_network: 'Popular on the network', social_proof: 'Liked or reposted by people you follow', popular: 'Popular on the network' };
-const fmt = (k, v) => (v == null ? '—' : /Factor$/.test(k) ? '×' + Number(v).toFixed(2) : k === 'agentAdjustment' ? (v >= 0 ? '+' : '') + Number(v).toFixed(2) : Number(v).toFixed(2));
+const SOURCES = { following: 'You follow this account', in_network: 'You follow this account', social_proof: 'Liked or reposted by people you follow', public: 'From the public channel', out_of_network: 'From the public channel' };
+const MULT = new Set(['affinity', 'mutualFactor', 'networkFactor', 'socialProofFactor', 'newAuthorFactor', 'diversityFactor']);
+function fmt(k, v) {
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  if (MULT.has(k)) return '×' + n.toFixed(2);
+  if (k === 'freshness') return Math.round(n * 100) + '%';
+  if (k === 'agentAdjustment') return (n >= 0 ? '+' : '') + n.toFixed(2);
+  if (k === 'trust') return n === 0 ? '0' : n < 0.01 ? n.toExponential(1) : n.toFixed(2);
+  return n.toFixed(2);
+}
+const SIGNAL = { reply: 'replies', quote: 'quotes', share: 'shares', repost: 'reposts', like: 'likes', click: 'opens', link: 'link', dwell: 's read', report: 'reports' };
+const signalsTip = (g) => Object.entries(g || {}).filter(([, v]) => v > 0).map(([k, v]) => (k === 'link' ? 'has a link' : k === 'dwell' ? Math.round(v) + SIGNAL.dwell : v + ' ' + SIGNAL[k])).join(' · ');
 
 export function WhyBody({ s }) {
+  const sig = signalsTip(s.engagementSignals);
   return html`<div class="why">
     <div class="why-h"><b>Why you see this</b><span class="score num">${Number(s.score).toFixed(2)}</span></div>
     <div class="muted sm">${SOURCES[s.source] || s.source}</div>
-    <dl>${FACTORS.map(([k, label, tip]) => html`<div key=${k}><dt data-tip=${tip} tabindex="0">${label}</dt><dd class="num">${fmt(k, s[k])}</dd></div>`)}</dl>
-    <a class="sm lnk" href="#/settings">Ranking weights</a>
+    <dl>${FACTORS.filter(([k]) => k in s).map(([k, label, tip]) => html`<div key=${k}><dt data-tip=${k === 'engagement' && sig ? tip + ': ' + sig : tip} tabindex="0">${label}</dt><dd class="num">${fmt(k, s[k])}</dd></div>`)}</dl>
+    ${(s.label || s.summary) && html`<div class="agent-note"><span class="badge agent">${s.label || 'Agent'}</span>${s.summary && html`<span>${s.summary}</span>`}</div>`}
+    <a class="sm lnk" href="#/settings/feed">Ranking weights</a>
   </div>`;
 }
 
@@ -260,7 +275,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
           <div class="row gap">
             ${poll.options.length < 4 && html`<button class="btn ghost sm" onClick=${() => setPoll({ ...poll, options: [...poll.options, ''] })}>Add choice</button>`}
             <label class="sm muted">Length <select value=${poll.hours} onChange=${(e) => setPoll({ ...poll, hours: +e.target.value })}>
-              ${[1, 6, 24, 48].map((x) => html`<option value=${x}>${x} h</option>`)}</select></label>
+              ${[[1, '1 h'], [6, '6 h'], [24, '1 day'], [72, '3 days'], [168, '7 days']].map(([x, l]) => html`<option value=${x}>${l}</option>`)}</select></label>
             <span class="grow"></span><button class="btn ghost sm" onClick=${() => setPoll(null)}>Remove poll</button>
           </div></fieldset>`}
         <div class="cbar">

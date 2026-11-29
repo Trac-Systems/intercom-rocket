@@ -79,8 +79,15 @@ export function Thread({ keyHex, id }) {
   useEffect(() => {
     if (!focus) return;
     document.getElementById('focus')?.scrollIntoView({ block: 'start' });
-    // Opening a post is a click signal for local ranking (stays on this node).
-    if (!focus.own) api.tool('feed_signal', { key: focus.key, id: focus.id, action: 'click' }).catch(() => {});
+    // Opening a post is a click signal and the time spent a dwell signal for local ranking (they stay on this node).
+    if (focus.own) return;
+    const ref = { key: focus.key, id: focus.id };
+    api.tool('feed_signal', { ...ref, action: 'click' }).catch(() => {});
+    const start = Date.now();
+    return () => {
+      const durationMs = Math.min(300000, Date.now() - start);
+      if (durationMs >= 2000) api.tool('feed_signal', { ...ref, action: 'dwell', durationMs }).catch(() => {});
+    };
   }, [!!focus]);
   return html`<${Head} title="Post" back/>
     ${t.loading ? html`<${Loading}/>` : t.error ? html`<${Err} e=${t.error} retry=${t.reload}/>` : !focus ? html`<${Empty} title="Post not found" sub="Your node has not seen it, or it was deleted."/>` : html`

@@ -114,7 +114,8 @@ function GroupModal({ onClose }) {
   const [title, setTitle] = useState('');
   const [handles, setHandles] = useState('');
   const create = async () => {
-    const names = handles.split(/[\s,]+/).map((x) => x.replace(/^@/, '')).filter(Boolean);
+    const names = [...new Set(handles.split(/[\s,]+/).map((x) => x.replace(/^@/, '').toLowerCase()).filter(Boolean))];
+    if (names.length < 2 || names.length > 5) { toast('A group has 2 to 5 other members'); return; }
     const keys = [];
     for (const n of names) {
       if (/^[0-9a-f]{64}$/.test(n)) { keys.push(n); continue; }
@@ -127,7 +128,7 @@ function GroupModal({ onClose }) {
   };
   return html`<${Modal} title="New group" onClose=${onClose} cls="small">
     <label class="field"><span>Name</span><input value=${title} maxlength="60" onInput=${(e) => setTitle(e.target.value)}/></label>
-    <label class="field"><span>Members</span><input value=${handles} placeholder="@handle, @handle" onInput=${(e) => setHandles(e.target.value)}/></label>
+    <label class="field"><span>Members <span class="muted sm">2 to 5</span></span><input value=${handles} placeholder="@handle, @handle" onInput=${(e) => setHandles(e.target.value)}/></label>
     <div class="row end gap"><button class="btn primary" disabled=${!handles.trim()} onClick=${create}>Create</button></div>
   <//>`;
 }
@@ -143,8 +144,11 @@ function Conversation({ id, newKey, conv }) {
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [msgs.length]);
   useEffect(() => { if (id && conv?.unread) api.tool('dm_read', { conversation: id }).catch(() => {}); }, [id, conv?.unread]);
+  // The encrypted wire packet carries up to 2,300 bytes including routing; keep text well inside it.
+  const bytes = new TextEncoder().encode(text).length;
+  const tooLong = bytes > 2000;
   const send = async () => {
-    const t = text.trim(); if (!t) return;
+    const t = text.trim(); if (!t || tooLong) return;
     setText('');
     const r = await act(() => api.tool('dm_send', id ? { conversation: id, text: t } : { key: newKey, text: t }));
     if (r === undefined) setText(t);
@@ -172,7 +176,8 @@ function Conversation({ id, newKey, conv }) {
       <label class="sr" for="dm-in">Message</label>
       <textarea id="dm-in" rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request}
         onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea>
-      <button class="iconbtn send" aria-label="Send" disabled=${!text.trim()}><${Icon} n="send"/></button>
+      ${bytes > 1700 && html`<span class=${'left num' + (tooLong ? ' over' : ' warn')} aria-live="polite">${2000 - bytes}</span>`}
+      <button class="iconbtn send" aria-label="Send" disabled=${!text.trim() || tooLong}><${Icon} n="send"/></button>
     </form>
     ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
       onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked')} onClose=${() => setAsk(false)}/>`}

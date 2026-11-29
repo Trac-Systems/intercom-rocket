@@ -44,7 +44,11 @@ Checked against RK1's `src/` on 2026-11-29; the fixture (`dev/`) emits the same 
   quotes and mentions point at the other account's post (fetched while visible).
 - For You is fetched as one ranked page (`limit: 100`, no `before`).
 - Handles follow `^[a-z0-9_]{2,24}$`; conversation and community ids are 64-hex keys (the fixture uses the same).
-- Opening a post sends `feed_signal {action: click}`; the post menu's Report sends `feed_signal {action: report}`.
+- Opening a post sends `feed_signal {action: click}` and, after 2 s or more, `dwell` with `durationMs` on leaving;
+  Report sends `feed_signal {action: report}`. The Why popover shows every Score factor, signal counts in the
+  Engagement tooltip, and the agent's rerank `label`/`summary`.
+- Limits from docs/API.md (6966525): polls up to 7 days, DM text kept under 2,000 UTF-8 bytes (2,300-byte packet),
+  groups of 2–5 others, published lists up to 20 members.
 
 Requests for the API (the page already handles them when present):
 

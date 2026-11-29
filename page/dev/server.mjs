@@ -32,21 +32,27 @@ export function makeTools(w, change) {
   const deco = (p) => ({ ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.id) });
   const byTime = (a, b) => ms(b.at) - ms(a.at);
   const find = (k, id) => w.posts.find((p) => p.key === k && p.id === id);
+  // Same Score shape as src/ranking.js (values are illustrative).
   function score(p, i, seen) {
     const inNet = w.following.has(p.key);
-    const eng = (p.replies * w.weights.reply + p.reposts * w.weights.repost + p.likes * w.weights.like) / 40;
-    const affinity = inNet ? 0.6 + ((p.key.charCodeAt(3) % 10) / 25) : 0.15;
-    const trust = inNet ? 0.9 : 0.45 + (p.key.charCodeAt(5) % 10) / 40;
-    const mutualFactor = inNet && w.followers.has(p.key) ? 1.5 : 1;
-    const networkFactor = inNet ? 1 : 0.75;
+    const proof = !inNet && i % 3 === 0;
+    const engagementSignals = { reply: p.replies, quote: 0, share: 0, repost: p.reposts, like: p.likes, click: 0, link: /https?:\/\//.test(p.untrustedText || '') ? 1 : 0, dwell: 0, report: 0 };
+    const engagement = Object.entries(engagementSignals).reduce((x, [k, v]) => x + (w.weights[k] ?? 0) * v, 0);
+    const affinity = 1 + Math.min(2, Math.log1p(inNet ? (p.key.charCodeAt(3) % 10) : 0) / 2);
+    const trust = inNet ? 0.02 + (p.key.charCodeAt(5) % 10) / 400 : 0.0006 + (p.key.charCodeAt(5) % 10) / 20000;
+    const mutualFactor = inNet && w.followers.has(p.key) ? 1.35 : 1;
+    const networkFactor = inNet ? 1 : proof ? 0.9 : 0.65;
     const newAuthorFactor = p.key.charCodeAt(1) % 7 === 0 ? 1.2 : 1;
+    const socialProofFactor = proof ? 1.25 : 1;
     const n = seen.get(p.key) || 0; seen.set(p.key, n + 1);
     const diversityFactor = Math.max(0.25, 0.5 ** n);
-    const age = (w.now - ms(p.at)) / 3600e3;
-    const agentAdjustment = p.tickers?.length && w.byKey.get(p.key)?.agent ? -0.1 : 0;
-    const s = (eng + 1) * affinity * trust * mutualFactor * networkFactor * newAuthorFactor * diversityFactor * Math.exp(-age / 30) + agentAdjustment;
-    const source = inNet ? 'in_network' : i % 3 === 0 ? 'social_proof' : 'out_of_network';
-    return { score: +s.toFixed(3), source, engagement: +eng.toFixed(2), affinity: +affinity.toFixed(2), trust: +trust.toFixed(2), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment };
+    const freshness = Math.max(0, 1 - (w.now - ms(p.at)) / (48 * 3600e3));
+    const rerank = i === 2 ? { label: 'worth answering', summary: 'Asks how relays handle offline peers; your pinned post answers it.' } : null;
+    const agentAdjustment = rerank ? 0.5 : 0;
+    const s = (1 + engagement) * affinity * (1 + trust) * mutualFactor * networkFactor * newAuthorFactor * socialProofFactor * diversityFactor * (0.25 + 0.75 * freshness) + agentAdjustment;
+    return { score: +s.toFixed(3), source: inNet ? 'following' : proof ? 'social_proof' : 'public', engagement: +engagement.toFixed(2), engagementSignals,
+      affinity: +affinity.toFixed(2), trust: +trust.toFixed(5), mutualFactor, networkFactor, newAuthorFactor, diversityFactor, agentAdjustment,
+      freshness: +freshness.toFixed(2), socialProofFactor, eligible: true, ...rerank };
   }
 
   const T = {
