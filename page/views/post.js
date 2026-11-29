@@ -165,7 +165,8 @@ export function Post({ post: p0, detail, line, under }) {
     if (getSelection?.()?.toString()) return;
     go(`post/${post.key}/${enc(post.id)}`);
   };
-  const quote = post.kind === 'quote' || (post.target && post.kind !== 'repost') ? post.target : null;
+  // A repost whose target the node lacks shows a link to it; quotes embed their target.
+  const quote = post.kind === 'repost' ? post.target || null : post.target || null;
   return html`<article class=${'post' + (detail ? ' detail' : '') + (line ? ' line' : '') + (post.hidden ? ' hidden-post' : '')} onClick=${open}
       aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
     ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${at(repost.handle, repost.key)} reposted</div>`}

@@ -187,7 +187,7 @@ export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, lab
   for (let i = r.start; i < r.end; i++) {
     const it = items[i];
     const k = String(keyOf(it));
-    out.push(html`<div class="vrow" role="listitem" key=${k} data-k=${k} ref=${refRow}>${row(it, i)}</div>`);
+    out.push(html`<div class="vrow" role="listitem" aria-setsize=${items.length} aria-posinset=${i + 1} key=${k} data-k=${k} ref=${refRow}>${row(it, i)}</div>`);
   }
   return html`<div class=${'vlist ' + cls} ref=${host} role="list" aria-label=${label} style=${`padding-top:${r.padTop}px;padding-bottom:${r.padBottom}px`}>${out}</div>`;
 }
@@ -206,7 +206,9 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
     let top = r.bottom + 6;
     if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
     setPos({ top, left });
-    p.current.querySelector('button,[href],input,select,textarea,[tabindex]')?.focus();
+    // Menus focus their first item; informational popovers focus themselves (no tooltip flash on open).
+    const first = /** @type {HTMLElement|null} */ (p.current.querySelector('[role="menuitem"]:not(:disabled),button:not(:disabled),input,select,textarea'));
+    (first || p.current).focus();
   }, [open]);
   useEffect(() => {
     if (!open) return;
@@ -219,7 +221,7 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   return html`<${Fragment}>
     <button type="button" class=${cls} ref=${b} aria-label=${label} data-tip=${tip} aria-haspopup="true" aria-expanded=${open}
       onClick=${(e) => { e.stopPropagation(); setOpen(!open); if (!open) onOpen?.(); }}>${btn}</button>
-    ${open && html`<div class=${'pop' + (wide ? ' wide' : '')} ref=${p} role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
+    ${open && html`<div class=${'pop' + (wide ? ' wide' : '')} ref=${p} tabindex="-1" role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
       onClick=${(e) => e.stopPropagation()}>${children(close)}</div>`}
   <//>`;
 }

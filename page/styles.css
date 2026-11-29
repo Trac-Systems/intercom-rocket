@@ -379,6 +379,7 @@ button.po:hover { background: var(--accent-soft); }
 /* ---------- popover, modal, tooltip, toast ---------- */
 .pop { position: fixed; z-index: 60; min-width: 200px; max-width: min(340px, calc(100vw - 16px)); background: var(--surface); border-radius: var(--r); box-shadow: var(--shadow); padding: 6px; cursor: default; }
 .pop.wide { padding: 14px 16px; }
+.pop:focus { outline: none; }
 .menu { display: flex; flex-direction: column; }
 .menu button { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 0; background: none; text-align: left; border-radius: 8px; cursor: pointer; font-weight: 600; white-space: nowrap; }
 .menu button:hover, .menu button:focus-visible { background: var(--hover); }

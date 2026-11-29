@@ -40,6 +40,9 @@ shapes with realistic data and serves `/dev/hub`, an AgentHub-like sandboxed ifr
 - DM `delivery` may also be `read`; the page shows queued / delivered / read.
 - Owner rules may carry `replies` and `follows` switches next to `posting` and `dm`; the page shows them when present.
 - For You is fetched as one ranked page (`limit: 100`, no `before`).
+- `like` and `repost` have no undo in the spec, so the page cannot unlike or undo a repost yet (X can).
+- AgentHub's iframe sandbox has no `allow-popups`, so external links in posts cannot open from inside the hub
+  (the full URL shows on hover). Adding `allow-popups allow-popups-to-escape-sandbox` to the hub iframe would fix it.
 - **Missing tool:** `agent_activity {before?, limit?}` → `{notice, items:[{id, at, agent, action, untrustedText?,
   untrustedReason?, post?:{key,id}, conversation?, target?:{key,handle}}]}` for the Agent activity view
   (`action`: post, reply, quote, repost, like, follow, dm, skip). Until it exists the view says so.
