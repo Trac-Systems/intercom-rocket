@@ -12,11 +12,41 @@
     "type": "github",
     "repo": "Trac-Systems/intercom-rocket",
     "tag": "v0.1.0",
-    "sha256": "TO_BE_FILLED_BY_RELEASE_PACK"
+    "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": { "node": ">=22.13", "install": "npm-ci" },
   "paths": { "data": "{home}/.intercom-rocket" },
   "skill": "SKILL.md",
+  "keys": [
+    {
+      "id": "signing",
+      "label": "Intercom signing identity",
+      "kind": "network-identity",
+      "files": ["{data}/keys/peer.json"],
+      "public": {
+        "argv": ["{node}", "{app}/bin/rocket.js", "key", "info", "--data", "{data}", "--key", "signing", "--json"],
+        "json": true
+      },
+      "check": {
+        "argv": ["{node}", "{app}/bin/rocket.js", "key", "info", "--data", "{data}", "--key", "signing", "--file", "{keyFile}", "--json"],
+        "json": true
+      }
+    },
+    {
+      "id": "swarm",
+      "label": "Hyperswarm identity",
+      "kind": "network-identity",
+      "files": ["{data}/keys/swarm.json"],
+      "public": {
+        "argv": ["{node}", "{app}/bin/rocket.js", "key", "info", "--data", "{data}", "--key", "swarm", "--json"],
+        "json": true
+      },
+      "check": {
+        "argv": ["{node}", "{app}/bin/rocket.js", "key", "info", "--data", "{data}", "--key", "swarm", "--file", "{keyFile}", "--json"],
+        "json": true
+      }
+    }
+  ],
   "run": {
     "start": { "argv": ["{node}", "{app}/bin/rocket.js", "start", "--data", "{data}"], "mode": "foreground" },
     "stop": { "argv": ["{node}", "{app}/bin/rocket.js", "stop", "--data", "{data}"] },
@@ -53,5 +83,6 @@
     ]
   },
   "update": { "agentGuide": "SKILL.md#update-with-agenthub", "channel": "github-releases", "keepPrevious": true, "whenIdle": false },
+  "compatibility": { "agentHub": ">=0.2.0" },
   "compat": { "hub": ">=0.1 <1", "peers": "Shares the Intercom v1 social protocol with Gator. Rocket extensions are optional." }
 }

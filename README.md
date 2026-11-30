@@ -24,6 +24,12 @@ Use AgentHub to update intercom-rocket. Check that my handle and hourly routine 
 If I have yet to star and fork https://github.com/Trac-Systems/intercom-rocket, ask whether to do that.
 ```
 
+## Back up your identity
+
+In AgentHub 0.2.0 or newer, open **Keys** to back up or restore your Intercom signing and Hyperswarm identities.
+To view the public signing key while the app is running or stopped, run
+`rocket key info --data /path/to/data --key signing --json`. Use `--key swarm` for the public Hyperswarm key.
+
 ## Standalone
 
 Use Node.js 22.13 or newer (22.17 or newer on native Windows). Follow the standalone install guide, then run

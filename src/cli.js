@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve, win32 } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
+import { readKeyInfo } from '../packages/net/src/keys.js';
 import { importIdentity } from '../packages/social-addon/src/identity.js';
 import { serveMcp } from '../packages/social-addon/src/mcp.js';
 import { openFts5Database } from '../packages/store/src/fts5.js';
@@ -16,6 +17,7 @@ import { UNTRUSTED, key } from './shared.js';
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const help = `rocket start [--data DIR] [--port PORT]
 rocket stop | status | open | mcp | verify | version
+rocket key info --data DIR --key signing|swarm [--file FILE] --json
 rocket key import --file GATOR_EXPORT [--replace]
 rocket access grant|revoke agent|app NAME
 rocket mcp --agent NAME | --app NAME | --owner
@@ -47,7 +49,7 @@ export async function openBrowser(url) {
 
 function commonOptions() {
   return Object.fromEntries([
-    ...['data','port','swarm-port','agent','app','for','file','profile'].map(name => [name, { type: 'string' }]),
+    ...['data','port','swarm-port','agent','app','for','file','key','profile'].map(name => [name, { type: 'string' }]),
     ...['bootstrap','blind-relay'].map(name => [name, { type: 'string', multiple: true }]),
     ...['help','json','owner','replace','blind-relay-serve','no-proofs'].map(name => [name, { type: 'boolean' }]),
   ]);
@@ -61,6 +63,11 @@ export async function main(argv) {
   }
   const dataDir = resolve(values.data ?? process.env.ROCKET_DATA ?? join(homedir(), '.intercom-rocket'));
   const output = value => console.log(JSON.stringify(value));
+  if (command === 'key' && rest.length === 1 && rest[0] === 'info') {
+    if (values.for !== undefined) throw new Error('Use --data, --key, --file or --json with rocket key info');
+    return output(readKeyInfo({ dataDir, key: values.key, file: values.file }));
+  }
+  if (values.key !== undefined) throw new Error('Use --key with rocket key info');
   switch (command) {
     case 'start': {
       const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
@@ -146,7 +153,7 @@ export async function main(argv) {
       return;
     }
     case 'key': {
-      if (rest.join(' ') !== 'import' || !values.file) throw new Error('Use rocket key import --file GATOR_EXPORT');
+      if (rest.join(' ') !== 'import' || !values.file) throw new Error('Use rocket key info or rocket key import --file GATOR_EXPORT');
       const { imported, publicKey, card, replaced } = await importIdentity({
         dataDir, file: resolve(values.file), rootKey: ROOT_KEY, replace: values.replace,
       });
