@@ -248,17 +248,11 @@ export class ManagedSidechannel extends Sidechannel {
     return !!plan;
   }
 
-  _messageId(from, ts) {
-    return `${from ?? 'anon'}:${ts}:${Math.random().toString(36).slice(2, 10)}`;
-  }
-
-  _messageTime() { return this._now(); }
-
   _buildPayload(channel, message, invite = null) {
-    const ts = this._messageTime(channel, message);
+    const ts = this._now();
     // Encode keys as hex strings, not Buffers, because we transmit payloads via JSON encoding.
     const from = normalizeKeyHex(this.peer?.wallet?.publicKey) ?? null;
-    const id = this._messageId(from, ts, channel, message);
+    const id = `${from ?? 'anon'}:${ts}:${Math.random().toString(36).slice(2, 10)}`;
     const payload = {
       type: 'sidechannel',
       id,

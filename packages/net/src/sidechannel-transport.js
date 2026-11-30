@@ -29,24 +29,23 @@ class GatorSidechannel extends ManagedSidechannel {
   orderedLike = false;
   #lastReactionTime = 0;
 
-  _messageTime(channel, message) {
-    const now = super._messageTime(channel, message);
-    if (this.orderedLike && message.t === 'like' || this.authorKind && message.t === 'repost') {
+  _attachPow(payload) {
+    const { channel, from, message } = payload;
+    const t = message?.t;
+    const orderedLike = this.orderedLike && t === 'like';
+    const authorKind = channel === 'soc/u/' + from && ['post', 'reply', 'repost'].includes(t) ? this.authorKind : undefined;
+    if (orderedLike || authorKind && t === 'repost') {
       // Two reactions from one process can be signed in the same millisecond.
       // Give the newer activation a greater signed timestamp for reordered delivery.
-      this.#lastReactionTime = Math.max(now, this.#lastReactionTime + 1);
-      return this.#lastReactionTime;
+      const ts = Math.max(payload.ts, this.#lastReactionTime + 1);
+      this.#lastReactionTime = ts;
+      payload.id = payload.id.replace(':' + payload.ts + ':', ':' + ts + ':');
+      payload.ts = ts;
     }
-    return now;
-  }
-
-  _messageId(from, ts, channel, message) {
-    const id = super._messageId(from, ts);
-    if (this.orderedLike && message.t === 'like') return id + ':rocket:like';
-    // Message bodies have a strict Gator v1 schema. Gator treats the signed ID as opaque,
-    // including when a signed reply-lane mirror carries it as sourceId.
-    return this.authorKind && channel === 'soc/u/' + from && ['post', 'reply', 'repost'].includes(message.t)
-      ? id + ':rocket:' + this.authorKind : id;
+    // Set the opaque ID before proof of work and signing. The Gator message body and
+    // the signed sourceId in reply-lane mirrors retain their v1 shapes.
+    if (orderedLike || authorKind) payload.id += ':rocket:' + (orderedLike ? 'like' : authorKind);
+    return super._attachPow(payload);
   }
 
   // Upstream stamps every relayed copy with this node's identity key (`relayedBy`). The field is unsigned and no
