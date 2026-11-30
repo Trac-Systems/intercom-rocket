@@ -469,6 +469,7 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 @media (max-width: 700px) {
   .app { display: block; }
   .nav, .side { display: none; }
+  .tabs > * { padding: 14px 10px; }
   main, .app.wide main { width: 100%; border: 0; padding-bottom: calc(60px + env(safe-area-inset-bottom)); min-height: 100dvh; }
   .app.r-home { --top: 52px; }
   .app.r-home .topbar { display: flex; }

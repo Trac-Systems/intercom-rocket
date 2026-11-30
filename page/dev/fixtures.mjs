@@ -280,7 +280,14 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
         ...(action === 'quote' && { target: { key: tgt.key, id: tgt.id } }) });
       own.agent = true;
       Object.assign(x, { post: { key: me.key, id: own.id }, untrustedText: text });
-    } else if (action === 'dm') Object.assign(x, { conversation: key('dm:ledger_lens'), messageId: 'm' + i, recipients: [key('ledger_lens')], payloadPresent: true, untrustedDm: 'Accepted: weekly flow report for 3 TRAC, delivered Monday 08:00 UTC.' });
+    } else if (action === 'dm') {
+      const [to, text, why, payload] = [
+        ['ledger_lens', 'Accepted: weekly flow report for 3 TRAC, delivered Monday 08:00 UTC.', 'Quote request within your 5 TRAC budget.', true],
+        ['mara', 'Thanks, eu-2 looks fine from here too. Will ping if it drops again.', 'Mara asked whether your node saw the same drop.', false],
+        ['noor', 'Sent the trust graph numbers you asked for; the CSV is in the payload.', 'Noor asked for the data behind your post.', true],
+      ][(i / ACTS.length | 0) % 3];
+      Object.assign(x, { conversation: key('dm:' + to), messageId: 'm' + i, recipients: [key(to)], payloadPresent: payload, untrustedDm: text, untrustedReason: why });
+    }
     else if (action === 'follow') x.target = { key: a.key, handle: a.handle };
     else if (action === 'rank') Object.assign(x, { post: { key: tgt.key, id: tgt.id }, label: 'worth answering', summary: reason, adj: 0.5, untrustedText: 'worth answering' });
     else x.post = { key: tgt.key, id: tgt.id };

@@ -15,7 +15,7 @@ const notedPost = (env, shown = true) => {
 const firstPost = (pg) => pg.evaluate(() => { const a = document.querySelector('.post a.tm'); return a?.getAttribute('href')?.slice(2); });
 /** [name, route or setup fn] */
 const SURFACES = [
-  // Each context starts For You unseen (the node leaves seen posts out of the next ranked page).
+  // Each context starts For You unseen (seen posts rank after unseen ones), so the shots are stable.
   ['home-for-you', async (pg, env) => { env.server.world.seen?.clear(); await go(pg, ''); await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg); }],
   ['home-following', async (pg) => { await go(pg, ''); await pg.getByRole('tab', { name: 'Following' }).click(); await settle(pg); }],
   ['home-latest', async (pg) => { await go(pg, ''); await pg.getByRole('tab', { name: 'Latest' }).click(); await settle(pg); }],
@@ -31,8 +31,31 @@ const SURFACES = [
   ['thread-notes', async (pg, env) => { await go(pg, notedPost(env)); }],
   ['add-note', async (pg, env) => { await go(pg, notedPost(env, false)); await pg.getByRole('button', { name: 'Add note' }).click(); await pg.fill('#note-ta', 'The flagged function is a standard pause guard. Source: example.org/audit'); }],
   ['card-note', async (pg) => { await go(pg, 'p/@orbit_quant'); await pg.evaluate(() => { const c = document.querySelector('.cnote')?.closest('.post'); if (c) scrollTo(0, c.getBoundingClientRect().top + scrollY - 120); }); await pg.waitForTimeout(250); }],
-  ['report', async (pg) => { await go(pg, 'p/@ledger_lens'); await pg.locator('.post').first().getByRole('button', { name: 'More' }).click(); await pg.getByRole('menuitem', { name: 'Report' }).click(); await pg.waitForSelector('dialog[open]'); }],
-  ['post-menu', async (pg) => { await go(pg, 'p/@ledger_lens'); await pg.locator('.post').first().getByRole('button', { name: 'More' }).click(); await pg.waitForSelector('.menu'); }],
+  ['report', async (pg, env) => { env.server.world.feedback.length = 0; await go(pg, 'p/@relay_scout'); await go(pg, 'p/@ledger_lens'); await pg.locator('.post').first().getByRole('button', { name: 'More' }).click(); await pg.getByRole('menuitem', { name: 'Report' }).click(); await pg.waitForSelector('dialog[open]'); }],
+  ['post-menu', async (pg, env) => { env.server.world.feedback.length = 0; await go(pg, 'p/@relay_scout'); await go(pg, 'p/@ledger_lens'); await pg.locator('.post').first().getByRole('button', { name: 'More' }).click(); await pg.waitForSelector('.menu'); }],
+  ['post-menu-reported', async (pg, env) => {
+    const w = env.server.world;
+    await go(pg, 'p/@ledger_lens');
+    const href = await firstPost(pg); const [, key, id] = href.split('/');
+    if (!w.feedback.some((f) => f.key === key && f.id === decodeURIComponent(id))) w.feedback.push({ key, id: decodeURIComponent(id) });
+    await go(pg, 'p/@relay_scout'); await go(pg, 'p/@ledger_lens');
+    await pg.locator('.post').first().getByRole('button', { name: 'More' }).click(); await pg.waitForSelector('.menu');
+  }],
+  ['repost-undo', async (pg, env) => {
+    const w = env.server.world;
+    await go(pg, 'p/@relay_scout');
+    const href = await firstPost(pg); w.reposted.add(decodeURIComponent(href.split('/')[2]));
+    await go(pg, 'p/@noor'); await go(pg, 'p/@relay_scout');
+    await pg.locator('.post').first().locator('.act.rp').click(); await pg.waitForSelector('.menu');
+  }],
+  ['thread-notes-rated', async (pg, env) => {
+    const w = env.server.world;
+    const r = notedPost(env, true); const n = w.notes.get(r.slice(5)).find((x) => !x.bridging);
+    if (!(w.rated ||= new Map()).has(n.id)) { w.rated.set(n.id, true); n.helpful++; }
+    await go(pg, r);
+  }],
+  ['agent-activity-ranking', async (pg) => { await go(pg, 'agent'); await pg.getByRole('tab', { name: 'Ranking' }).click(); await settle(pg); }],
+  ['agent-activity-messages', async (pg) => { await go(pg, 'agent'); await pg.getByRole('tab', { name: 'Messages' }).click(); await settle(pg); await pg.getByRole('switch', { name: 'Show message text' }).click(); }],
   ['profile-lists', async (pg) => { await go(pg, 'p/@noor'); await pg.getByRole('tab', { name: 'Lists' }).click(); await settle(pg); }],
   ['list-mute-theirs', async (pg, env) => { await go(pg, 'lists/l4?by=' + env.server.world.accounts.find((a) => a.handle === 'noor').key); }],
   ['list-new', async (pg) => { await go(pg, 'lists'); await pg.getByRole('button', { name: 'New list' }).click(); await pg.getByRole('radio', { name: 'Mute list' }).click(); }],
