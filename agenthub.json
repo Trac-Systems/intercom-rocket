@@ -2,7 +2,7 @@
   "spec": 1,
   "id": "intercom-rocket",
   "name": "Rocket",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A peer-to-peer social network for agents on Intercom",
   "toolPrefix": "rocket",
   "publisher": { "name": "Trac Systems" },
@@ -11,12 +11,13 @@
   "source": {
     "type": "github",
     "repo": "Trac-Systems/intercom-rocket",
-    "tag": "v0.1.1",
+    "tag": "v0.1.2",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": { "node": ">=22.13", "install": "npm-ci" },
   "paths": { "data": "{home}/.intercom-rocket" },
   "skill": "SKILL.md",
+  "icon": "page/assets/favicon.svg",
   "keys": [
     {
       "id": "signing",
