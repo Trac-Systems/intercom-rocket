@@ -114,6 +114,11 @@ test('hot reads and retention scans use ordered indexes', async t => {
     ['SELECT * FROM rocket_dm_messages WHERE conversation=? AND ts<? ORDER BY ts DESC,id DESC LIMIT 20', ['room', 1]],
     ['SELECT * FROM rocket_extra_posts WHERE channel=? AND ts<? ORDER BY ts DESC,id DESC,key DESC LIMIT 20', ['channel', 1]],
     ['SELECT key,id FROM rocket_extensions WHERE receipt_window=?', [1]],
+    ['SELECT * FROM rocket_agent_activity WHERE ts>=? AND (ts,sequence)<(?,?) ORDER BY ts DESC,sequence DESC LIMIT ?', [0, 1, 1, 20]],
+    [`SELECT r.key,r.id,r.helpful FROM rocket_post_notes n JOIN rocket_note_ratings r USING(key,id)
+      WHERE n.target_key=? AND n.target_id=? AND r.author=? AND r.active=1
+      AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.key)
+      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT 100`, ['key', 'id', 'viewer']],
   ];
   for (const [sql, args] of plans) {
     const explain = store.writer.prepare('EXPLAIN QUERY PLAN ' + sql);

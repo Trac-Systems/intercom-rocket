@@ -22,11 +22,35 @@ test('Rocket and Gator share posts on a private DHT and two Rocket nodes deliver
   await until(() => gator.social.timeline({ scope: 'following' }).some(post => post.id === ref.id), { timeout: 25000 });
   assert.equal(await gator.social.post('Gator delivering a reciprocal wire message'), true);
   await until(async () => (await tool(a, 'feed_read', { scope: 'following' })).posts.some(row =>
-    row.key === gator.publicKey && row.untrustedText.includes('reciprocal')), { timeout: 25000 });
+    row.key === gator.publicKey && row.untrustedText.includes('reciprocal') && row.authorKind === 'unknown'), { timeout: 25000 });
 
   const b = await env.node('rocket-b');
+  const app = { kind: 'app', id: 'field-tests' };
+  await tool(a, 'owner_settings', { set: { apps: { [app.id]: { posting: true, replies: true } } } });
+  await tool(b, 'follow', { key: a.publicKey });
+  await tool(a, 'follow', { key: b.publicKey });
+  const find = (node, ref) => tool(node, 'feed_read', { scope: 'latest' }).then(({ posts }) =>
+    posts.find(row => row.id === ref.id && row.key === ref.key));
+  const appPost = (await tool(a, 'feed_post', { text: 'Instrument report from the Rocket app' }, app)).post;
+  await until(() => gator.social.timeline({ scope: 'following' }).some(post => post.id === appPost.id), { timeout: 25000 });
+  assert.equal((await until(() => find(b, appPost), { timeout: 25000 })).authorKind, 'app');
+  const observed = (await tool(b, 'feed_post', { text: 'Observations from the western telescope' })).post;
+  await until(() => find(a, observed), { timeout: 25000 });
+  await tool(a, 'like', observed, app);
+  await tool(a, 'repost', observed, app);
+  await until(async () => {
+    const row = await find(b, observed);
+    return row.likes === 1 && row.reposts === 1;
+  }, { timeout: 25000 });
+  await tool(a, 'unlike', observed, app);
+  await tool(a, 'unrepost', observed, app);
+  await until(async () => {
+    const row = await find(b, observed);
+    return row.likes === 0 && row.reposts === 0;
+  }, { timeout: 25000 });
+
   const message = await tool(a, 'dm_send', { key: b.publicKey, text: 'Private DHT delivery', payload: { type: 'test' } });
-  await until(async () => (await tool(b, 'dm_conversations', { requests: true })).conversations.some(item => item.id === message.conversation),
+  await until(async () => (await tool(b, 'dm_conversations')).conversations.some(item => item.id === message.conversation),
     { timeout: 25000 });
   assert.equal((await tool(b, 'dm_messages', { conversation: message.conversation })).messages[0].untrustedText, 'Private DHT delivery');
   await until(async () => (await tool(a, 'dm_messages', { conversation: message.conversation })).messages[0].delivery === 'delivered',
