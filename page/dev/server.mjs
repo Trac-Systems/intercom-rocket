@@ -299,11 +299,13 @@ export function startServer({ port = 59950, live = false, now } = {}) {
     try {
       if (p === '/dev/ticket') return json(res, 200, { ticket: newTicket() });
       if (p === '/dev/hub') {
-        // Mimics AgentHub's dashboard tab: same sandbox and referrer policy as trac-hub page/components/app.js.
+        // Mimics AgentHub's dashboard tab: same sandbox and referrer policy as trac-hub page/components/app.js, full
+        // width, filling the window below the hub header (Rocket keeps its own scroll; it does not post agenthub:height).
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        return res.end(`<!doctype html><meta charset="utf-8"><title>Hub</title><body style="margin:0;background:#0B0B0C;padding:16px">
-<iframe src="/#ticket=${newTicket()}" title="Rocket dashboard" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"
- style="width:100%;height:min(70vh,640px);border:1px solid #2A2A2E;border-radius:14px"></iframe></body>`);
+        return res.end(`<!doctype html><meta charset="utf-8"><title>Hub</title><body style="margin:0;background:#0B0B0C;padding:16px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;gap:10px">
+<div style="height:96px;flex:none;border-bottom:1px solid #2A2A2E"></div>
+<iframe src="/#ticket=${newTicket()}" title="Rocket dashboard" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
+ style="width:100%;flex:1;min-height:420px;border:1px solid #2A2A2E;border-radius:14px"></iframe></body>`);
       }
       if (p.startsWith('/api/v1/')) {
         if (p === '/api/v1/session' && req.method === 'POST') {
