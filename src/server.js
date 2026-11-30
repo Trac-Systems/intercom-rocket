@@ -7,7 +7,7 @@ import { rmSync } from 'node:fs';
 import { writePrivate } from '../packages/social-addon/src/files.js';
 import { OWNER } from './rocket.js';
 import { ApiError, digest, fields, object, requireThat } from './shared.js';
-import { callTool, errorResult, metadata } from './tools.js';
+import { callTool, errorResult, toolsFor } from './tools.js';
 
 const ticketsFor = 60_000;
 const sessionsFor = 12 * 60 * 60_000;
@@ -17,7 +17,7 @@ const nonce = /^[A-Za-z0-9_-]{22,128}$/u;
 const bytes = () => randomBytes(32).toString('base64url');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' &&
   Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const errors = { unauthorized: 401, forbidden: 403, not_found: 404, invalid_argument: 400, conflict: 409,
+const errors = { unauthorized: 401, forbidden: 403, not_found: 404, invalid_argument: 400, conflict: 409, duplicate: 409,
   too_large: 413, unsupported_media_type: 415, bad_host: 421, rate_limited: 429, internal: 500 };
 const pageDir = fileURLToPath(new URL('../page/', import.meta.url));
 const types = {
@@ -251,7 +251,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
       }
       if (path === api + 'status' && method === 'GET') return ok(res, { ...service.status(), port: bound });
       if (path === api + 'tools' && method === 'GET') {
-        return ok(res, { tools: metadata.filter(tool => tool.name !== 'owner_settings' || caller.kind === 'owner') });
+        return ok(res, { tools: toolsFor(caller) });
       }
       if (path === api + 'events' && method === 'GET') return live(res, auth);
       const hash = /^\/api\/v1\/avatars\/([a-f0-9]{64})$/u.exec(path);

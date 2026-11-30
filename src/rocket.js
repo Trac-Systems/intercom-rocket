@@ -6,13 +6,15 @@ import { RELAYS } from '@gator/bundle/src/relays.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
 import { LANE_LIMITS } from '../packages/social/src/retention.js';
+import { rocketPostIdentity } from '../packages/social/src/validate.js';
+import { AgentActivity } from './agent-activity.js';
 import { queries, rocketMigrations } from './database.js';
 import { DirectMessages } from './direct.js';
 import { Moderation } from './moderation.js';
 import { COMMUNITY, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
 import { Ranking } from './ranking.js';
-import { DAY, HOUR, UNTRUSTED, iso, requireThat } from './shared.js';
+import { DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, requireThat } from './shared.js';
 
 const MAX_HISTORY = 30 * DAY;
 const OWNER = { kind: 'owner', id: 'owner' };
@@ -20,8 +22,9 @@ const when = row => Date.parse(row.at);
 const compare = (a, b) => when(b) - when(a) || b.id.localeCompare(a.id) || b.key.localeCompare(a.key);
 const data = items => ({ notice: UNTRUSTED, ...items });
 const normalized = text => text.normalize('NFKC').toLowerCase().trim();
-const defaultRule = { posting: false, dm: false, postsPerHour: 30, dmsPerHour: 30 };
+const defaultRule = { posting: false, replies: false, follows: false, dm: false, postsPerHour: 30, dmsPerHour: 30 };
 const ownerCaller = 'owner/owner';
+const normalizedRule = rule => ({ ...defaultRule, replies: rule?.posting ?? false, follows: rule?.posting ?? false, ...rule });
 
 function parseSearch(q) {
   const pieces = normalized(q).match(/[\p{L}\p{N}_]{1,64}/gu)?.slice(0, 10) ?? [];
@@ -30,6 +33,8 @@ function parseSearch(q) {
 }
 
 class RocketService extends EventEmitter {
+  #reactionQueue = Promise.resolve();
+
   constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs }) {
     super();
     this.social = social;
@@ -86,6 +91,7 @@ class RocketService extends EventEmitter {
     this.publicEvents.network = network;
     this.direct = new DirectMessages({ wallet, me: this.me, sql: this.sql, transaction: store.transaction, onCommit: store.onCommit, log,
       followed: key => this.followed(key), blocked, notify, network, now: this.now, changed: this.changed });
+    this.agentActivity = new AgentActivity({ sql: this.sql, transaction: store.transaction, now: this.now, direct: this.direct });
     this.ranking = new Ranking({ sql: this.sql, social, me: this.me, now: this.now, moderation: this.moderation,
       post: ref => this.getPost(ref), filtered: (value, rules) => this.filtered(value, rules),
       visibilityRules: caller => this.visibilityRules(caller) });
@@ -118,6 +124,7 @@ class RocketService extends EventEmitter {
     this.social.off('public-share', this.onShare);
     this.network.transport.off('peer', this.onPeer);
     // Drain already received traffic before wiping the DM key.
+    await this.#reactionQueue;
     await this.publicEvents.settle();
     await this.network.close();
     await this.direct.close();
@@ -136,11 +143,14 @@ class RocketService extends EventEmitter {
   #currentRules() {
     const row = this.sql("SELECT value FROM rocket_settings WHERE name='owner'").get();
     const rules = row ? JSON.parse(row.value) : { agents: {}, apps: {} };
-    rules.agents.default = { ...defaultRule, ...rules.agents.default };
+    for (const group of Object.values(rules)) {
+      for (const [name, rule] of Object.entries(group)) group[name] = normalizedRule(rule);
+    }
+    rules.agents.default ??= { ...defaultRule };
     const credentials = this.sql('SELECT kind,id FROM rocket_credentials').all();
     for (const { kind, id } of credentials) {
       const group = kind === 'agent' ? rules.agents : rules.apps;
-      Object.defineProperty(group, id, { value: { ...defaultRule, ...Object.getOwnPropertyDescriptor(group, id)?.value },
+      Object.defineProperty(group, id, { value: Object.getOwnPropertyDescriptor(group, id)?.value ?? { ...defaultRule },
         enumerable: true, writable: true, configurable: true });
     }
     return rules;
@@ -154,7 +164,7 @@ class RocketService extends EventEmitter {
       const items = new Map(Object.entries(current[kind] ?? {}));
       for (const [name, rule] of Object.entries(set[kind] ?? {})) {
         requireThat(!['__proto__', 'prototype', 'constructor'].includes(name), 'invalid_argument', 'Invalid caller name');
-        items.set(name, { ...items.get(name), ...rule });
+        items.set(name, { ...defaultRule, ...items.get(name), ...rule });
       }
       requireThat(items.size <= 100, 'invalid_argument', 'Too many permission rules');
       return [kind, Object.fromEntries(items)];
@@ -168,16 +178,17 @@ class RocketService extends EventEmitter {
   permit(caller, kind) {
     const permissions = this.#currentRules();
     const rules = caller.kind === 'agent' ? permissions.agents : permissions.apps;
-    const rule = caller.kind === 'owner' ? { posting: true, dm: true, postsPerHour: 240, dmsPerHour: 240 } :
+    const rule = caller.kind === 'owner' ? { posting: true, replies: true, follows: true, dm: true, postsPerHour: 240, dmsPerHour: 240 } :
       Object.hasOwn(rules, caller.id) ? rules[caller.id] : {};
-    requireThat(rule[kind] === true, 'forbidden', kind === 'dm' ? 'Direct messaging is off for this caller' : 'Posting is off for this caller');
+    const actions = { posting: 'Posting', replies: 'Replying', follows: 'Following', dm: 'Direct messaging' };
+    requireThat(rule[kind] === true, 'forbidden', actions[kind] + ' is off for this caller');
     const max = rule[kind === 'dm' ? 'dmsPerHour' : 'postsPerHour'] ?? 30;
     requireThat(max > 0, 'rate_limited', 'Local hourly action rate reached');
     const hour = Math.floor(this.now() / HOUR);
     const callerId = caller.kind + '/' + caller.id;
     const receipt = this.sql(`INSERT INTO rocket_usage VALUES(?,?,?,1) ON CONFLICT(caller,kind)
       DO UPDATE SET n=CASE WHEN hour=excluded.hour THEN n+1 ELSE 1 END,hour=excluded.hour
-      WHERE hour<>excluded.hour OR n<? RETURNING n`).get(callerId, kind, hour, max);
+      WHERE hour<>excluded.hour OR n<? RETURNING n`).get(callerId, kind === 'dm' ? 'dm' : 'posting', hour, max);
     requireThat(receipt, 'rate_limited', 'Local hourly action rate reached');
   }
 
@@ -232,6 +243,34 @@ class RocketService extends EventEmitter {
     const base = this.social.postByReference(ref);
     return base ? this.publicEvents.decorate(gatorPost(base, this.me)) : this.publicEvents.extraByRef(ref);
   }
+
+  ownReaction(kind, ref) {
+    if (ref.channel?.startsWith(COMMUNITY)) {
+      const state = this.publicEvents.communityReaction(ref, kind);
+      return state?.active ? state : null;
+    }
+    if (kind === 'like') {
+      return this.sql('SELECT ts,event FROM likes WHERE key=? AND target_key=? AND target_id=?')
+        .get(this.me, ref.key, ref.id);
+    }
+    const target = ref.kind === 'repost' ? ref.target : ref;
+    return this.sql("SELECT id FROM posts WHERE key=? AND target_key=? AND target_id=? AND t='repost'")
+      .get(this.me, target.key, target.id);
+  }
+
+  viewPost(post) {
+    const authorKind = post.authorKind ?? rocketPostIdentity(post.id, post.key)?.kind ?? 'unknown';
+    const community = post.channel.startsWith(COMMUNITY);
+    return {
+      ...post, authorKind, agent: authorKind === 'agent' || authorKind === 'app',
+      liked: !!this.ownReaction('like', post), reposted: !!this.ownReaction('repost', post),
+      bookmarked: !!this.sql('SELECT 1 FROM rocket_bookmarks WHERE key=? AND id=?').get(post.key, post.id),
+      myVote: post.poll?.myVote ?? null,
+      ...(community ? { reported: false, myNote: null, myRating: [] } : this.moderation.postState(post)),
+    };
+  }
+
+  postData(posts) { return data({ posts: posts.map(post => this.viewPost(post)) }); }
 
   showAccount(row) {
     if (!row || row.muted || this.blocked(row.key)) return null;
@@ -288,9 +327,9 @@ class RocketService extends EventEmitter {
 
   feed(caller, { scope = 'following', key, id, q, before, limit = 20 }) {
     if (scope === 'directory') return this.directory({ q, before, limit });
-    if (scope === 'for_you') return data({ posts: this.ranking.feed(caller, { before, limit }) });
+    if (scope === 'for_you') return this.postData(this.ranking.feed(caller, { before, limit }));
     const rules = this.visibilityRules(caller);
-    if (scope === 'thread') return data({ posts: this.thread({ key, id, limit }, rules) });
+    if (scope === 'thread') return this.postData(this.thread({ key, id, limit }, rules));
     let rows;
     if (scope === 'list') {
       const row = !key || key === this.me ? this.publicEvents.localListRow(caller, id ?? '') ??
@@ -308,7 +347,7 @@ class RocketService extends EventEmitter {
     }
     const posts = rows.filter(row => !this.filtered(row, rules));
     posts.sort(compare);
-    return data({ posts: posts.slice(0, limit) });
+    return this.postData(posts.slice(0, limit));
   }
 
   search(caller, { q, kind = 'all', limit = 20 }) {
@@ -325,7 +364,7 @@ class RocketService extends EventEmitter {
       const directory = this.directory({ q: q.trim().replace(/^@/, ''), limit }).accounts;
       accounts = [...new Map([...(direct ? [direct] : []), ...rows, ...directory].map(row => [row.key, row])).values()].slice(0, limit);
     }
-    return data({ posts, accounts });
+    return { ...this.postData(posts), accounts };
   }
 
   trending(caller, { limit = 20 }) {
@@ -404,16 +443,17 @@ class RocketService extends EventEmitter {
     const rows = this.sql('SELECT key,id FROM rocket_bookmarks WHERE ts<? ORDER BY ts DESC,id DESC,key DESC LIMIT ?')
       .all(before, Math.min(500, limit * 4));
     const rules = this.visibilityRules(caller);
-    return data({ posts: rows.map(ref => this.getPost(ref)).filter(post => !this.filtered(post, rules)).slice(0, limit) });
+    return this.postData(rows.map(ref => this.getPost(ref)).filter(post => !this.filtered(post, rules)).slice(0, limit));
   }
 
   bookmark({ key, id, remove = false }) {
-    if (remove) this.sql('DELETE FROM rocket_bookmarks WHERE key=? AND id=?').run(key, id);
+    let changes;
+    if (remove) changes = this.sql('DELETE FROM rocket_bookmarks WHERE key=? AND id=?').run(key, id).changes;
     else {
       requireThat(this.getPost({ key, id }), 'not_found', 'Unknown post');
-      this.sql('INSERT OR IGNORE INTO rocket_bookmarks VALUES(?,?,?)').run(key, id, this.now());
+      changes = this.sql('INSERT OR IGNORE INTO rocket_bookmarks VALUES(?,?,?)').run(key, id, this.now()).changes;
     }
-    this.changed('bookmarks');
+    if (changes) this.changed('bookmarks', 'feed');
     return { bookmarked: !remove };
   }
 
@@ -421,19 +461,29 @@ class RocketService extends EventEmitter {
 
   feedSeen(caller, { posts }) {
     const ts = this.now();
-    const add = this.sql('INSERT OR IGNORE INTO rocket_impressions VALUES(?,?,?,?)');
+    const add = this.sql(`INSERT INTO rocket_impressions VALUES(?,?,?,?) ON CONFLICT(caller,key,id)
+      DO UPDATE SET ts=excluded.ts WHERE ts<=?`);
     const marked = this.store.transaction(() => posts.reduce((n, post) =>
-      n + (this.getPost(post) ? add.run(caller, post.key, post.id, ts).changes : 0), 0));
-    if (marked) this.changed('feed');
+      n + (this.getPost(post) ? add.run(caller, post.key, post.id, ts, ts - IMPRESSION_WINDOW).changes : 0), 0));
     return { marked };
   }
 
   rerank(caller, { posts }) {
     const ts = this.now();
+    const callerId = this.callerId(caller);
     const save = this.sql(`INSERT INTO rocket_reranks VALUES(?,?,?,?,?,?,?) ON CONFLICT(caller,key,id)
       DO UPDATE SET adjustment=excluded.adjustment,label=excluded.label,summary=excluded.summary,ts=excluded.ts`);
-    const saved = this.store.transaction(() => posts.reduce((n, post) => n + (this.getPost(post) ?
-      save.run(caller, post.key, post.id, post.adjustment, post.label ?? null, post.summary ?? null, ts).changes : 0), 0));
+    const saved = this.store.transaction(() => {
+      const entries = [];
+      for (const { key, id, adjustment, label, summary, reason } of posts) {
+        if (!this.getPost({ key, id })) continue;
+        save.run(callerId, key, id, adjustment, label ?? null, summary ?? null, ts);
+        entries.push({ action: 'rank', post: { key, id }, label, summary, adj: adjustment, untrustedText: label,
+          untrustedReason: reason ?? summary });
+      }
+      this.agentActivity.record(caller, entries);
+      return entries.length;
+    });
     if (saved) this.changed('feed');
     return { saved };
   }
@@ -450,21 +500,27 @@ class RocketService extends EventEmitter {
     return { recorded: Boolean(recorded) };
   }
 
-  async publish({ text, quote, community, poll, parent }) {
+  async publish({ text, quote, community, poll, parent, reason }, caller) {
     const context = this.getParent(parent ?? quote);
     if (context?.channel.startsWith(COMMUNITY)) {
       const expected = context.channel.slice(COMMUNITY.length);
       requireThat(!community || community === expected, 'invalid_argument', 'Post belongs to a different community');
       community = expected;
     }
+    let result;
     if (community) {
       requireThat(!poll, 'invalid_argument', 'Polls are published to the public feed');
-      return this.publicEvents.publish({ text, quote, community, parent });
+      result = this.publicEvents.publish({ text, quote, community, parent, authorKind: caller.kind });
+    } else {
+      if (poll) requireThat(optionsValid(poll.options) && poll.closesAt > this.now() && poll.closesAt <= this.now() + 7 * DAY,
+        'invalid_argument', 'A poll needs two to four distinct options and a closing time within seven days');
+      const { sent, post, limit } = await this.social.postReference(text, { parent, quote, authorKind: caller.kind });
+      requireThat(limit !== 'duplicate', 'duplicate', 'This is too similar to a recent post');
+      requireThat(sent && post, 'rate_limited', 'The network did not admit the post');
+      result = { sent, post };
     }
-    if (poll) requireThat(optionsValid(poll.options) && poll.closesAt > this.now() && poll.closesAt <= this.now() + 7 * DAY,
-      'invalid_argument', 'A poll needs two to four distinct options and a closing time within seven days');
-    const result = await this.social.postReference(text, { parent, quote });
-    requireThat(result.sent && result.post, 'rate_limited', 'The post was held back by the network rate or duplicate limits');
+    this.agentActivity.record(caller, [{ action: parent ? 'reply' : quote ? 'quote' : 'post', post: result.post,
+      untrustedText: text, untrustedReason: reason }]);
     if (poll) this.publicEvents.send({ kind: 'poll', post: result.post, ...poll });
     return result;
   }
@@ -476,9 +532,36 @@ class RocketService extends EventEmitter {
     return post;
   }
 
-  react(kind, ref) {
-    const post = this.getParent(ref);
-    return post.channel.startsWith(COMMUNITY) ? this.publicEvents.react(post, kind) : this.base(kind, ref);
+  react(kind, args, caller) {
+    const result = this.#reactionQueue.then(() => this.#react(kind, args, caller));
+    this.#reactionQueue = result.catch(() => {});
+    return result;
+  }
+
+  async #react(kind, { key, id, reason, remove = false }, caller) {
+    const ref = { key, id };
+    const post = remove ? this.getPost(ref) ?? { ...ref,
+      ...this.sql('SELECT channel FROM rocket_extra_posts WHERE key=? AND id=?').get(key, id) } : this.getParent(ref);
+    const community = post.channel?.startsWith(COMMUNITY);
+    const current = community ? this.publicEvents.communityReaction(post, kind) : this.ownReaction(kind, post);
+    const field = kind === 'like' ? 'liked' : 'reposted';
+    if ((community ? !!current?.active : !!current) === !remove) return { sent: false, [field]: !remove };
+    if (community) {
+      this.publicEvents.react(post, kind, remove, current);
+    } else if (remove) {
+      if (kind === 'like') this.publicEvents.send({ kind: 'unlike', post: ref, event: current.event, through: current.ts });
+      else this.publicEvents.remove({ key: this.me, id: current.id });
+    } else {
+      if (kind === 'repost') {
+        requireThat(await this.social.repost(ref, { authorKind: caller.kind }), 'rate_limited', 'The network did not admit the repost');
+      } else {
+        requireThat(await this.social.like(ref, { orderedLike: true }), 'rate_limited', 'The network did not admit the like');
+      }
+      const active = this.ownReaction(kind, post);
+      requireThat(active, 'rate_limited', 'The network did not admit the reaction');
+    }
+    this.agentActivity.record(caller, [{ action: remove ? 'un' + kind : kind, post: ref, untrustedReason: reason }]);
+    return { sent: true, [field]: !remove };
   }
 
   bindHandlers() {
@@ -487,10 +570,12 @@ class RocketService extends EventEmitter {
     const moderation = this.moderation;
     return {
       feed_read: (args, caller) => this.feed(this.callerId(caller), args),
-      feed_post: args => this.publish(args),
-      reply: ({ key, id, text }) => this.publish({ parent: { key, id }, text }),
-      like: args => this.react('like', args),
-      repost: args => this.react('repost', args),
+      feed_post: (args, caller) => this.publish(args, caller),
+      reply: ({ key, id, text, reason }, caller) => this.publish({ parent: { key, id }, text, reason }, caller),
+      like: (args, caller) => this.react('like', args, caller),
+      repost: (args, caller) => this.react('repost', args, caller),
+      unlike: (args, caller) => this.react('like', { ...args, remove: true }, caller),
+      unrepost: (args, caller) => this.react('repost', { ...args, remove: true }, caller),
       post_edit: args => local.edit(args),
       post_delete: args => local.remove(args),
       post_pin: args => local.pin(args),
@@ -498,7 +583,7 @@ class RocketService extends EventEmitter {
       why_post: (args, caller) => this.ranking.why(this.callerId(caller), args),
       feed_seen: (args, caller) => this.feedSeen(this.callerId(caller), args),
       feed_signal: (args, caller) => this.feedSignal(this.callerId(caller), args),
-      feed_rerank: (args, caller) => this.rerank(this.callerId(caller), args),
+      feed_rerank: (args, caller) => this.rerank(caller, args),
       ranking_settings: (args, caller) => {
         const result = this.ranking.settings(this.callerId(caller), args);
         if (args.weights || args.trustSeeds) this.changed('settings', 'feed');
@@ -506,11 +591,14 @@ class RocketService extends EventEmitter {
       },
       profile: args => this.profile(args),
       directory: args => this.directory(args),
-      follow: async args => {
+      follow: async ({ reason, ...args }, caller) => {
         requireThat(!this.blocked(args.key) || args.unfollow, 'forbidden', 'Unblock this account before following');
         this.ownFollows.delete(args.key);
         const result = await this.base('follow', args);
         if (result.changed) {
+          const handle = this.social.profile(args.key)?.handle;
+          this.agentActivity.record(caller, [{ action: result.following ? 'follow' : 'unfollow',
+            target: { key: args.key, ...(handle && { handle }) }, untrustedReason: reason }]);
           const source = this.ownFollows.get(args.key);
           try { local.send({ kind: 'follow_state', key: args.key, following: result.following, ...(source && { source }) }); }
           catch (error) { this.log(error); }
@@ -539,7 +627,10 @@ class RocketService extends EventEmitter {
       bookmark: args => this.bookmark(args),
       dm_conversations: args => data(direct.conversations(args)),
       dm_messages: args => data(direct.messages(args)),
-      dm_send: args => direct.send(args),
+      dm_send: ({ reason, ...args }, caller) => direct.send(args, ({ conversation, id }) => {
+        this.agentActivity.record(caller, [{ action: 'dm', conversation, messageId: id,
+          payloadPresent: args.payload !== undefined, untrustedReason: reason }]);
+      }),
       dm_group_create: args => direct.group(args),
       dm_request: args => direct.request(args),
       dm_read: args => direct.read(args),
@@ -551,6 +642,7 @@ class RocketService extends EventEmitter {
       community_moderate: args => local.moderate(args),
       node_status: () => this.status(),
       owner_settings: (args, caller) => this.ownerSettings(args, caller),
+      agent_activity: (args, caller) => this.agentActivity.read(args, caller),
     };
   }
 
@@ -564,13 +656,14 @@ class RocketService extends EventEmitter {
     this.store.transaction(() => {
       for (const table of ['rocket_follow_edges', 'rocket_votes', 'rocket_moderation', 'rocket_community_reactions', 'rocket_edits', 'rocket_tombstones',
         'rocket_notifications', 'rocket_reranks', 'rocket_impressions', 'rocket_signals', 'rocket_shares',
-        'rocket_peer_feedback', 'rocket_post_notes', 'rocket_note_ratings']) {
+        'rocket_peer_feedback', 'rocket_post_notes', 'rocket_note_ratings', 'rocket_like_retractions']) {
         const real = table === 'rocket_moderation' ? 'rocket_community_moderation' : table;
         this.sql('DELETE FROM ' + real + ' WHERE ts<?').run(now - (table === 'rocket_tombstones' ? 2 * MAX_HISTORY : MAX_HISTORY));
       }
       this.sql('DELETE FROM rocket_usage WHERE hour<?').run(Math.floor(now / HOUR) - 24);
       this.publicEvents.expire(now);
       this.direct.expire(now);
+      this.agentActivity.expire(now);
       this.store.writer.exec('INSERT INTO rocket_search(rocket_search,rank) VALUES(\'merge\',16)');
     });
     const dir = join(this.dataDir, 'agent', 'rocket');

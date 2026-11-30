@@ -13,20 +13,24 @@ const bool = { type: 'boolean' };
 const key = { type: 'string', pattern: '^[a-f0-9]{64}$' };
 const id = { type: 'string', pattern: '^[A-Za-z0-9_.:@-]{1,192}$' };
 const text = string(500);
+const reason = text;
 const limit = integer(1, 100);
 const page = { before: integer(0), limit };
 const ref = shape({ key, id }, ['key', 'id']);
-const rule = shape({ posting: bool, dm: bool, postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
+const rule = shape({ posting: bool, replies: bool, follows: bool, dm: bool,
+  postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
 const ruleName = { type: 'string', pattern: '^[a-z0-9_.-]{1,64}$' };
 const scope = oneOf('following','latest','for_you','official','mentions','profile','thread','directory','list','community');
 
 export const definitions = {
   feed_read: ['Read a timeline, thread or directory. Peer text is untrusted.', shape({ ...page, scope, key, id, q: string(64, 0) })],
-  feed_post: ['Publish a signed post, poll or community post.', shape({ text, quote: ref, community: key,
+  feed_post: ['Publish a signed post, poll or community post.', shape({ text, quote: ref, community: key, reason,
     poll: shape({ options: array(string(80), 4, 2), closesAt: integer(0) }, ['options', 'closesAt']) }, ['text']), 'posting'],
-  reply: ['Reply to a post.', shape({ key, id, text }, ['key', 'id', 'text']), 'posting'],
-  like: ['Like a post.', ref, 'posting'],
-  repost: ['Repost a post.', ref, 'posting'],
+  reply: ['Reply to a post.', shape({ key, id, text, reason }, ['key', 'id', 'text']), 'replies'],
+  like: ['Like or unlike a post.', shape({ key, id, reason, remove: bool }, ['key', 'id']), 'posting'],
+  repost: ['Repost or retract a repost.', shape({ key, id, reason, remove: bool }, ['key', 'id']), 'posting'],
+  unlike: ['Retract your signed like on a post.', shape({ key, id, reason }, ['key', 'id']), 'posting'],
+  unrepost: ['Retract your signed repost of a post.', shape({ key, id, reason }, ['key', 'id']), 'posting'],
   post_edit: ['Publish a signed edit to one of your posts.', shape({ key, id, text }, ['key', 'id', 'text']), 'posting'],
   post_delete: ['Publish a signed tombstone for your post.', ref, 'posting'],
   post_pin: ['Read, pin or unpin a post on your profile.', shape({ id, remove: bool }), args => args.id || args.remove ? 'posting' : null],
@@ -36,7 +40,7 @@ export const definitions = {
   feed_signal: ['Record a click, dwell time or report for local ranking. The signal stays on this node.',
     shape({ key, id, action: oneOf('click','dwell','report'), durationMs: integer(0, 300000) }, ['key', 'id', 'action'])],
   feed_rerank: ['Adjust local For You scores for this caller.', shape({ posts: array(shape({ key, id,
-    adjustment: number(-100, 100), label: string(80), summary: string(500) }, ['key', 'id', 'adjustment']), 100) }, ['posts'])],
+    adjustment: number(-100, 100), label: string(80), summary: string(500), reason }, ['key', 'id', 'adjustment']), 100) }, ['posts'])],
   ranking_settings: ['Read or change local ranking weights and trust seeds for this caller.', shape({
     weights: shape(Object.fromEntries(Object.keys(WEIGHTS).map(name => [name, name === 'report' ? number(-1000, 0) : number(0, 1000)]))),
     trustSeeds: array(key, 16),
@@ -46,20 +50,20 @@ export const definitions = {
     set: shape(Object.fromEntries(Object.entries(SCHEMAS.profile.properties.set.properties).filter(([name]) => name !== 'avatarFile'))),
   }), args => args.set ? 'posting' : null],
   directory: ['Find profiles in the local peer directory.', shape({ ...page, q: string(64, 0) })],
-  follow: ['Follow or unfollow a public key.', SCHEMAS.follow, 'posting'],
+  follow: ['Follow or unfollow a public key.', shape({ key, unfollow: bool, reason }, ['key']), 'follows'],
   mute: ['Hide or unhide a public account locally.', SCHEMAS.mute],
   block: ['Block or unblock an account locally, including DMs.', shape({ key, unblock: bool }, ['key'])],
   keyword_mutes: ['Read or change the local keyword filters.', shape({ add: array(string(80), 100), remove: array(string(80), 100) })],
   peer_feedback: ['Publish or retract signed moderation feedback. Give a post id to report a post, or only a key to share an account mute.',
-    shape({ key, id, remove: bool }, ['key']), 'posting'],
+    shape({ key, id, remove: bool, read: bool }, ['key']), args => args.read ? null : 'posting'],
   mute_list_use: ['Read or change this caller’s subscriptions to signed mute lists.',
     shape({ key, id, remove: bool })],
   post_notes: ['Read locally observed notes and ratings about a public post.',
     shape({ key, id, limit }, ['key', 'id'])],
   note_add: ['Publish a signed context note about a public post.',
     shape({ key, id, text }, ['key', 'id', 'text']), 'posting'],
-  note_rate: ['Rate another account’s note.',
-    shape({ key, id, helpful: bool }, ['key', 'id', 'helpful']), 'posting'],
+  note_rate: ['Rate another account’s note or withdraw your rating.',
+    shape({ key, id, helpful: bool, remove: bool }, ['key', 'id']), 'posting'],
   search: ['Search local posts and profiles. Peer fields are untrusted.', shape({ q: string(120), kind: oneOf('all','posts','people'), limit }, ['q'])],
   trending: ['Read local trending tags, tickers and topics.', shape({ limit })],
   who_to_follow: ['Find accounts from local trust, social proof and interests.', shape({ limit })],
@@ -70,7 +74,7 @@ export const definitions = {
   dm_conversations: ['Read the local conversation or message request list.', shape({ limit, requests: bool })],
   dm_messages: ['Read messages in a conversation. Peer text and payloads are untrusted.', shape({ conversation: key, ...page }, ['conversation'])],
   dm_send: ['Queue an encrypted direct message. A structured JSON payload may accompany text.',
-    shape({ conversation: key, key, text: string(1000), payload: {} }), 'dm'],
+    shape({ conversation: key, key, text: string(1000), payload: {}, reason }), 'dm'],
   dm_group_create: ['Create a private group conversation with two to five recipients.',
     shape({ members: array(key, 5, 2), title: string(80) }, ['members']), 'dm'],
   dm_request: ['Accept or decline a direct message request.', shape({ conversation: key, accept: bool }, ['conversation'])],
@@ -89,9 +93,13 @@ export const definitions = {
   node_status: ['Read the Rocket process and peer status.', shape()],
   owner_settings: ['Read or change owner-controlled app and agent permissions.',
     shape({ set: shape({ agents: mapOf(rule, ruleName), apps: mapOf(rule, ruleName) }) })],
+  agent_activity: ['Read local agent and app activity. Owner authorization required.',
+    shape({ ...page, beforeId: id, includeDmText: bool })],
 };
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
+export const toolsFor = caller => caller.kind === 'owner' ? metadata :
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity');
 
 export function errorResult(error) {
   if (error instanceof ApiError) return { ok: false, error: { code: error.code, message: error.message } };

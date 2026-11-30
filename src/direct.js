@@ -164,6 +164,15 @@ export class DirectMessages {
     }) };
   }
 
+  activityDetails(conversation, id, includeText) {
+    const row = this.#row(conversation);
+    const recipients = row && this.#room(row)?.members.filter(member => member !== this.me);
+    const message = includeText && this.sql('SELECT ciphertext FROM rocket_dm_messages WHERE conversation=? AND id=? AND key=?')
+      .get(conversation, id, this.me);
+    const text = message && opened(message.ciphertext, this.#publicKey, this.#secretKey)?.text;
+    return { ...(recipients && { recipients }), ...(typeof text === 'string' && { untrustedText: text }) };
+  }
+
   group({ members, title }) {
     requireThat(keys(members, 5) && members.length >= 2 && !members.includes(this.me),
       'invalid_argument', 'A group needs two to five distinct recipients');
@@ -174,7 +183,7 @@ export class DirectMessages {
     return { conversation: this.#view(row, room) };
   }
 
-  send({ conversation, key: to, text, payload }) {
+  send({ conversation, key: to, text, payload }, onQueued) {
     requireThat(Boolean(conversation) !== Boolean(to), 'invalid_argument', 'Give one conversation or recipient key');
     requireThat((text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined),
       'invalid_argument', 'A direct message needs text or a JSON payload');
@@ -200,6 +209,7 @@ export class DirectMessages {
         this.sql('INSERT INTO rocket_dm_outbox(conversation,id,recipient,ciphertext,due) VALUES(?,?,?,?,?)')
           .run(roomId, messageId, recipient, packet, now);
       }
+      onQueued?.({ conversation: roomId, id: messageId });
     });
     this.changed('dm');
     this.kick();

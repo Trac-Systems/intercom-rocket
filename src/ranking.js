@@ -1,4 +1,4 @@
-import { DAY, refKey, requireThat } from './shared.js';
+import { DAY, IMPRESSION_WINDOW, refKey, requireThat } from './shared.js';
 import { extractText } from '../packages/social/src/validate.js';
 
 export const WEIGHTS = Object.freeze({
@@ -141,11 +141,12 @@ export class Ranking {
     const signals = this.sql('SELECT click,dwell,report FROM rocket_signals WHERE caller=? AND key=? AND id=?').get(caller, post.key, post.id);
     const shares = this.sql(`SELECT count(*) AS n FROM rocket_shares WHERE key=? AND id=?
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=author)`).get(post.key, post.id).n;
-    const moderation = this.moderation.scores(post, trust);
+    const { ownReport, ...moderation } = this.moderation.scores(post, trust);
     const engagementSignals = {
       reply: post.replies ?? 0, quote: quotes, share: shares, repost: post.reposts ?? 0, like: post.likes ?? 0,
       click: signals?.click ?? 0, link: /https?:\/\//u.test(post.untrustedText ?? '') ? 1 : 0,
-      dwell: Math.min(30, (signals?.dwell ?? 0) / 1000), report: (signals?.report ?? 0) + moderation.reports + moderation.mutes,
+      dwell: Math.min(30, (signals?.dwell ?? 0) / 1000),
+      report: Math.max(0, (signals?.report ?? 0) - ownReport) + moderation.reports + moderation.mutes,
     };
     const engagement = Object.entries(engagementSignals).reduce((score, [name, value]) => score + weights[name] * value, 0);
     const affinityFactor = 1 + Math.min(2, Math.log1p(affinity.get(post.key) ?? 0) / 2);
@@ -168,8 +169,10 @@ export class Ranking {
   feed(caller, { before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
     const context = this.#context(caller);
     const rules = this.visibilityRules(caller);
-    const seen = this.sql('SELECT 1 FROM rocket_impressions WHERE caller=? AND key=? AND id=?');
-    const candidates = [];
+    const seen = this.sql('SELECT 1 FROM rocket_impressions WHERE caller=? AND key=? AND id=? AND ts>?');
+    const recentlySeen = ({ key, id }) => !!seen.get(caller, key, id, context.now - IMPRESSION_WINDOW);
+    const unseen = [];
+    const recent = [];
     const scores = new Map();
     const score = post => {
       const identity = refKey(post);
@@ -177,25 +180,30 @@ export class Ranking {
       return scores.get(identity);
     };
     for (const post of this.#candidates(before, context)) {
-      if (this.filtered(post, rules) || seen.get(caller, post.key, post.id)) continue;
+      if (this.filtered(post, rules)) continue;
       let parent = post.parent;
       let branch = refKey(post);
       let depth = 0;
+      let seenBranch = recentlySeen(post);
       while (parent && depth++ < 16) {
         const ancestor = this.post(parent);
-        if (!ancestor || context.now - Date.parse(ancestor.at) > AGE || this.filtered(ancestor, rules) ||
-          seen.get(caller, parent.key, parent.id) || !score(ancestor).eligible) break;
+        if (!ancestor || context.now - Date.parse(ancestor.at) > AGE || this.filtered(ancestor, rules) || !score(ancestor).eligible) break;
+        seenBranch ||= recentlySeen(parent);
         branch = refKey(ancestor);
         parent = ancestor.parent;
       }
       if (parent) continue;
       const ranking = score(post);
-      if (ranking.eligible) candidates.push({ post: { ...post, ranking: { ...ranking } }, base: ranking.score, branch });
+      if (ranking.eligible) {
+        const bucket = seenBranch ? recent : unseen;
+        bucket.push({ post: { ...post, ranking: { ...ranking } }, base: ranking.score, branch });
+      }
     }
 
     const authors = new Map();
     const branches = new Set();
     const results = [];
+    const candidates = unseen.length ? unseen : recent;
     while (candidates.length && results.length < limit) {
       let index = 0;
       let highest = -Infinity;

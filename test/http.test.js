@@ -82,6 +82,13 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
   assert.equal(published.status, 200);
   assert.match(await raw(), /event: change\ndata: .*"feed"/);
   abort.abort();
+  const duplicate = await post('tools/feed_post', { text: 'A browser dispatch #rocket' }, requests);
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json()).error.code, 'duplicate');
+  await post('tools/owner_settings', { set: { agents: { default: { dm: true, dmsPerHour: 0 } } } }, requests);
+  const defaultAgent = client(dataDir);
+  await assert.rejects(defaultAgent('POST', 'tools/dm_send', { key: node.publicKey, text: 'Over quota' }), { code: 'rate_limited' });
+  assert.equal((await post('tools/agent_activity', {}, requests)).status, 200);
 
   const handshake = { method: 'initialize', params: { protocolVersion: '2025-11-25' } };
   const invoke = (name, args = {}) => ({ method: 'tools/call', params: { name, arguments: args } });
@@ -90,7 +97,8 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
     handshake, listed, invoke('rocket_feed_read', { scope: 'latest' }), invoke('rocket_feed_post', { text: 'An agent dispatch' }),
   ]);
   assert.equal(hello.result.serverInfo.name, 'intercom-rocket');
-  assert.equal(list.result.tools.length, metadata.length - 1);
+  assert.equal(list.result.tools.length, metadata.length - 2);
+  assert.ok(!list.result.tools.some(tool => tool.name === 'rocket_agent_activity'));
   assert.equal(JSON.parse(read.result.content[0].text).data.posts[0].untrustedText, 'A browser dispatch #rocket');
   assert.equal(refused.result.isError, true);
   const [agentHub] = await mcp(['--data', dataDir, '--for', 'agent-hub'], [listed]);
@@ -99,11 +107,15 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
     invoke('rocket_owner_settings', { set: { agents: { default: { posting: true } } } }),
   ]);
   assert.equal(JSON.parse(owner.result.content[0].text).data.agents.default.posting, true);
+  await defaultAgent('POST', 'tools/feed_post', { text: 'Weather conditions from the instrument', reason: 'Report current conditions' });
+  const [history] = await mcp(['--data', dataDir, '--owner'], [invoke('rocket_agent_activity')]);
+  assert.equal(JSON.parse(history.result.content[0].text).data.items[0].untrustedReason, 'Report current conditions');
 
   await cli('access', 'grant', 'app', 'reader', '--data', dataDir);
   const app = client(dataDir, { kind: 'app', id: 'reader' });
   assert.equal((await app('GET', 'status')).key, node.publicKey);
   await assert.rejects(app('POST', 'tools/owner_settings', {}), { code: 'forbidden' });
+  await assert.rejects(app('POST', 'tools/agent_activity', { includeDmText: true }), { code: 'forbidden' });
   await cli('access', 'revoke', 'app', 'reader', '--data', dataDir);
   await assert.rejects(app('GET', 'status'), { code: 'unavailable' });
   assert.equal((await cli('status', '--data', dataDir)).running, true);

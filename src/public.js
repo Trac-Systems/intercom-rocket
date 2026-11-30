@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { nearPostText } from '../packages/social/src/storage.js';
 import { extractText, isRef, isText } from '../packages/social/src/validate.js';
 import { COMMUNITY } from './network.js';
-import { DAY, EDIT_WINDOW, digest, fields, id, iso, keys, requireThat, short, time } from './shared.js';
+import { DAY, EDIT_WINDOW, authorKind, digest, fields, id, iso, keys, newerRevision, nextRevision, requireThat,
+  revisionValid, short, time } from './shared.js';
 
 const kinds = {
   edit: ['id', 'text', 'originalAt'], delete: ['id'], pin: ['id'], poll: ['post', 'options', 'closesAt'],
   vote: ['post', 'option'], list: ['id', 'name', 'members', 'remove', 'purpose'],
   community: ['id', 'nonce', 'name', 'description', 'moderators'],
-  community_post: ['text', 'quote', 'parent'], community_moderation: ['post', 'hidden'],
-  community_reaction: ['post', 'reaction'], follow_state: ['key', 'following', 'source'],
-  feedback: ['key', 'id', 'active'], note: ['post', 'text'], note_rate: ['note', 'helpful'],
+  community_post: ['text', 'quote', 'parent', 'authorKind'], community_moderation: ['post', 'hidden'],
+  community_reaction: ['post', 'reaction', 'active', 'revision'], follow_state: ['key', 'following', 'source'],
+  feedback: ['key', 'id', 'active', 'revision'], note: ['post', 'text'], note_rate: ['note', 'helpful', 'revision'],
+  unlike: ['post', 'event', 'through'],
 };
 const cap = 30 * DAY;
 const RECEIPT_WINDOW = 300_000;
@@ -20,6 +23,7 @@ export const optionsValid = options => Array.isArray(options) && options.length 
 function valid(m, event) {
   if (!m || m.t !== 'rocket_event' || m.v !== 1 || typeof m.kind !== 'string' || !Object.hasOwn(kinds, m.kind) ||
     !fields(m, ['t', 'v', 'kind', ...kinds[m.kind]])) return false;
+  if (!revisionValid(m.revision, event.ts)) return false;
   switch (m.kind) {
     case 'edit': return id(m.id) && isText(m.text) && time(m.originalAt) &&
       event.ts >= m.originalAt && event.ts - m.originalAt <= EDIT_WINDOW;
@@ -33,16 +37,19 @@ function valid(m, event) {
       m.remove === undefined && short(m.name, 80) && keys(m.members, 20));
     case 'community': return id(m.nonce) && m.id === communityId(event.from, m.nonce) &&
       short(m.name, 80) && (m.description === undefined || short(m.description, 160)) && keys(m.moderators, 12);
-    case 'community_post': return isText(m.text) && (m.quote === undefined || isRef(m.quote)) &&
+    case 'community_post': return isText(m.text) && (m.authorKind === undefined || authorKind(m.authorKind)) &&
+      (m.quote === undefined || isRef(m.quote)) &&
       (m.parent === undefined || isRef(m.parent)) && !(m.parent && m.quote);
     case 'community_moderation': return isRef(m.post) && typeof m.hidden === 'boolean';
-    case 'community_reaction': return isRef(m.post) && ['like', 'repost'].includes(m.reaction);
+    case 'community_reaction': return isRef(m.post) && ['like', 'repost'].includes(m.reaction) &&
+      (m.active === undefined || typeof m.active === 'boolean');
     case 'follow_state': return /^[a-f0-9]{64}$/u.test(m.key) && m.key !== event.from &&
       typeof m.following === 'boolean' && (m.source === undefined || id(m.source));
     case 'feedback': return /^[a-f0-9]{64}$/u.test(m.key) && typeof m.active === 'boolean' &&
       m.key !== event.from && (m.id === undefined || id(m.id));
     case 'note': return isRef(m.post) && isText(m.text);
-    case 'note_rate': return isRef(m.note) && m.note.key !== event.from && typeof m.helpful === 'boolean';
+    case 'note_rate': return isRef(m.note) && m.note.key !== event.from && (typeof m.helpful === 'boolean' || m.helpful === null);
+    case 'unlike': return isRef(m.post) && (m.event === null || id(m.event)) && time(m.through) && m.through <= event.ts + 300_000;
   }
 }
 
@@ -93,7 +100,17 @@ export class PublicEvents {
       }
       case 'delete':
         this.sql('INSERT OR IGNORE INTO rocket_tombstones VALUES(?,?,?)').run(from, m.id, ts);
+        this.sql("DELETE FROM posts WHERE key=? AND id=? AND t='repost'").run(from, m.id);
         if (from === this.me) this.sql('DELETE FROM social_outbox WHERE slot IN (?,?)').run('post/' + m.id, 'share/' + m.id);
+        break;
+      case 'unlike':
+        this.sql(`INSERT INTO rocket_like_retractions VALUES(?,?,?,?,?,?) ON CONFLICT(author,key,id)
+          DO UPDATE SET event=excluded.event,through=excluded.through,ts=excluded.ts
+          WHERE (excluded.through,excluded.event)>(rocket_like_retractions.through,rocket_like_retractions.event)`)
+          .run(from, m.post.key, m.post.id, m.event ?? '', m.through, ts);
+        this.sql(`DELETE FROM likes WHERE key=? AND target_key=? AND target_id=?
+          AND (ts<? OR ts=? AND (? IS NULL OR event=?))`)
+          .run(from, m.post.key, m.post.id, m.through, m.through, m.event, m.event);
         break;
       case 'pin':
         this.sql(`INSERT INTO rocket_pins VALUES(?,?,?,?) ON CONFLICT(key)
@@ -128,8 +145,12 @@ export class PublicEvents {
         this.indexEdit({ key: from, id: event });
         break;
       case 'community_reaction':
-        if (this.sql('INSERT OR IGNORE INTO rocket_community_reactions VALUES(?,?,?,?,?,?)')
-          .run(community.id, m.post.key, m.post.id, from, m.reaction, ts).changes && m.post.key === this.me) {
+        if (this.sql(`INSERT INTO rocket_community_reactions(community,key,id,author,kind,ts,active,event,revision)
+          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(community,key,id,author,kind) DO UPDATE SET
+          ts=excluded.ts,active=excluded.active,event=excluded.event,revision=excluded.revision
+          WHERE ${newerRevision('rocket_community_reactions')}`)
+          .run(community.id, m.post.key, m.post.id, from, m.reaction, ts, +(m.active !== false), event, m.revision ?? null).changes &&
+          m.active !== false && m.post.key === this.me) {
           this.notify({ id: from + '/' + event, kind: m.reaction, key: from, ts, post: m.post });
         }
         break;
@@ -239,11 +260,11 @@ export class PublicEvents {
   }
 
   extra(row) {
-    const { quote, parent } = JSON.parse(row.envelope).message;
+    const { quote, parent, authorKind } = JSON.parse(row.envelope).message;
     const profile = this.social.profile(row.key);
     const { tags, tickers } = extractText(row.text);
     const reactions = this.sql(`SELECT kind,count(*) AS n FROM rocket_community_reactions INDEXED BY rocket_community_reactions_kind
-      WHERE community=? AND key=? AND id=?
+      WHERE community=? AND key=? AND id=? AND active=1
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=author) GROUP BY kind`).all(row.channel.slice(COMMUNITY.length), row.key, row.id);
     const replyCount = this.sql(`SELECT count(*) AS n FROM rocket_extra_posts p WHERE p.parent_key=? AND p.parent_id=? AND p.channel=?
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
@@ -252,7 +273,7 @@ export class PublicEvents {
       .get(row.key, row.id, row.channel).n;
     const item = { key: row.key, id: row.id, channel: row.channel, at: iso(row.ts), kind: parent ? 'reply' : 'post',
       handle: profile?.handle ?? null, author: profile?.name ?? profile?.handle ?? row.key,
-      verified: !!profile?.verified, untrustedText: row.text, tags, tickers: tickers.map(item => item.sym),
+      verified: !!profile?.verified, authorKind, untrustedText: row.text, tags, tickers: tickers.map(item => item.sym),
       replies: replyCount, likes: reactions.find(row => row.kind === 'like')?.n ?? 0,
       reposts: reactions.find(row => row.kind === 'repost')?.n ?? 0,
       ...(quote && { target: quote }), ...(parent && { parent }), ...(row.key === this.me && { own: true }) };
@@ -279,8 +300,9 @@ export class PublicEvents {
 
   remove({ key, id }) {
     requireThat(key === this.me, 'forbidden', 'Only the author may delete a post');
+    if (this.deleted({ key, id })) return { sent: true };
     requireThat(this.originalTime({ key, id }) !== undefined, 'not_found', 'Unknown post');
-    if (!this.deleted({ key, id })) this.send({ kind: 'delete', id }, this.extraByRef({ key, id })?.channel);
+    this.send({ kind: 'delete', id }, this.extraByRef({ key, id })?.channel);
     return { sent: true };
   }
 
@@ -299,15 +321,24 @@ export class PublicEvents {
     return { pinned: this.pinned(this.me) };
   }
 
-  publish({ text, community, quote, parent }) {
+  publish({ text, community, quote, parent, authorKind }) {
     requireThat(this.communityRow(community)?.joined, 'forbidden', 'Join the community before posting');
-    const envelope = this.send({ kind: 'community_post', text, ...(quote && { quote }), ...(parent && { parent }) }, COMMUNITY + community);
+    const channel = COMMUNITY + community;
+    const recent = this.sql('SELECT text FROM rocket_extra_posts WHERE key=? AND channel=? AND ts>?')
+      .all(this.me, channel, this.now() - this.social.limits.nearDuplicateMs);
+    requireThat(!recent.some(row => nearPostText(row.text, text)), 'duplicate', 'This is too similar to a recent post');
+    const envelope = this.send({ kind: 'community_post', text, authorKind, ...(quote && { quote }), ...(parent && { parent }) }, channel);
     return { sent: true, post: { key: this.me, id: envelope.id } };
   }
 
-  react(post, reaction) {
-    this.send({ kind: 'community_reaction', post: { key: post.key, id: post.id }, reaction }, post.channel);
-    return { sent: true };
+  communityReaction(post, kind) {
+    return this.sql('SELECT ts,revision,active FROM rocket_community_reactions WHERE community=? AND key=? AND id=? AND author=? AND kind=?')
+      .get(post.channel.slice(COMMUNITY.length), post.key, post.id, this.me, kind);
+  }
+
+  react(post, reaction, remove, current) {
+    this.send({ kind: 'community_reaction', post: { key: post.key, id: post.id }, reaction, active: !remove,
+      revision: nextRevision(this.now(), current) }, post.channel);
   }
 
   vote({ key, id, option }) {

@@ -10,7 +10,7 @@ import { openFts5Database } from '../packages/store/src/fts5.js';
 import { startRocket } from './rocket.js';
 import { client } from './client.js';
 import { serve } from './server.js';
-import { metadata } from './tools.js';
+import { toolsFor } from './tools.js';
 import { UNTRUSTED, key } from './shared.js';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -128,7 +128,7 @@ export async function main(argv) {
       const caller = values.owner ? { kind: 'owner' } : values.app ? { kind: 'app', id: values.app } :
         { kind: 'agent', id: values.agent ?? 'default' };
       const request = client(dataDir, caller);
-      const tools = metadata.filter(tool => tool.name !== 'owner_settings' || caller.kind === 'owner').map(tool => ({
+      const tools = toolsFor(caller).map(tool => ({
         ...tool,
         name: values.for === 'agent-hub' ? tool.name : 'rocket_' + tool.name,
         async call(args) {

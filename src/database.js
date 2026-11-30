@@ -241,6 +241,49 @@ export const rocketMigrations = [{
       END;
     `);
   },
+}, {
+  id: 'rocket-004',
+  up(db) {
+    db.exec(`
+      CREATE INDEX rocket_extra_author_time ON rocket_extra_posts(key,channel,ts DESC);
+
+      CREATE TABLE rocket_like_retractions (
+        author TEXT NOT NULL,key TEXT NOT NULL,id TEXT NOT NULL,event TEXT NOT NULL,
+        through INTEGER NOT NULL,ts INTEGER NOT NULL,PRIMARY KEY(author,key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_like_retraction_time ON rocket_like_retractions(ts);
+      CREATE TRIGGER rocket_accept_like BEFORE INSERT ON likes BEGIN
+        SELECT RAISE(IGNORE) WHERE EXISTS (
+          SELECT 1 FROM rocket_like_retractions r WHERE r.author=NEW.key AND r.key=NEW.target_key AND r.id=NEW.target_id
+            AND (NEW.ts<r.through OR NEW.ts=r.through AND (r.event='' OR r.event=NEW.event))
+        );
+        DELETE FROM likes WHERE NEW.event GLOB NEW.key || ':*:rocket:like'
+          AND key=NEW.key AND target_key=NEW.target_key AND target_id=NEW.target_id AND ts<NEW.ts;
+      END;
+      CREATE TRIGGER rocket_accept_repost BEFORE INSERT ON posts WHEN NEW.t='repost' BEGIN
+        SELECT RAISE(IGNORE) WHERE EXISTS (
+          SELECT 1 FROM rocket_tombstones t WHERE t.key=NEW.key AND t.id=NEW.id
+        );
+        DELETE FROM posts WHERE NEW.id GLOB NEW.key || ':*:rocket:*'
+          AND key=NEW.key AND target_key=NEW.target_key AND target_id=NEW.target_id AND t='repost'
+          AND coalesce(source_ts,ts)<coalesce(NEW.source_ts,NEW.ts);
+      END;
+
+      ALTER TABLE rocket_community_reactions ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE rocket_community_reactions ADD COLUMN event TEXT NOT NULL DEFAULT '';
+      ALTER TABLE rocket_community_reactions ADD COLUMN revision INTEGER;
+      ALTER TABLE rocket_peer_feedback ADD COLUMN revision INTEGER;
+      ALTER TABLE rocket_note_ratings ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE rocket_note_ratings ADD COLUMN revision INTEGER;
+      CREATE INDEX rocket_report_signal ON rocket_signals(key,id) WHERE report<>0;
+
+      CREATE TABLE rocket_agent_activity (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER NOT NULL,agent TEXT NOT NULL,kind TEXT NOT NULL,
+        action TEXT NOT NULL,details TEXT NOT NULL
+      );
+      CREATE INDEX rocket_agent_activity_order ON rocket_agent_activity(ts DESC,sequence DESC);
+    `);
+  },
 }];
 
 export function queries(db) {

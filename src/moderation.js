@@ -1,5 +1,5 @@
 import { COMMUNITY } from './network.js';
-import { DAY, iso, requireThat } from './shared.js';
+import { DAY, iso, newerRevision, nextRevision, requireThat } from './shared.js';
 
 const callerOwner = 'owner/owner';
 const trustWeight = (trust, key) => Math.min(1, (trust.get(key) ?? 0) * 20);
@@ -18,10 +18,10 @@ export class Moderation {
   receive({ from, message, id: event, ts }) {
     if (message.kind === 'feedback') {
       if (message.key === this.social.rootKey) return;
-      this.sql(`INSERT INTO rocket_peer_feedback VALUES(?,?,?,?,?,?) ON CONFLICT(target,id,author)
-        DO UPDATE SET ts=excluded.ts,event=excluded.event,active=excluded.active
-        WHERE (excluded.ts,excluded.event)>(rocket_peer_feedback.ts,rocket_peer_feedback.event)`)
-        .run(message.key, message.id ?? '', from, ts, event, +message.active);
+      this.sql(`INSERT INTO rocket_peer_feedback(target,id,author,ts,event,active,revision) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(target,id,author) DO UPDATE SET ts=excluded.ts,event=excluded.event,active=excluded.active,revision=excluded.revision
+        WHERE ${newerRevision('rocket_peer_feedback')}`)
+        .run(message.key, message.id ?? '', from, ts, event, +message.active, message.revision ?? null);
       return;
     }
     if (message.kind === 'note') {
@@ -29,25 +29,44 @@ export class Moderation {
         .run(from, event, message.post.key, message.post.id, message.text, ts);
       return;
     }
-    this.sql(`INSERT INTO rocket_note_ratings VALUES(?,?,?,?,?,?) ON CONFLICT(key,id,author)
-      DO UPDATE SET helpful=excluded.helpful,ts=excluded.ts,event=excluded.event
-      WHERE (excluded.ts,excluded.event)>(rocket_note_ratings.ts,rocket_note_ratings.event)`)
-      .run(message.note.key, message.note.id, from, +message.helpful, ts, event);
+    this.sql(`INSERT INTO rocket_note_ratings(key,id,author,helpful,ts,event,active,revision) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(key,id,author) DO UPDATE SET helpful=excluded.helpful,ts=excluded.ts,event=excluded.event,
+      active=excluded.active,revision=excluded.revision WHERE ${newerRevision('rocket_note_ratings')}`)
+      .run(message.note.key, message.note.id, from, +!!message.helpful, ts, event, +(message.helpful !== null), message.revision ?? null);
   }
 
-  feedback({ key, id, remove = false }) {
+  ownFeedback(key, id = '') {
+    return this.sql('SELECT active,ts,revision FROM rocket_peer_feedback WHERE target=? AND id=? AND author=?').get(key, id, this.me);
+  }
+
+  feedback({ key, id, remove = false, read = false }) {
+    requireThat(!(read && remove), 'invalid_argument', 'Choose either reading or withdrawing feedback');
+    const current = this.ownFeedback(key, id);
+    if (read) return { active: !!current?.active };
     requireThat(key !== this.me && key !== this.social.rootKey, 'invalid_argument', 'Choose a different account');
     if (id && !remove) this.#publicPost({ key, id });
-    this.publicEvents.send({ kind: 'feedback', key, ...(id && { id }), active: !remove });
-    return { sent: true };
+    if (!!current?.active !== !remove) {
+      this.publicEvents.send({ kind: 'feedback', key, ...(id && { id }), active: !remove,
+        revision: nextRevision(this.now(), current) });
+    }
+    if (remove && id && this.sql('UPDATE rocket_signals SET report=0 WHERE key=? AND id=? AND report<>0').run(key, id).changes) {
+      this.changed('feed');
+    }
+    return { sent: true, active: !remove };
   }
 
   scores({ key, id }, trust) {
-    const read = this.sql(`SELECT author FROM rocket_peer_feedback WHERE target=? AND id=? AND ts>=? AND active=1
+    const read = this.sql(`SELECT author FROM rocket_peer_feedback WHERE target=? AND id=? AND ts>=? AND active=1 AND author<>?
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=author) ORDER BY ts DESC,author LIMIT 128`);
     const since = this.now() - 7 * DAY;
-    const count = id => read.all(key, id, since).reduce((sum, row) => sum + trustWeight(trust, row.author), 0);
-    return { reports: Math.min(3, count(id)), mutes: Math.min(3, count('')) };
+    const own = id => {
+      const row = this.ownFeedback(key, id);
+      return row?.active && row.ts >= since ? 1 : 0;
+    };
+    const count = (id, initial) => Math.min(3,
+      read.all(key, id, since, this.me).reduce((sum, row) => sum + trustWeight(trust, row.author), initial));
+    const ownReport = own(id);
+    return { reports: count(id, ownReport), mutes: count('', own('')), ownReport };
   }
 
   listSubscriptions(caller, { key, id, remove = false }) {
@@ -85,13 +104,34 @@ export class Moderation {
     return { sent: true, note: { key: result.from, id: result.id } };
   }
 
-  rate({ key, id, helpful }) {
+  ownRating(key, id) {
+    return this.sql('SELECT helpful,active,ts,revision FROM rocket_note_ratings WHERE key=? AND id=? AND author=?').get(key, id, this.me);
+  }
+
+  rate({ key, id, helpful, remove = false }) {
+    requireThat(remove !== (helpful !== undefined), 'invalid_argument', 'Set helpful or withdraw the rating');
     const note = this.sql('SELECT key,target_key,target_id FROM rocket_post_notes WHERE key=? AND id=?').get(key, id);
     requireThat(note, 'not_found', 'Unknown note');
     requireThat(key !== this.me, 'invalid_argument', 'Choose another account’s note');
-    this.#publicPost({ key: note.target_key, id: note.target_id });
-    this.publicEvents.send({ kind: 'note_rate', note: { key, id }, helpful });
-    return { sent: true };
+    if (!remove) this.#publicPost({ key: note.target_key, id: note.target_id });
+    const current = this.ownRating(key, id);
+    const mine = remove ? null : helpful;
+    if ((current?.active ? !!current.helpful : null) !== mine) {
+      this.publicEvents.send({ kind: 'note_rate', note: { key, id }, helpful: mine,
+        revision: nextRevision(this.now(), current) });
+    }
+    return { sent: true, mine };
+  }
+
+  postState({ key, id }) {
+    const note = this.sql('SELECT id FROM rocket_post_notes WHERE key=? AND target_key=? AND target_id=?')
+      .get(this.me, key, id);
+    const myRating = this.sql(`SELECT r.key,r.id,r.helpful FROM rocket_post_notes n JOIN rocket_note_ratings r USING(key,id)
+      WHERE n.target_key=? AND n.target_id=? AND r.author=? AND r.active=1
+        AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.key)
+      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT 100`).all(key, id, this.me)
+      .map(row => ({ ...row, helpful: !!row.helpful }));
+    return { reported: !!this.ownFeedback(key, id)?.active, myNote: note ? { key: this.me, id: note.id } : null, myRating };
   }
 
   notes({ key, id, limit = 20 }, trust) {
@@ -101,7 +141,7 @@ export class Moderation {
     const ratings = this.sql(`SELECT r.author,r.helpful,EXISTS(SELECT 1 FROM rocket_follow_edges f
       WHERE f.author=r.author AND following=1 AND f.ts>=?) AS knownGraph,
       EXISTS(SELECT 1 FROM rocket_follow_edges f WHERE f.author=r.author AND f.target=? AND following=1 AND f.ts>=?) AS linked
-      FROM rocket_note_ratings r WHERE r.key=? AND r.id=? AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.author)
+      FROM rocket_note_ratings r WHERE r.key=? AND r.id=? AND r.active=1 AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.author)
       LIMIT 256`);
     const since = this.now() - 7 * DAY;
     const notes = rows.map(row => {
@@ -122,8 +162,9 @@ export class Moderation {
         if (vote.knownGraph) groups.add(vote.linked);
       }
       const bridging = groups.size > 1 && trustedHelpful >= 3 && helpfulWeight >= 2 * totalWeight / 3;
+      const mine = this.ownRating(row.key, row.id);
       return { key: row.key, id: row.id, post: { key, id }, at: iso(row.ts), untrustedText: row.text,
-        helpful, unhelpful: votes.length - helpful, bridging };
+        helpful, unhelpful: votes.length - helpful, bridging, mine: mine?.active ? !!mine.helpful : null };
     });
     return { notes };
   }
