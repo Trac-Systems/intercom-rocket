@@ -104,3 +104,16 @@ export const EDIT_WINDOW = 15 * MIN;
 export const canEdit = (post, now = Date.now()) => !!post?.own && now - ms(post.at) < EDIT_WINDOW && post.kind !== 'repost';
 
 export const MAX_POST = 500;
+
+/** API error → one short line for a toast. A near-duplicate post (409 duplicate) is not a rate limit. */
+export function errText(e) {
+  if (!e) return '';
+  if (e.code === 'duplicate') return 'Too similar to a post you just made';
+  if (e.code === 'rate_limited') return 'Slow down: rate limit reached';
+  if (e.code === 'forbidden') return 'Not allowed by your settings';
+  if (e.code === 'unreachable') return 'Your node is not reachable';
+  return e.message || 'Something went wrong';
+}
+
+/** Who wrote a post, from its signed `authorKind`: 'agent', 'app', or null for the owner or an older client. */
+export const writtenBy = (p) => (p?.authorKind === 'app' ? 'app' : p?.authorKind === 'agent' || (p?.agent === true && p?.authorKind == null) ? 'agent' : null);

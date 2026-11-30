@@ -1,6 +1,6 @@
 // Timelines, thread, profile, bookmarks.
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
-import { Post, Composer, Notes, Rich, AgentBadge, Verified, isAgent, harnessesOf, nameOf } from './post.js';
+import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf } from './post.js';
 import { MuteListButton } from './groups.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
@@ -26,37 +26,16 @@ function useSeen(on) {
 
 /** A paged, virtualized post list for any feed_read scope. */
 export function Feed({ args, empty, label = 'Posts', top, exclude }) {
-  // For You is a ranked local 48-hour view: one ranked page, no time cursor. The node leaves posts marked seen out
-  // of the next page, so a change never replaces the list being read: it checks for unseen posts and offers them.
+  // For You is a ranked local 48-hour view: one ranked page, no time cursor.
   const ranked = args?.scope === 'for_you';
-  const { api } = useApp();
-  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => ranked || scrollY > 400);
+  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => scrollY > 400);
   const seen = useSeen(ranked);
-  const fresh = useRef([]);
-  const [hasFresh, setHasFresh] = useState(false);
-  useEffect(() => {
-    if (!ranked || !f.pending) return;
-    let alive = true;
-    api.tool('feed_read', { ...args, limit: 100 }).then((d) => {
-      if (!alive) return;
-      // New = newer than anything loaded (a ranked page of 100 also brings older posts that ranked lower before).
-      const have = new Set(f.rows.map(pkey));
-      const newest = f.rows.reduce((m, p) => Math.max(m, Date.parse(p.at) || 0), 0);
-      fresh.current = (d.posts || []).filter((p) => !have.has(pkey(p)) && Date.parse(p.at) > newest);
-      if (fresh.current.length) setHasFresh(true); else f.settle();
-    }, () => f.settle());
-    return () => { alive = false; };
-  }, [f.pending]);
-  const showNew = ranked ? hasFresh : f.pending;
-  const takeNew = () => {
-    if (ranked) { f.prepend(fresh.current); fresh.current = []; setHasFresh(false); } else f.flush();
-    scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  const takeNew = () => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); };
   const rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
-    ${showNew && html`<button class="newposts" onClick=${takeNew}><${Icon} n="up"/>New posts</button>`}
+    ${f.pending && html`<button class="newposts" onClick=${takeNew}><${Icon} n="up"/>New posts</button>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
     ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
@@ -68,7 +47,7 @@ export function Home() {
   const [tab, setTab] = useState(() => { try { return localStorage.getItem('rocket.tab') || 'for_you'; } catch { return 'for_you'; } });
   const pick = (t) => { setTab(t); try { localStorage.setItem('rocket.tab', t); } catch { /* */ } scrollTo(0, 0); };
   const empty = {
-    for_you: { title: 'You’re caught up', sub: 'Following and Latest show everything your node has.' },
+    for_you: { title: 'No recent posts', sub: 'For you ranks the last 48 hours.' },
     following: { title: 'No posts from people you follow', sub: 'Find accounts in Explore.' },
     latest: { title: 'No posts yet', sub: 'Posts your node sees appear here.' },
   }[tab];
@@ -136,6 +115,7 @@ export function Profile({ id }) {
   const p = pr.data?.profile;
   const [tab, setTab] = useState('posts');
   const [ask, setAsk] = useState(null);
+  const fb = useTool('peer_feedback', p && p.key !== me?.key ? { key: p.key, read: true } : null, ['profiles']);
   if (pr.loading) return html`<${Head} title="Profile" back/><${Loading}/>`;
   if (pr.error || !p) return html`<${Head} title="Profile" back/><${Empty} title="Account not found" sub="Your node has not seen this account yet."/>`;
   const mine = p.key === me?.key;
@@ -151,14 +131,15 @@ export function Profile({ id }) {
             <${Pop} label="More" cls="iconbtn bordered" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
               <button role="menuitem" onClick=${() => { close(false); flip('mute', !p.muted, 'unmute', p.muted ? 'Unmuted' : 'Muted'); }}><${Icon} n="mute"/>${p.muted ? 'Unmute' : 'Mute'}</button>
               <button role="menuitem" class="danger" onClick=${() => { close(false); p.blocked ? flip('block', false, 'unblock', 'Unblocked') : setAsk('block'); }}><${Icon} n="block"/>${p.blocked ? 'Unblock' : 'Block'}</button>
-              <button role="menuitem" class="danger" onClick=${() => { close(false); setAsk('report'); }}><${Icon} n="flag"/>Report account</button>
+              ${fb.data?.active ? html`<button role="menuitem" onClick=${() => { close(false); act(() => api.tool('peer_feedback', { key: p.key, remove: true }), 'Report withdrawn').then(fb.reload); }}><${Icon} n="flag"/>Withdraw report</button>`
+                : html`<button role="menuitem" class="danger" onClick=${() => { close(false); setAsk('report'); }}><${Icon} n="flag"/>Report account</button>`}
             </div>`}<//>
             <button class=${'btn ' + (p.following ? 'ghost following' : 'light')} aria-pressed=${!!p.following}
               onClick=${() => flip('follow', !p.following, 'unfollow', p.following ? 'Unfollowed' : 'Following')}>${p.following ? 'Following' : 'Follow'}</button>`}
         </div>
       </div>
       <div class="prof-id">
-        <h2>${nameOf(p)} ${p.verified && html`<${Verified}/>`} ${isAgent(p) && html`<${AgentBadge}/>`}</h2>
+        <h2>${nameOf(p)} ${p.verified && html`<${Verified}/>`}</h2>
         <div class="muted">${p.handle ? '@' + p.handle : ''} <button class="keychip mono" data-tip="Copy public key" onClick=${() => navigator.clipboard?.writeText(p.key)}>${shortKey(p.key)}</button>
           ${p.blocked && html`<span class="badge bad">Blocked</span>`}${p.muted && html`<span class="badge">Muted</span>`}</div>
       </div>
@@ -180,7 +161,7 @@ export function Profile({ id }) {
     ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
       onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}
     ${ask === 'report' && html`<${Confirm} title=${'Report ' + at(p.handle, p.key) + '?'} body="Signed and shared as a mute signal. People who trust you see less of this account." action="Report" danger
-      onYes=${() => act(() => api.tool('peer_feedback', { key: p.key }), 'Reported')} onClose=${() => setAsk(null)}/>`}`;
+      onYes=${() => act(() => api.tool('peer_feedback', { key: p.key }), 'Reported').then(fb.reload)} onClose=${() => setAsk(null)}/>`}`;
 }
 
 function Pinned({ r }) {

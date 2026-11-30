@@ -1,7 +1,7 @@
 // Notifications and direct messages.
 import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, act, go, enc, toast, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
-import { AgentBadge, isAgent, nameOf } from './post.js';
+import { nameOf } from './post.js';
 import { ago, at, stamp, ms } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
@@ -31,7 +31,7 @@ function Note({ n, mine }) {
     <span class="nk"><${Icon} n=${icon}/></span>
     <div class="nm-m">
       <div class="row gap-s">${people.slice(0, 6).map((x) => html`<${Avatar} key=${x.key} p=${x} size=${28}/>`)}${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
-      <div><b>${name(p)}</b>${people.length === 1 && isAgent(p) && html` <${AgentBadge}/>`}${others > 0 && html` and ${others === 1 ? html`<b>${name(people[1])}</b>` : others + ' others'}`}
+      <div><b>${name(p)}</b>${others > 0 && html` and ${others === 1 ? html`<b>${name(people[1])}</b>` : others + ' others'}`}
         <span> ${others > 0 ? VERB_MANY[n.kind] || verb : verb}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></div>
       ${showText && html`<div class="muted clamp2">${text}</div>`}
     </div></a>`;
@@ -74,7 +74,7 @@ function ConvRow({ c, active }) {
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
     ${others.length > 1 ? html`<span class="av-group"><${Avatar} p=${p} size=${28}/><${Avatar} p=${{ key: others[1], ...(profiles.get(others[1]) || {}) }} size=${28}/></span>` : html`<${Avatar} p=${p} size=${44}/>`}
-    <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b>${others.length === 1 && isAgent(p) && html`<${AgentBadge}/>`}<span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
+    <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b><span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
       <div class="muted sm clamp">${others.length > 1 ? others.length + 1 + ' people' : at(p.handle, p.key)}</div></div>
     ${c.unread > 0 && html`<span class="pill" aria-label=${c.unread + ' unread'}>${c.unread}</span>`}
   </a>`;

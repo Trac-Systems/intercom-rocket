@@ -3,9 +3,10 @@ import { h, render, createContext, Fragment } from '../vendor/preact.js';
 import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect } from '../vendor/hooks.js';
 import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
-import { hue, initials, ms } from './format.js';
+import { hue, initials, ms, errText } from './format.js';
 
 export const html = htm.bind(h);
+export { errText };
 export { h, render, Fragment, useState, useEffect, useRef, useCallback, useMemo, useContext, useLayoutEffect, createContext };
 
 /* ---------- app context ---------- */
@@ -47,7 +48,8 @@ export function useTool(op, args, areas = []) {
 }
 
 /**
- * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value.
+ * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value, or an object
+ * of cursor arguments (agent activity pages by `{before, beforeId}`).
  * Refresh keeps already loaded pages' length.
  */
 export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null) {
@@ -72,7 +74,8 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
     if (busy.current || s.done || s.loading || !s.rows.length) return;
     busy.current = true;
     const my = seq.current;
-    api.tool(op, { ...args, limit: LIMIT, before: cursor(s.rows[s.rows.length - 1]) }).then(
+    const c = cursor(s.rows[s.rows.length - 1]);
+    api.tool(op, { ...args, limit: LIMIT, ...(c !== null && typeof c === 'object' ? c : { before: c }) }).then(
       (data) => {
         busy.current = false;
         if (my !== seq.current) return;
@@ -91,13 +94,7 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
   const onChange = useCallback(() => { if (hold?.()) setPending(true); else first(); }, [first]);
   useAreas(areas, onChange);
   const flush = useCallback(() => { setPending(false); first(); }, [first]);
-  /** Put rows on top (ranked feeds merge a fresh page above what the reader already has). */
-  const prepend = useCallback((add) => { setPending(false); setSt((p) => {
-    const have = new Set(p.rows.map(rowKey));
-    return { ...p, rows: add.filter((x) => !have.has(rowKey(x))).concat(p.rows) };
-  }); }, []);
-  const settle = useCallback(() => setPending(false), []);
-  return { ...st, more, reload: first, pending, flush, prepend, settle };
+  return { ...st, more, reload: first, pending, flush };
 }
 
 const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));
@@ -311,13 +308,6 @@ export function Toasts() {
 /** Run an action; toast the API error message on failure. */
 export async function act(fn, ok) {
   try { const r = await fn(); if (ok) toast(ok); return r; } catch (e) { toast(errText(e)); return undefined; }
-}
-export function errText(e) {
-  if (!e) return '';
-  if (e.code === 'rate_limited') return 'Slow down: rate limit reached';
-  if (e.code === 'forbidden') return 'Not allowed by your settings';
-  if (e.code === 'unreachable') return 'Your node is not reachable';
-  return e.message || 'Something went wrong';
 }
 
 /* ---------- small pieces ---------- */

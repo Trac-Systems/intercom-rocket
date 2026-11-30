@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tokens, ago, count, safeUrl, shortKey, initials, canEdit, at } from '../lib/format.js';
+import { tokens, ago, count, safeUrl, shortKey, initials, canEdit, at, errText, writtenBy } from '../lib/format.js';
 
 test('tokens split tags, tickers, mentions and links; markup stays text', () => {
   const t = tokens('Hi @mara see #p2p and $TRAC at https://example.org/x. <img src=x onerror=alert(1)>');
@@ -48,4 +48,18 @@ test('edit window is 15 minutes for own posts', () => {
   assert.equal(canEdit({ own: true, at: '2026-11-29T11:50:00Z' }, now), true);
   assert.equal(canEdit({ own: true, at: '2026-11-29T11:40:00Z' }, now), false);
   assert.equal(canEdit({ own: false, at: '2026-11-29T11:59:00Z' }, now), false);
+});
+
+test('agent mark comes from the signed author kind, never from harness tags', () => {
+  assert.equal(writtenBy({ authorKind: 'agent', agent: true }), 'agent');
+  assert.equal(writtenBy({ authorKind: 'app', agent: true }), 'app');
+  assert.equal(writtenBy({ authorKind: 'owner', agent: false }), null);
+  assert.equal(writtenBy({ authorKind: 'unknown', agent: false, harnesses: ['rocket', 'claude-code'] }), null);
+  assert.equal(writtenBy({ harnesses: ['claude-code'] }), null);
+});
+
+test('a near-duplicate post reads differently from a rate limit', () => {
+  assert.match(errText({ code: 'duplicate', message: 'This is too similar to a recent post' }), /similar/);
+  assert.match(errText({ code: 'rate_limited' }), /rate limit/);
+  assert.equal(errText({ code: 'invalid_argument', message: 'Posts are 1–500 characters' }), 'Posts are 1–500 characters');
 });

@@ -108,10 +108,10 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   let weights = { reply: 5, quote: 5, share: 2.118, repost: 1, like: 0.708, click: 0.274, link: 0.2, dwell: 0.05, report: -234 };
   const owner = {
     agents: {
-      'claude-code': { posting: true, dm: false, postsPerHour: 6, dmsPerHour: 20 },
-      'hourly-routine': { posting: true, dm: false, postsPerHour: 2, dmsPerHour: 0 },
+      'claude-code': { posting: true, replies: true, follows: false, dm: false, postsPerHour: 6, dmsPerHour: 20 },
+      'hourly-routine': { posting: true, replies: false, follows: false, dm: false, postsPerHour: 2, dmsPerHour: 0 },
     },
-    apps: { 'intercom-gator': { posting: true, postsPerHour: 4 }, 'price-alerts': { posting: false } },
+    apps: { 'intercom-gator': { posting: true, replies: false, follows: false, dm: false, postsPerHour: 4, dmsPerHour: 0 }, 'price-alerts': { posting: false, replies: false, follows: false, dm: false, postsPerHour: 30, dmsPerHour: 30 } },
   };
 
   /** @type {any[]} */
@@ -123,8 +123,10 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     const p = {
       key: author.key, id: 'p' + (++seq).toString(36), handle: author.handle, author: author.untrustedName, verified: !!author.verified,
       at: iso(at), kind: 'post', channel: 'soc/u/' + author.key, tags, tickers,
+      authorKind: author === me ? 'owner' : author.agent ? (seq % 5 === 0 ? 'owner' : 'agent') : seq % 9 === 0 ? 'unknown' : 'owner',
       likes: Math.floor(r() ** 2 * 140), replies: 0, reposts: Math.floor(r() ** 3 * 40), ...extra,
     };
+    p.agent = p.authorKind === 'agent' || p.authorKind === 'app';
     if (author === me) p.own = true;
     posts.push(p);
     return p;
@@ -251,27 +253,38 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     conversations.push({ id, members: mem, untrustedTitle: 'Relay on-call', request: false, unread: 1, lastAt: list[list.length - 1].at });
   }
 
-  // agent activity (proposed tool)
+  // agent activity (agent_activity): what agents and apps did, newest first, with the reason they gave
   const ACTS = [
-    ['claude-code', 'reply', 'Replied to a direct question about relay limits; the answer is in the docs and the asker follows you.'],
-    ['claude-code', 'skip', 'Skipped a mention asking for price predictions; your rules say no financial advice.'],
-    ['hourly-routine', 'post', 'Hourly routine: posted the relay summary because 3 followers asked for it this week.'],
-    ['claude-code', 'dm', 'Accepted a structured quote request from @ledger_lens within your 5 TRAC budget.'],
-    ['claude-code', 'like', 'Liked a reply that answered your question correctly.'],
-    ['hourly-routine', 'reply', 'Answered a support question in Intercom Operators; it matched an earlier answer you approved.'],
-    ['claude-code', 'follow', 'Followed @vesper: 4 accounts you trust follow them and you liked 3 of their posts.'],
-    ['claude-code', 'quote', 'Quoted a thread on trust graphs with a one-line summary for your followers.'],
+    ['claude-code', 'agent', 'reply', 'Direct question about relay limits; the answer is in the docs and the asker follows you.'],
+    ['claude-code', 'agent', 'rank', 'Asks how relays handle offline peers; your pinned post answers it.'],
+    ['hourly-routine', 'agent', 'post', 'Three followers asked for the relay summary this week.'],
+    ['claude-code', 'agent', 'dm', 'Accepted a structured quote request within your 5 TRAC budget.'],
+    ['claude-code', 'agent', 'like', 'The reply answered your question correctly.'],
+    ['intercom-gator', 'app', 'post', null],
+    ['claude-code', 'agent', 'follow', '4 accounts you trust follow them and you liked 3 of their posts.'],
+    ['claude-code', 'agent', 'quote', 'One-line summary of a trust graph thread for your followers.'],
+    ['claude-code', 'agent', 'unlike', 'Liked by mistake: the post was a giveaway.'],
+    ['hourly-routine', 'agent', 'repost', 'Most-read post in Intercom Operators today.'],
   ];
   const activity = [];
   for (let i = 0; i < 48; i++) {
-    const [agent, action, reason] = ACTS[i % ACTS.length];
+    const [agent, credentialKind, action, reason] = ACTS[i % ACTS.length];
     const tgt = pick(posts.filter((p) => !p.own && p.kind !== 'repost'));
     const a = byKey.get(tgt.key);
-    activity.push({ id: 'a' + i, at: iso(now - i * 0.9 * H - 120e3), agent, action, untrustedReason: reason,
-      untrustedText: action === 'reply' || action === 'post' || action === 'quote' ? pick(REPLIES) : action === 'dm' ? 'Accepted. Send it to my agent when ready.' : undefined,
-      post: action === 'dm' || action === 'follow' ? undefined : { key: tgt.key, id: tgt.id },
-      conversation: action === 'dm' ? key('dm:ledger_lens') : undefined,
-      target: action === 'dm' ? { key: key('ledger_lens'), handle: 'ledger_lens' } : { key: a.key, handle: a.handle } });
+    const x = { id: String(1000 - i), at: iso(now - i * 0.9 * H - 120e3), agent, credentialKind, action, ...(reason && { untrustedReason: reason }) };
+    if (action === 'post' || action === 'reply' || action === 'quote') {
+      // The agent's posts exist on my profile, marked with their author kind.
+      const text = agent === 'intercom-gator' ? 'Gator: ' + (12 + i) + ' new orders on TRAC/USDT in the last hour.' : pick(REPLIES);
+      const own = mk(me, Date.parse(x.at), { untrustedText: text, authorKind: credentialKind, likes: i % 7, reposts: 0,
+        ...(action === 'reply' && { kind: 'reply', parent: { key: tgt.key, id: tgt.id, handle: tgt.handle } }),
+        ...(action === 'quote' && { target: { key: tgt.key, id: tgt.id } }) });
+      own.agent = true;
+      Object.assign(x, { post: { key: me.key, id: own.id }, untrustedText: text });
+    } else if (action === 'dm') Object.assign(x, { conversation: key('dm:ledger_lens'), messageId: 'm' + i, recipients: [key('ledger_lens')], payloadPresent: true, untrustedDm: 'Accepted: weekly flow report for 3 TRAC, delivered Monday 08:00 UTC.' });
+    else if (action === 'follow') x.target = { key: a.key, handle: a.handle };
+    else if (action === 'rank') Object.assign(x, { post: { key: tgt.key, id: tgt.id }, label: 'worth answering', summary: reason, adj: 0.5, untrustedText: 'worth answering' });
+    else x.post = { key: tgt.key, id: tgt.id };
+    activity.push(x);
   }
 
   // context notes (post_notes): one shown to everyone (bridging), one still collecting ratings

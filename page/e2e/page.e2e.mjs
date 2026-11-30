@@ -52,6 +52,14 @@ test('compose posts and the timeline updates live', async () => {
   await pg.locator('dialog[open] button.primary').click();
   await pg.waitForSelector('dialog[open]', { state: 'detached' });
   await pg.waitForFunction(() => document.querySelector('.post .txt')?.textContent.includes('Hello from the e2e test'));
+  // The same text again is a near-duplicate (409 duplicate), not a rate limit; the draft stays.
+  await pg.keyboard.press('n');
+  await pg.locator('dialog[open] textarea').fill('Hello from the e2e test #rocket');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Too similar to a post you just made');
+  assert.equal(await pg.locator('dialog[open] textarea').inputValue(), 'Hello from the e2e test #rocket');
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
   const own = pg.locator('.post').first();
   await own.locator('[aria-label="More"]').click();
   assert.equal(await pg.getByRole('menuitem', { name: 'Edit' }).count(), 1);
@@ -68,6 +76,23 @@ test('like, bookmark and why-this-post', async () => {
   const before = Number((await like.textContent()).trim() || 0);
   await like.click();
   await pg.waitForFunction(([j, n]) => Number(document.querySelectorAll('.post')[j].querySelector('.act.lk').textContent.trim()) === n + 1, [i, before]);
+  const liked = env.server.world.liked.size;
+  // Unlike sends `unlike` and the count goes back.
+  await like.click();
+  await pg.waitForFunction(([j, n]) => Number(document.querySelectorAll('.post')[j].querySelector('.act.lk').textContent.trim()) === n
+    && document.querySelectorAll('.post')[j].querySelector('.act.lk').getAttribute('aria-pressed') === 'false', [i, before]);
+  await pg.waitForFunction(() => document.querySelector('.toast.on') || true);
+  assert.equal(env.server.world.liked.size, liked - 1);
+  // Repost, then undo it from the same menu.
+  const reposts = env.server.world.reposted.size;
+  await p.locator('.act.rp').click();
+  await pg.getByRole('menuitem', { name: 'Repost' }).click();
+  await pg.waitForFunction((j) => document.querySelectorAll('.post')[j].querySelector('.act.rp').classList.contains('on'), i);
+  assert.equal(env.server.world.reposted.size, reposts + 1);
+  await p.locator('.act.rp').click();
+  await pg.getByRole('menuitem', { name: 'Undo repost' }).click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Repost removed');
+  assert.equal(env.server.world.reposted.size, reposts);
   const was = await p.locator('.act.bm').getAttribute('aria-pressed');
   await p.locator('.act.bm').click();
   assert.equal(await p.locator('.act.bm').getAttribute('aria-pressed'), was === 'true' ? 'false' : 'true');
@@ -116,6 +141,11 @@ test('settings change owner controls, muted words and ranking', async () => {
   await sw.click();
   await pg.waitForFunction(() => document.querySelector('[aria-label="claude-code Messages"]').getAttribute('aria-checked') === 'true');
   assert.equal(env.server.world.owner.agents['claude-code'].dm, true);
+  // Replies and follows have their own switches, for agents and apps.
+  await pg.getByRole('switch', { name: 'claude-code Follows' }).click();
+  await pg.waitForFunction(() => document.querySelector('[aria-label="claude-code Follows"]').getAttribute('aria-checked') === 'true');
+  assert.equal(env.server.world.owner.agents['claude-code'].follows, true);
+  assert.equal(await pg.getByRole('switch', { name: 'intercom-gator Replies' }).count(), 1);
   await go(pg, 'settings/feed');
   await pg.fill('#mw', 'moon');
   await pg.getByRole('button', { name: 'Mute', exact: true }).click();
@@ -193,6 +223,14 @@ test('context notes: shown on the card, rated and added in the thread', async ()
   await second.getByRole('button', { name: /Yes/ }).click();
   await pg.waitForFunction(() => document.querySelector('.notes .cxn:not(.shown) .chipbtn[aria-pressed="true"]'));
   assert.equal(w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful, before + 1);
+  // The rating comes back from the node after a reload (Note.mine), and a second click withdraws it.
+  await pg.reload(); await pg.waitForSelector('.notes .cxn');
+  await pg.waitForFunction(() => document.querySelector('.notes .cxn:not(.shown) .chipbtn[aria-pressed="true"]'));
+  await second.getByRole('button', { name: /Yes/ }).click();
+  await pg.waitForFunction(() => !document.querySelector('.notes .cxn:not(.shown) .chipbtn[aria-pressed="true"]'));
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Rating withdrawn');
+  assert.equal(w.notes.get(k).find((n) => /source/.test(n.untrustedText)).helpful, before);
+  assert.equal(w.rated.has(w.notes.get(k).find((n) => /source/.test(n.untrustedText)).id), false);
   await pg.getByRole('button', { name: 'Add note' }).click();
   await pg.fill('#note-ta', 'Volume source: example.org/venue-report');
   await pg.locator('dialog[open] button.primary').click();
@@ -215,6 +253,22 @@ test('reports are signed; mute lists can be made and subscribed; trust seeds cha
   const [, , key, id] = href.split('/');
   assert.ok(w.feedback.some((f) => f.key === key && f.id === decodeURIComponent(id)));
   assert.ok(w.signals.some((s) => s.action === 'report' && s.key === key));
+  // `reported` comes from the node: after a reload the menu offers to withdraw.
+  await pg.reload(); await pg.waitForSelector('.post');
+  const again = pg.locator('.post').filter({ has: pg.locator(`a.tm[href="${href}"]`) });
+  await again.getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Withdraw report' }).click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Report withdrawn');
+  assert.ok(!w.feedback.some((f) => f.key === key && f.id === decodeURIComponent(id)));
+  // Report account → Withdraw report (peer_feedback read).
+  await pg.locator('.prof-top').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Report account' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Reported');
+  await pg.locator('.prof-top').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Withdraw report' }).click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Report withdrawn');
+  assert.ok(!w.feedback.some((f) => f.key === key && !f.id));
   // Someone else's mute list: subscribed from the start, unsubscribe and subscribe again from their profile.
   await go(pg, 'p/@noor');
   await pg.getByRole('tab', { name: 'Lists' }).click(); await settle(pg);
@@ -260,23 +314,51 @@ test('a community feed opens after joining', async () => {
   await pg.context().close();
 });
 
-test('For You keeps the posts being read after they are marked seen; new ones come through the pill', async () => {
+test('For You: impressions change nothing on screen; a new post refreshes the top', async () => {
   const w = env.server.world;
   const pg = await page();
   await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg);
   const first = await pg.locator('.post a.tm').first().getAttribute('href');
-  await pg.waitForTimeout(2200); // feed_seen fires after 1.5 s and the node emits a feed change
+  await pg.waitForTimeout(2200); // feed_seen fires after 1.5 s; the node emits no change for it
   assert.ok(w.seen?.size > 0);
   assert.equal(await pg.locator('.post a.tm').first().getAttribute('href'), first);
-  assert.equal(await pg.locator('.newposts').count(), 0);
   const a = w.accounts.find((x) => x.handle === 'priya');
   w.now = Date.now();
   const p = w.mk(a, Date.now(), { untrustedText: 'Fresh for the ranked feed' }); p.likes = 400;
   env.server.change('feed');
-  await pg.waitForSelector('.newposts');
-  await pg.click('.newposts');
   await pg.waitForFunction(() => document.querySelector('.post .txt')?.textContent.includes('Fresh for the ranked feed'));
-  assert.ok(await pg.locator(`.post a.tm[href="${first}"]`).count() === 1);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('Agent mark follows the signed author kind', async () => {
+  const w = env.server.world;
+  const pg = await page({ route: 'p/@relay_scout' });
+  await pg.waitForSelector('.post');
+  const marks = await pg.evaluate(() => [...document.querySelectorAll('.post')].map((x) => [x.querySelector('a.tm')?.getAttribute('href'), !!x.querySelector('.ph .badge.agent')]));
+  const want = (href) => { const [, , k, id] = href.split('/'); const post = w.posts.find((x) => x.key === k && x.id === decodeURIComponent(id)); return post.authorKind === 'agent' || post.authorKind === 'app'; };
+  assert.ok(marks.length > 2);
+  for (const [href, on] of marks) if (href) assert.equal(on, want(href), href);
+  assert.ok(marks.some(([, on]) => on) && marks.some(([, on]) => !on));
+  // No account-level badge from harness tags.
+  assert.equal(await pg.locator('.prof-id .badge.agent').count(), 0);
+  await pg.context().close();
+});
+
+test('agent activity pages, filters and shows message text on request', async () => {
+  const w = env.server.world;
+  const pg = await page({ route: 'agent' });
+  await pg.waitForSelector('.activity');
+  assert.match(await pg.textContent('.activity'), /Replied/);
+  await pg.evaluate(() => scrollTo(0, document.body.scrollHeight)); await settle(pg);
+  await pg.evaluate(() => scrollTo(0, document.body.scrollHeight)); await settle(pg);
+  await pg.waitForFunction((n) => Number(document.querySelector('.vlist .vrow')?.getAttribute('aria-setsize')) === n, w.activity.length);
+  await pg.getByRole('tab', { name: 'Ranking' }).click(); await settle(pg);
+  assert.match(await pg.textContent('.activity'), /Ranked[\s\S]*worth answering[\s\S]*\+0\.50/);
+  await pg.getByRole('tab', { name: 'Messages' }).click(); await settle(pg);
+  assert.doesNotMatch(await pg.textContent('main'), /weekly flow report for 3 TRAC/);
+  await pg.getByRole('switch', { name: 'Show message text' }).click(); await settle(pg);
+  await pg.waitForFunction(() => document.querySelector('main').textContent.includes('weekly flow report for 3 TRAC'));
   assert.deepEqual(pg.errors, []);
   await pg.context().close();
 });

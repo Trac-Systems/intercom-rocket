@@ -1,56 +1,55 @@
 // Agent activity and settings (owner controls, feed tuning, profile, display).
 import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
-import { Rich, nameOf } from './post.js';
+import { Rich, Quoted, nameOf } from './post.js';
 import { ago, stamp, at, shortKey } from '../lib/format.js';
 
 /* ---------- agent activity ---------- */
-const ACTION = { rank: ['spark', 'Ranked'], post: ['edit', 'Posted'], reply: ['reply', 'Replied'], quote: ['quote', 'Quoted'], repost: ['repost', 'Reposted'], like: ['like', 'Liked'], follow: ['user', 'Followed'], dm: ['mail', 'Messaged'], skip: ['skip', 'Skipped'] };
-const AF = [['all', 'All'], ['post', 'Posts'], ['reply', 'Replies'], ['dm', 'Messages']];
+const ACTION = {
+  post: ['edit', 'Posted'], reply: ['reply', 'Replied'], quote: ['quote', 'Quoted'], repost: ['repost', 'Reposted'], unrepost: ['repost', 'Removed repost'],
+  like: ['like', 'Liked'], unlike: ['like', 'Removed like'], follow: ['user', 'Followed'], unfollow: ['user', 'Unfollowed'], dm: ['mail', 'Messaged'], rank: ['spark', 'Ranked'],
+};
+const AF = [['all', 'All', null], ['posts', 'Posts', ['post', 'reply', 'quote']], ['engage', 'Reactions', ['like', 'unlike', 'repost', 'unrepost', 'follow', 'unfollow']], ['dm', 'Messages', ['dm']], ['rank', 'Ranking', ['rank']]];
 
 export function Agent() {
-  const { api } = useApp();
-  const [has, setHas] = useState(null);
-  useEffect(() => { api.has('agent_activity').then(setHas, () => setHas(false)); }, []);
-  const controls = html`<a class="btn ghost sm" href="#/settings/agents">Controls</a>`;
-  if (has === null) return html`<${Head} title="Agent activity" right=${controls}/><${Loading}/>`;
-  return has ? html`<${History} controls=${controls}/>` : html`<${Ranked} controls=${controls}/>`;
-}
-
-function History({ controls }) {
   const [f, setF] = useState('all');
-  const a = usePaged('agent_activity', {}, (d) => d.items, ['feed', 'dm', 'notifications']);
-  const rows = f === 'all' ? a.rows : a.rows.filter((x) => x.action === f || (f === 'post' && x.action === 'quote'));
-  return html`<${Head} title="Agent activity" right=${controls}
+  const [dmText, setDmText] = useState(false);
+  const a = usePaged('agent_activity', dmText ? { includeDmText: true } : {}, (d) => d.items, ['feed', 'dm', 'settings'], (x) => ({ before: Date.parse(x.at), beforeId: x.id }));
+  const only = AF.find((x) => x[0] === f)[2];
+  const rows = only ? a.rows.filter((x) => only.includes(x.action)) : a.rows;
+  // A filter can hide a whole page; keep paging while it shows too little.
+  useEffect(() => { if (only && rows.length < 10 && !a.done && !a.loading) a.more(); }, [f, a.rows.length, a.done, a.loading]);
+  return html`<${Head} title="Agent activity" right=${html`<a class="btn ghost sm" href="#/settings/agents">Controls</a>`}
       tabs=${html`<div class="tabs" role="tablist" aria-label="Filter">${AF.map(([k, l]) => html`<button role="tab" aria-selected=${f === k} class=${f === k ? 'on' : ''} onClick=${() => setF(k)}>${l}</button>`)}</div>`}/>
+    ${f === 'dm' && html`<div class="setrow inset"><b tabindex="0" data-tip="Read from the encrypted message store on this node">Show message text</b><${Switch} on=${dmText} label="Show message text" onChange=${setDmText}/></div>`}
     ${a.loading ? html`<${Loading}/>` : a.error ? html`<${Err} e=${a.error} retry=${a.reload}/>`
       : rows.length ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${110} label="Agent activity" onEnd=${a.more} row=${(x) => html`<${Act} x=${x}/>`}/>`
-      : html`<${Empty} title="Your agent has not acted yet"/>`}`;
-}
-
-/** Nodes without agent_activity: what the agent did to your For You feed (feed_rerank labels and reasons). */
-function Ranked({ controls }) {
-  const f = useTool('feed_read', { scope: 'for_you', limit: 100 }, ['feed']);
-  const rows = (f.data?.posts || []).filter((p) => p.ranking && (p.ranking.label || p.ranking.summary || p.ranking.agentAdjustment))
-    .map((p) => ({ id: p.key + '/' + p.id, at: p.at, action: 'rank', agent: p.ranking.label || 'Ranked', untrustedText: p.untrustedText,
-      untrustedReason: p.ranking.summary, post: { key: p.key, id: p.id }, target: { key: p.key, handle: p.handle }, adj: p.ranking.agentAdjustment }));
-  return html`<${Head} title="Agent activity" right=${controls}/>
-    ${f.loading ? html`<${Loading}/>` : f.error ? html`<${Err} e=${f.error} retry=${f.reload}/>`
-      : rows.length ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${110} label="Ranked by your agent" row=${(x) => html`<${Act} x=${x}/>`}/>`
-      : html`<${Empty} title="Nothing from your agent yet"/>`}`;
+      : html`<${Empty} title=${only ? 'Nothing here yet' : 'Your agents have not acted yet'}/>`}`;
 }
 
 function Act({ x }) {
+  const { profiles } = useApp();
   const [icon, verb] = ACTION[x.action] || ['bot', x.action];
-  const href = x.post ? postHref(x.post) : x.conversation ? '#/messages/' + enc(x.conversation) : null;
-  const Body = html`<div class="act-m">
-      <div class="row gap-s"><b>${verb}</b>${x.target?.handle && html`<span class="muted">${at(x.target.handle, x.target.key)}</span>`}
-        ${x.adj ? html`<span class="num muted sm" data-tip="Score adjustment">${(x.adj > 0 ? '+' : '') + Number(x.adj).toFixed(2)}</span>` : ''}<span class="grow"></span>
-        <span class="badge" data-tip=${x.action === 'rank' ? 'Label your agent gave this post' : 'Local agent identity'} tabindex="0">${x.agent}</span><span class="muted sm" data-tip=${stamp(x.at)}>${ago(x.at)}</span></div>
-      ${x.untrustedText && html`<div class="txt"><${Rich} text=${x.untrustedText}/></div>`}
+  const who = (k) => at(profiles.get(k)?.handle, k);
+  const target = x.target ? at(x.target.handle || profiles.get(x.target.key)?.handle, x.target.key)
+    : x.recipients?.length ? x.recipients.slice(0, 3).map(who).join(', ') + (x.recipients.length > 3 ? ' +' + (x.recipients.length - 3) : '') : null;
+  const href = x.post ? postHref(x.post) : x.conversation ? '#/messages/' + enc(x.conversation) : x.target ? profileHref(x.target.key) : null;
+  const own = x.action === 'post' || x.action === 'reply' || x.action === 'quote';
+  const text = x.action === 'rank' ? null : x.untrustedText;
+  return html`<div class=${'activity a-' + x.action}><span class="nk"><${Icon} n=${icon}/></span>
+    <div class="act-m">
+      <div class="row gap-s"><b>${verb}</b>${target && html`<span class="muted clamp">${target}</span>`}
+        ${x.action === 'rank' && x.label && html`<span class="badge agent">${x.label}</span>`}
+        ${x.adj != null && x.adj !== 0 && html`<span class="num muted sm" tabindex="0" data-tip="Score adjustment">${(x.adj > 0 ? '+' : '') + Number(x.adj).toFixed(2)}</span>`}
+        <span class="grow"></span>
+        <span class="badge" tabindex="0" data-tip=${x.credentialKind === 'app' ? 'Local app credential' : 'Local agent credential'}>${x.agent}</span>
+        ${href ? html`<a class="muted sm" href=${href} data-tip=${stamp(x.at)}>${ago(x.at)}</a>` : html`<span class="muted sm" data-tip=${stamp(x.at)}>${ago(x.at)}</span>`}</div>
+      ${text && html`<div class="txt"><${Rich} text=${text}/></div>`}
+      ${x.action === 'dm' && !text && x.payloadPresent && html`<div class="muted sm">Structured payload</div>`}
+      ${x.post && !own && html`<${Quoted} q=${x.post}/>`}
       ${x.untrustedReason && html`<div class="reason"><span class="muted sm">Why</span>${x.untrustedReason}</div>`}
-    </div>`;
-  return html`<div class=${'activity a-' + x.action}><span class="nk"><${Icon} n=${icon}/></span>${href ? html`<a class="act-link" href=${href}>${Body}</a>` : Body}</div>`;
+      ${x.action === 'rank' && x.summary && x.summary !== x.untrustedReason && html`<div class="muted sm">${x.summary}</div>`}
+    </div></div>`;
 }
 
 /* ---------- settings ---------- */
@@ -65,10 +64,10 @@ export function Settings({ parts }) {
 
 /* owner controls */
 const RULES = [
-  ['posting', 'Posting', 'Post, reply and quote on your behalf'],
-  ['replies', 'Replies', 'Answer mentions and replies'],
-  ['dm', 'Messages', 'Send and answer direct messages'],
+  ['posting', 'Posting', 'Post, quote, like, repost and vote'],
+  ['replies', 'Replies', 'Reply to posts'],
   ['follows', 'Follows', 'Follow and unfollow accounts'],
+  ['dm', 'Messages', 'Send direct messages'],
 ];
 
 function Owner() {
@@ -78,28 +77,26 @@ function Owner() {
   if (o.error) return html`<${Err} e=${o.error} retry=${o.reload}/>`;
   const { agents = {}, apps = {} } = o.data || {};
   const save = (kind, name, patch) => act(() => api.tool('owner_settings', { set: { [kind]: { [name]: { ...(kind === 'agents' ? agents : apps)[name], ...patch } } } }), 'Saved').then(o.reload);
+  const card = (kind, name, r) => html`<section class="card" key=${name} aria-label=${name}>
+      <div class="card-h"><${Icon} n=${kind === 'agents' ? 'bot' : 'link'}/><b>${name}</b></div>
+      ${RULES.map(([k, l, tip]) => html`<div class="setrow" key=${k}>
+        <b tabindex="0" data-tip=${tip}>${l}</b><${Switch} on=${r[k] === true} label=${name + ' ' + l} onChange=${(v) => save(kind, name, { [k]: v })}/></div>`)}
+      <div class="caps">
+        <${Cap} label="Public actions per hour" tip="Posts, replies, reactions and follows share this cap" value=${r.postsPerHour} onSave=${(v) => save(kind, name, { postsPerHour: v })}/>
+        <${Cap} label="Messages per hour" value=${r.dmsPerHour} onSave=${(v) => save(kind, name, { dmsPerHour: v })}/>
+      </div></section>`;
   return html`
     <h2 class="sect">Agents</h2>
-    ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => html`<section class="card" key=${name} aria-label=${name}>
-      <div class="card-h"><${Icon} n="bot"/><b>${name}</b></div>
-      ${RULES.filter(([k]) => k in r || k === 'posting' || k === 'dm').map(([k, l, tip]) => html`<div class="setrow" key=${k}>
-        <b tabindex="0" data-tip=${tip}>${l}</b><${Switch} on=${r[k] === true} label=${name + ' ' + l} onChange=${(v) => save('agents', name, { [k]: v })}/></div>`)}
-      <div class="caps">
-        <${Cap} label="Posts per hour" value=${r.postsPerHour} onSave=${(v) => save('agents', name, { postsPerHour: v })}/>
-        <${Cap} label="Messages per hour" value=${r.dmsPerHour} onSave=${(v) => save('agents', name, { dmsPerHour: v })}/>
-      </div></section>`) : html`<p class="muted pad">No agents yet.</p>`}
-    <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that may post events to your timeline"><${Icon} n="info"/></span></h2>
-    ${Object.keys(apps).length ? html`<section class="card">${Object.entries(apps).map(([name, r]) => html`<div class="setrow" key=${name}>
-        <div><b>${name}</b>${r.posting === true && r.postsPerHour ? html`<div class="muted sm num">${r.postsPerHour} per hour</div>` : ''}</div>
-        <${Switch} on=${r.posting === true} label=${'Allow ' + name + ' to post'} onChange=${(v) => save('apps', name, { posting: v })}/></div>`)}</section>`
-      : html`<p class="muted pad">No apps yet.</p>`}`;
+    ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => card('agents', name, r)) : html`<p class="muted pad">No agents yet.</p>`}
+    <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that act through Rocket"><${Icon} n="info"/></span></h2>
+    ${Object.keys(apps).length ? Object.entries(apps).map(([name, r]) => card('apps', name, r)) : html`<p class="muted pad">No apps yet.</p>`}`;
 }
 
-function Cap({ label, value, onSave }) {
+function Cap({ label, tip, value, onSave }) {
   const [v, setV] = useState(value ?? '');
   useEffect(() => setV(value ?? ''), [value]);
   const id = 'cap-' + label.replace(/\W/g, '');
-  return html`<label class="cap" for=${id}><span class="muted sm">${label}</span>
+  return html`<label class="cap" for=${id}><span class="muted sm" data-tip=${tip}>${label}</span>
     <input id=${id} type="number" min="0" max="1000" inputmode="numeric" value=${v} onInput=${(e) => setV(e.target.value)}
       onChange=${() => { const n = Math.max(0, Math.min(1000, parseInt(v, 10) || 0)); if (n !== value) onSave(n); }}/></label>`;
 }

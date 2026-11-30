@@ -25,12 +25,21 @@ export function makeTools(w, change) {
   const prof = (k) => {
     const a = w.byKey.get(k);
     if (!a) return { key: k, unknown: true };
-    const { agent, ...p } = a; // `agent` is fixture-internal; the API marks agents via harnesses
+    const { agent, ...p } = a; // `agent` is fixture-internal; posts carry their own `authorKind`
     return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k) };
   };
   const listMuted = (k) => w.muteSubs.some((s) => w.lists.find((l) => l.key === s.key && l.id === s.id)?.members.includes(k));
   const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !listMuted(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
-  const deco = (p) => ({ ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.id) });
+  // Viewer state as in src/rocket.js viewPost (community posts have no notes or reports).
+  const deco = (p) => {
+    const pub = !p.community;
+    const notes = pub ? w.notes.get(p.key + '/' + p.id) || [] : [];
+    const mine = notes.find((n) => n.key === w.me.key);
+    return { ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.kind === 'repost' ? p.target?.id : p.id),
+      myVote: p.poll?.myVote ?? null, reported: pub && w.feedback.some((f) => f.key === p.key && f.id === p.id),
+      myNote: mine ? { key: mine.key, id: mine.id } : null,
+      myRating: notes.filter((n) => w.rated?.has(n.id)).map((n) => ({ key: n.key, id: n.id, helpful: w.rated.get(n.id) })) };
+  };
   const byTime = (a, b) => ms(b.at) - ms(a.at);
   const find = (k, id) => w.posts.find((p) => p.key === k && p.id === id);
   // Same Score shape as src/ranking.js (values are illustrative).
@@ -56,6 +65,14 @@ export function makeTools(w, change) {
       freshness: +freshness.toFixed(2), socialProofFactor, moderation: { reports: w.feedback.filter((f) => f.key === p.key && f.id === p.id).length ? 1 : 0, mutes: 0 }, eligible: true, ...rerank };
   }
 
+  function react(a, set, field, flag) {
+    const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found');
+    if (set.has(t.id) === !a.remove) return { sent: false, [flag]: !a.remove };
+    if (a.remove) { set.delete(t.id); t[field] = Math.max(0, t[field] - 1); } else { set.add(t.id); t[field]++; }
+    change('feed');
+    return { sent: true, [flag]: !a.remove };
+  }
+
   const T = {
     feed_read(a) {
       const scope = a.scope || 'following';
@@ -72,8 +89,9 @@ export function makeTools(w, change) {
       if (scope === 'directory') return { notice: '', accounts: w.accounts.map((x) => prof(x.key)) };
       if (scope === 'for_you') {
         const seen = new Map();
-        const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key && !w.seen?.has(p.key + '/' + p.id)).sort(byTime);
-        const ranked = cand.map((p, i) => ({ ...p, ranking: score(p, i, seen) })).sort((x, y) => y.ranking.score - x.ranking.score);
+        const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key).sort(byTime);
+        const was = (p) => (w.seen?.has(p.key + '/' + p.id) ? 1 : 0);
+        const ranked = cand.map((p, i) => ({ ...p, ranking: score(p, i, seen) })).sort((x, y) => was(x) - was(y) || y.ranking.score - x.ranking.score);
         return { notice: '', posts: ranked.slice(0, lim(a)).map(deco) };
       }
       if (scope === 'following') rows = rows.filter((p) => (w.following.has(p.key) || p.key === w.me.key) && p.kind !== 'reply');
@@ -87,6 +105,8 @@ export function makeTools(w, change) {
     },
     feed_post(a) {
       if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
+      const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      if (w.posts.some((p) => p.own && !p.deleted && Date.now() - ms(p.at) < 3600e3 && norm(p.untrustedText) === norm(a.text))) throw E(409, 'duplicate', 'This is too similar to a recent post');
       const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community }) };
       if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.target = { key: t.key, id: t.id }; } }
       if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
@@ -101,8 +121,10 @@ export function makeTools(w, change) {
       t.replies++; change('feed');
       return { sent: true, post: { key: p.key, id: p.id } };
     },
-    like(a) { const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found'); if (!w.liked.has(t.id)) { w.liked.add(t.id); t.likes++; } change('feed'); return { sent: true }; },
-    repost(a) { const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found'); if (!w.reposted.has(t.id)) { w.reposted.add(t.id); t.reposts++; } change('feed'); return { sent: true }; },
+    like(a) { return react(a, w.liked, 'likes', 'liked'); },
+    repost(a) { return react(a, w.reposted, 'reposts', 'reposted'); },
+    unlike(a) { return react({ ...a, remove: true }, w.liked, 'likes', 'liked'); },
+    unrepost(a) { return react({ ...a, remove: true }, w.reposted, 'reposts', 'reposted'); },
     post_edit(a) {
       const t = find(a.key, a.id); if (!t || !t.own) throw E(403, 'forbidden', 'Only your own posts');
       if (Date.now() - ms(t.at) > 15 * 60e3) throw E(409, 'conflict', 'The 15-minute edit window has passed');
@@ -113,8 +135,8 @@ export function makeTools(w, change) {
     post_pin(a) { w.me.pinned = a.remove ? null : { key: w.me.key, id: a.id }; change('profiles'); return { pinned: w.me.pinned }; },
     poll_vote(a) { const t = find(a.key, a.id); if (!t?.poll) throw E(404, 'not_found', 'Poll not found'); const o = t.poll.options.find((x) => x.id === a.option); if (!o) throw E(400, 'invalid_argument', 'Unknown option'); if (t.poll.myVote == null) { o.votes++; t.poll.myVote = o.id; } change('feed'); return { sent: true }; },
     why_post(a) { const r = T.feed_read({ scope: 'for_you', limit: 100 }).posts.find((p) => p.key === a.key && p.id === a.id); if (!r) throw E(404, 'not_found', 'Not in your For You view'); return { ranking: r.ranking }; },
-    // Like src/ranking.js: For You leaves out what this caller has seen, and marking emits a feed change.
-    feed_seen(a) { const seen = (w.seen ||= new Set()); let n = 0; for (const p of a.posts || []) if (!seen.has(p.key + '/' + p.id)) { seen.add(p.key + '/' + p.id); n++; } if (n) change('feed'); return { marked: n }; },
+    // Like src/ranking.js: For You prefers unseen posts and falls back to seen ones; marking emits no change.
+    feed_seen(a) { const seen = (w.seen ||= new Set()); let n = 0; for (const p of a.posts || []) if (!seen.has(p.key + '/' + p.id)) { seen.add(p.key + '/' + p.id); n++; } return { marked: n }; },
     feed_signal(a) { (w.signals ||= []).push(a); return { recorded: true }; },
     feed_rerank(a) { return { saved: (a.posts || []).length }; },
     ranking_settings(a) {
@@ -203,9 +225,12 @@ export function makeTools(w, change) {
     peer_feedback(a) {
       if (a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose a different account');
       if (a.id && !a.remove && !find(a.key, a.id)) throw E(404, 'not_found', 'Unknown public post');
-      w.feedback = w.feedback.filter((f) => !(f.key === a.key && (f.id || '') === (a.id || '')));
+      const had = w.feedback.some((f) => f.key === a.key && f.id === (a.id || ''));
+      if (a.read) return { active: had };
+      w.feedback = w.feedback.filter((f) => !(f.key === a.key && f.id === (a.id || '')));
       if (!a.remove) w.feedback.push({ key: a.key, id: a.id || '' });
-      return { sent: true };
+      if (had === !!a.remove) change(a.id ? 'feed' : 'profiles');
+      return { sent: true, active: !a.remove };
     },
     mute_list_use(a) {
       if (a.key || a.id || a.remove) {
@@ -221,7 +246,7 @@ export function makeTools(w, change) {
     },
     post_notes(a) {
       const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
-      return { notice: '', notes: (w.notes.get(a.key + '/' + a.id) || []).filter((n) => !w.blocked.has(n.key)).slice().sort(byTime).slice(0, lim(a)) };
+      return { notice: '', notes: (w.notes.get(a.key + '/' + a.id) || []).filter((n) => !w.blocked.has(n.key)).slice().sort(byTime).slice(0, lim(a)).map((n) => ({ ...n, mine: w.rated?.has(n.id) ? w.rated.get(n.id) : null })) };
     },
     note_add(a) {
       const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
@@ -235,13 +260,20 @@ export function makeTools(w, change) {
       const n = [...w.notes.values()].flat().find((x) => x.key === a.key && x.id === a.id);
       if (!n) throw E(404, 'not_found', 'Unknown note');
       if (a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose another account’s note');
+      if (a.remove === (a.helpful !== undefined)) throw E(400, 'invalid_argument', 'Send helpful or remove');
       const prev = (w.rated ||= new Map()).get(a.id);
       if (prev !== undefined) n[prev ? 'helpful' : 'unhelpful']--;
-      n[a.helpful ? 'helpful' : 'unhelpful']++; w.rated.set(a.id, a.helpful); change('feed');
-      return { sent: true };
+      if (a.remove) w.rated.delete(a.id); else { n[a.helpful ? 'helpful' : 'unhelpful']++; w.rated.set(a.id, a.helpful); }
+      change('feed');
+      return { sent: true, mine: a.remove ? null : a.helpful };
     },
-    // Proposed (not yet in docs/API.md): what the local agents did, with their stated reason.
-    agent_activity(a) { return { notice: '', items: page(w.activity, a) }; },
+    agent_activity(a) {
+      const before = a.before ?? Infinity, seq = a.beforeId === undefined ? Infinity : Number(a.beforeId);
+      const rows = w.activity.filter((x) => ms(x.at) < before || (ms(x.at) === before && Number(x.id) < seq));
+      const items = rows.slice(0, lim(a)).map(({ untrustedDm, ...x }) => (a.includeDmText && untrustedDm ? { ...x, untrustedText: untrustedDm } : x));
+      const last = items.at(-1);
+      return { notice: '', items, ...(rows.length > items.length && { next: { before: ms(last.at), beforeId: last.id } }) };
+    },
   };
 
   return T;

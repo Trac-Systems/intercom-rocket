@@ -89,6 +89,10 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.waitForSelector('dialog[open]', { state: 'detached' });
   const p = pg.locator('.post').filter({ has: pg.locator('.act.lk[aria-pressed="false"]') }).first();
   await p.locator('.act.lk').click();
+  await pg.waitForFunction(() => document.querySelector('.post .act.lk[aria-pressed="true"]'));
+  await p.locator('.act.lk').click(); // unlike
+  await p.locator('.act.rp').click(); await pg.getByRole('menuitem', { name: 'Repost' }).click(); await settle(pg);
+  await p.locator('.act.rp').click(); await pg.getByRole('menuitem', { name: 'Undo repost' }).click(); await settle(pg);
   await p.locator('.act.bm').click();
   await p.locator('.why-b').click();
   await pg.waitForSelector('.why');
@@ -113,6 +117,7 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.fill('#note-ta', 'Checked against the venue report.');
   await pg.locator('dialog[open] button.primary').click();
   await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  await pg.waitForFunction(() => ![...document.querySelectorAll('.notes button')].some((b) => b.textContent === 'Add note')); await settle(pg);
   await pg.locator('#focus .post').getByRole('button', { name: 'More' }).click();
   await pg.getByRole('menuitem', { name: 'Report' }).click();
   await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
@@ -125,6 +130,18 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.locator('dialog[open] .field input').first().fill('Price spam');
   await pg.locator('dialog[open] button.primary').click();
   await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  // Agent activity: paging cursor and message text.
+  await pg.evaluate(() => { location.hash = '#/agent'; }); await settle(pg);
+  await pg.evaluate(() => scrollTo(0, document.body.scrollHeight)); await settle(pg);
+  await pg.getByRole('tab', { name: 'Messages' }).click(); await settle(pg);
+  await pg.getByRole('switch', { name: 'Show message text' }).click(); await settle(pg);
+  // Profile report read-back and withdraw.
+  await pg.evaluate(() => { location.hash = '#/p/@orbit_quant'; }); await settle(pg);
+  await pg.locator('.prof-top').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Report account' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Report' }).click(); await settle(pg);
+  await pg.locator('.prof-top').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Withdraw report' }).click();
   await pg.waitForTimeout(400);
   assert.deepEqual(problems, []);
   await ctx.close();

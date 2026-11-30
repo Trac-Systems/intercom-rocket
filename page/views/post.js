@@ -1,12 +1,11 @@
 // Post card, rich text, poll, "why this post", compose.
-import { html, useApp, useState, useRef, useEffect, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
-import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms } from '../lib/format.js';
+import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
+export { writtenBy };
 
-/** Product tags every Rocket/Gator card carries; they say which app published the card, not that an agent runs it. */
+/** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
 const PRODUCTS = new Set(['rocket', 'gator']);
-/** Agent accounts: an explicit flag if the API sends one, else a card that names an agent harness (claude-code, codex, …). */
 export const harnessesOf = (x) => (Array.isArray(x?.harnesses) ? x.harnesses.filter((h) => !PRODUCTS.has(String(h).toLowerCase())) : []);
-export const isAgent = (x) => x?.agent === true || harnessesOf(x).length > 0;
 /** Notes, reports and ratings exist for public posts only (community posts travel on their own channel). */
 export const isPublic = (p) => !!p?.channel && !p.channel.startsWith('soc/c/');
 /** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
@@ -26,13 +25,15 @@ export function Rich({ text }) {
   });
 }
 
-export const AgentBadge = () => html`<span class="badge agent" data-tip="Written by this account's agent" tabindex="0">Agent</span>`;
+const BY = { agent: ['Agent', 'Written by this account\u2019s agent'], app: ['App', 'Posted by an app on this account\u2019s node'] };
+export const AgentBadge = ({ by = 'agent' }) => html`<span class="badge agent" data-tip=${BY[by][1]} tabindex="0">${BY[by][0]}</span>`;
 export const Verified = () => html`<span class="verified" data-tip="Handle proven with a signed link proof" tabindex="0" aria-label="Verified"><${Icon} n="check"/></span>`;
 
 function Name({ p }) {
+  const by = writtenBy(p);
   return html`<a class="who" href=${profileHref(p.key)} onClick=${(e) => e.stopPropagation()}>
     <b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}
-    ${isAgent(p) && html`<${AgentBadge}/>`}
+    ${by && html`<${AgentBadge} by=${by}/>`}
     ${p.handle && html`<span class="muted hd">@${p.handle}</span>`}</a>`;
 }
 
@@ -42,15 +43,15 @@ function PollView({ post }) {
   const poll = post.poll;
   const total = poll.options.reduce((a, o) => a + (o.votes || 0), 0);
   const closed = ms(poll.closesAt) <= Date.now();
-  const voted = poll.myVote != null;
-  const show = voted || closed || post.own;
+  const mine = post.myVote ?? poll.myVote ?? null;
+  const show = mine != null || closed || post.own;
   const left = ms(poll.closesAt) - Date.now();
   return html`<div class="poll" onClick=${(e) => e.stopPropagation()}>
     ${poll.question && poll.question !== post.untrustedText && html`<div class="pq">${poll.question}</div>`}
     ${poll.options.map((o) => {
       const pct = total ? Math.round((o.votes / total) * 100) : 0;
       return show
-        ? html`<div class=${'po res' + (poll.myVote === o.id ? ' mine' : '')} key=${o.id}><span class="bar" style=${`width:${pct}%`}></span><span class="pl">${o.untrustedLabel}</span><b class="num">${pct}%</b></div>`
+        ? html`<div class=${'po res' + (mine === o.id ? ' mine' : '')} key=${o.id}><span class="bar" style=${`width:${pct}%`}></span><span class="pl">${o.untrustedLabel}</span>${mine === o.id && html`<span class="sr">, your vote</span>`}<b class="num">${pct}%</b></div>`
         : html`<button class="po" key=${o.id} onClick=${() => act(() => api.tool('poll_vote', { key: post.key, id: post.id, option: o.id }), 'Vote sent')}>${o.untrustedLabel}</button>`;
     })}
     <div class="muted sm"><span data-tip="Votes your node has seen" tabindex="0">${total} ${total === 1 ? 'vote' : 'votes'}</span> · ${closed ? 'Final' : left < 3600e3 ? Math.ceil(left / 60e3) + 'm left' : Math.ceil(left / 3600e3) + 'h left'}</div>
@@ -107,13 +108,13 @@ function Why({ post }) {
 }
 
 /* ---------- actions ---------- */
-/** Reports sent from this browser session (the API has no read-back), so the menu can offer to withdraw them. */
-const REPORTED = new Set();
-
 function More({ post }) {
   const { api, me, compose, mod } = useApp();
   const [ask, setAsk] = useState(null);
-  const rk = post.key + '/' + post.id;
+  // The server's `reported` arrives with the next refetch; show the change now.
+  const [rep, setRep] = useState(null);
+  useEffect(() => setRep(null), [post.reported]);
+  const reported = rep ?? post.reported;
   const ref = { key: post.key, id: post.id };
   const items = (close) => {
     const run = (f) => () => { close(false); f(); };
@@ -126,8 +127,8 @@ function More({ post }) {
     } else {
       list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
       list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
-      if (isPublic(post)) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
-      list.push(REPORTED.has(rk) ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) REPORTED.delete(rk); }))]
+      if (isPublic(post) && post.myNote == null) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
+      list.push(reported ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) { setRep(false); invalidate(['feed']); } }))]
         : ['Report', 'flag', run(() => setAsk('report')), true]);
     }
     if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
@@ -143,7 +144,7 @@ function More({ post }) {
   ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
      onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}
   ${ask === 'report' && html`<${Confirm} title="Report post?" body=${isPublic(post) ? 'Your report is signed and shared. People who trust you see this post ranked lower.' : 'Ranks it far down your For You feed.'} action="Report" danger
-     onYes=${() => report(api, post).then((r) => { if (r) REPORTED.add(rk); })} onClose=${() => setAsk(null)}/>`}
+     onYes=${() => report(api, post).then((r) => { if (r) { setRep(true); invalidate(['feed']); } })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'note' && html`<${NoteCompose} post=${post} onClose=${() => setAsk(null)}/>`}`;
 }
 
@@ -160,7 +161,7 @@ function report(api, post) {
 /* ---------- context notes ---------- */
 // Card notes are fetched once per post per minute (cards remount while scrolling the virtual list).
 const NOTES = new Map();
-const RATED = new Map();
+const NONE = [];
 function notesOf(api, ref, fresh) {
   const k = ref.key + '/' + ref.id, c = NOTES.get(k);
   if (!fresh && c && Date.now() - c.at < 60e3) return c.p;
@@ -181,7 +182,7 @@ function useNotes(post, live) {
     return () => { alive = false; };
   }, [post.key, post.id, tick, on]);
   useAreas(live ? ['feed'] : [], () => setTick((t) => t + 1));
-  return [notes || [], () => setTick((t) => t + 1)];
+  return [notes || NONE, () => setTick((t) => t + 1)];
 }
 
 const BRIDGING = 'Rated helpful by accounts you trust from both sides of this author\u2019s network';
@@ -196,19 +197,22 @@ function CardNote({ post }) {
     <div class="txt"><${Rich} text=${n.untrustedText}/></div></a>`;
 }
 
-/** All notes under the focused post: rate helpful / not helpful, add one. */
+/** All notes under the focused post: rate helpful / not helpful (again to withdraw), add one. */
 export function Notes({ post }) {
   const { api, me, profiles } = useApp();
   const [notes, reload] = useNotes(post, true);
-  const [, force] = useState(0);
+  // Pending ratings show at once; the refetched `mine` replaces them.
+  const [pend, setPend] = useState({});
   const [write, setWrite] = useState(false);
+  useEffect(() => setPend({}), [notes]);
   if (!isPublic(post)) return null;
-  const mine = notes.some((n) => n.key === me?.key);
+  const mine = post.myNote != null || notes.some((n) => n.key === me?.key);
   const rate = (n, helpful) => {
-    const prev = RATED.get(n.id);
-    if (prev === helpful) return;
-    RATED.set(n.id, helpful); force((x) => x + 1);
-    act(() => api.tool('note_rate', { key: n.key, id: n.id, helpful }), 'Rating sent').then((r) => { if (r === undefined) { if (prev === undefined) RATED.delete(n.id); else RATED.set(n.id, prev); force((x) => x + 1); } else reload(); });
+    const cur = n.id in pend ? pend[n.id] : n.mine ?? null;
+    const next = cur === helpful ? null : helpful;
+    setPend((o) => ({ ...o, [n.id]: next }));
+    act(() => api.tool('note_rate', next === null ? { key: n.key, id: n.id, remove: true } : { key: n.key, id: n.id, helpful: next }), next === null ? 'Rating withdrawn' : 'Rating sent')
+      .then((r) => { if (r === undefined) setPend((o) => { const x = { ...o }; delete x[n.id]; return x; }); else { NOTES.delete(post.key + '/' + post.id); reload(); } });
   };
   if (!notes.length && !write) return null;
   return html`<section class="notes" id="notes" aria-label="Context notes">
@@ -216,7 +220,10 @@ export function Notes({ post }) {
       ${!mine && html`<button class="btn ghost sm" onClick=${() => setWrite(true)}>Add note</button>`}</div>
     ${notes.map((n) => {
       const a = { key: n.key, ...(profiles.get(n.key) || {}) };
-      const r = RATED.get(n.id);
+      const r = n.id in pend ? pend[n.id] : n.mine ?? null;
+      // Counts include my server-side rating; adjust them for a pending change.
+      const was = n.mine ?? null;
+      const yes = n.helpful + (r === true) - (was === true), no = n.unhelpful + (r === false) - (was === false);
       const own = n.key === me?.key;
       return html`<article class=${'cxn' + (n.bridging ? ' shown' : '')} key=${n.id}>
         <div class="ph"><${Avatar} p=${a} size=${20}/><a class="nm" href=${profileHref(n.key)}>${own ? 'You' : nameOf(a)}</a><span class="muted">· ${ago(n.at)}</span>
@@ -225,8 +232,8 @@ export function Notes({ post }) {
         <div class="nrate">
           ${own ? html`<span class="muted sm num">${n.helpful} helpful · ${n.unhelpful} not helpful</span>` : html`
             <span class="muted sm">Helpful?</span>
-            <button class=${'chipbtn' + (r === true ? ' on' : '')} aria-pressed=${r === true} onClick=${() => rate(n, true)}>Yes <span class="num">${n.helpful}</span></button>
-            <button class=${'chipbtn' + (r === false ? ' on' : '')} aria-pressed=${r === false} onClick=${() => rate(n, false)}>No <span class="num">${n.unhelpful}</span></button>`}
+            <button class=${'chipbtn' + (r === true ? ' on' : '')} aria-pressed=${r === true} data-tip=${r === true ? 'Withdraw rating' : null} onClick=${() => rate(n, true)}>Yes <span class="num">${yes}</span></button>
+            <button class=${'chipbtn' + (r === false ? ' on' : '')} aria-pressed=${r === false} data-tip=${r === false ? 'Withdraw rating' : null} onClick=${() => rate(n, false)}>No <span class="num">${no}</span></button>`}
         </div></article>`;
     })}
     ${write && html`<${NoteCompose} post=${post} onClose=${() => { setWrite(false); reload(); }}/>`}
@@ -259,34 +266,35 @@ function Actions({ post, local, setLocal }) {
   const ref = { key: post.key, id: post.id };
   // Optimistic: show the change now; on failure drop the override so the server value shows again.
   const undo = (...keys) => setLocal((o) => { const n = { ...o }; for (const k of keys) delete n[k]; return n; });
-  const toggle = (k, op, field) => () => {
-    if (local[k] ?? post[k]) return;
-    setLocal((o) => ({ ...o, [k]: true, [field]: (post[field] || 0) + 1 }));
-    act(() => api.tool(op, ref)).then((r) => { if (r === undefined) undo(k, field); });
+  const liked = local.liked ?? !!post.liked, reposted = local.reposted ?? !!post.reposted, bookmarked = local.bookmarked ?? !!post.bookmarked;
+  const flip = (k, on, op, field, msg) => {
+    setLocal((o) => ({ ...o, [k]: !on, [field]: Math.max(0, (o[field] ?? post[field] ?? 0) + (on ? -1 : 1)) }));
+    act(() => api.tool(on ? 'un' + op : op, ref), msg).then((r) => { if (r === undefined) undo(k, field); });
   };
+  const like = () => flip('liked', liked, 'like', 'likes');
+  const repost = () => flip('reposted', reposted, 'repost', 'reposts', reposted ? 'Repost removed' : 'Reposted');
   const bm = () => {
-    const on = !(local.bookmarked ?? post.bookmarked);
-    setLocal((o) => ({ ...o, bookmarked: on }));
-    act(() => api.tool('bookmark', on ? ref : { ...ref, remove: true }), on ? 'Bookmarked' : 'Removed from bookmarks').then((r) => { if (r === undefined) undo('bookmarked'); });
+    setLocal((o) => ({ ...o, bookmarked: !bookmarked }));
+    act(() => api.tool('bookmark', bookmarked ? { ...ref, remove: true } : ref), bookmarked ? 'Removed from bookmarks' : 'Bookmarked').then((r) => { if (r === undefined) undo('bookmarked'); });
   };
-  const liked = local.liked ?? post.liked, reposted = local.reposted ?? post.reposted, bookmarked = local.bookmarked ?? post.bookmarked;
+  const likes = local.likes ?? post.likes ?? 0, reposts = local.reposts ?? post.reposts ?? 0;
   return html`<div class="acts" onClick=${(e) => e.stopPropagation()}>
     <button class="act" aria-label=${`Reply, ${post.replies || 0}`} data-tip="Reply" onClick=${() => compose({ mode: 'reply', post })}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
-    <${Pop} label=${`Repost, ${local.reposts ?? post.reposts ?? 0}`} tip="Repost or quote" cls=${'act rp' + (reposted ? ' on' : '')}
-      btn=${html`<${Icon} n="repost"/><span class="num">${count(local.reposts ?? post.reposts)}</span>`}>
+    <${Pop} label=${`${reposted ? 'Reposted' : 'Repost'}, ${reposts}`} tip="Repost or quote" cls=${'act rp' + (reposted ? ' on' : '')}
+      btn=${html`<${Icon} n="repost"/><span class="num">${count(reposts)}</span>`}>
       ${(close) => html`<div class="menu" role="menu">
-        <button role="menuitem" disabled=${reposted} onClick=${() => { close(false); toggle('reposted', 'repost', 'reposts')(); }}><${Icon} n="repost"/>Repost</button>
+        <button role="menuitem" onClick=${() => { close(false); repost(); }}><${Icon} n="repost"/>${reposted ? 'Undo repost' : 'Repost'}</button>
         <button role="menuitem" onClick=${() => { close(false); compose({ mode: 'quote', post }); }}><${Icon} n="quote"/>Quote</button></div>`}
     <//>
-    <button class=${'act lk' + (liked ? ' on' : '')} aria-pressed=${!!liked} aria-label=${`Like, ${local.likes ?? post.likes ?? 0}`} data-tip="Like" onClick=${toggle('liked', 'like', 'likes')}><${Icon} n="like"/><span class="num">${count(local.likes ?? post.likes)}</span></button>
-    <button class=${'act bm' + (bookmarked ? ' on' : '')} aria-pressed=${!!bookmarked} aria-label="Bookmark" data-tip="Bookmark" onClick=${bm}><${Icon} n="bookmark"/></button>
+    <button class=${'act lk' + (liked ? ' on' : '')} aria-pressed=${liked} aria-label=${`Like, ${likes}`} data-tip=${liked ? 'Unlike' : 'Like'} onClick=${like}><${Icon} n="like"/><span class="num">${count(likes)}</span></button>
+    <button class=${'act bm' + (bookmarked ? ' on' : '')} aria-pressed=${bookmarked} aria-label="Bookmark" data-tip=${bookmarked ? 'Remove bookmark' : 'Bookmark'} onClick=${bm}><${Icon} n="bookmark"/></button>
     ${post.ranking ? html`<${Why} post=${post}/>` : html`<span></span>`}
     <${More} post=${post}/>
   </div>`;
 }
 
 /** Embedded quoted post. A bare {key,id} reference is loaded when the card is on screen. */
-function Quoted({ q }) {
+export function Quoted({ q }) {
   const { profiles } = useApp();
   const bare = q && q.untrustedText == null;
   const t = useTool('feed_read', bare ? { scope: 'thread', key: q.key, id: q.id, limit: 1 } : null, []);
@@ -295,7 +303,7 @@ function Quoted({ q }) {
   if (!full) return html`<a class="quoted muted" href=${postHref(q)} onClick=${(e) => e.stopPropagation()}>${t.loading && bare ? '…' : 'Quoted post'}</a>`;
   const p = { ...(profiles.get(full.key) || {}), ...full };
   return html`<a class="quoted" href=${postHref(full)} onClick=${(e) => e.stopPropagation()}>
-    <div class="ph"><${Avatar} p=${p} size=${20}/><b class="nm">${nameOf(p)}</b>${isAgent(p) && html`<${AgentBadge}/>`}<span class="muted">· ${ago(full.at)}</span></div>
+    <div class="ph"><${Avatar} p=${p} size=${20}/><b class="nm">${nameOf(p)}</b>${writtenBy(full) && html`<${AgentBadge} by=${writtenBy(full)}/>`}<span class="muted">· ${ago(full.at)}</span></div>
     <div class="txt">${full.untrustedText}</div></a>`;
 }
 
@@ -305,9 +313,13 @@ function Quoted({ q }) {
  */
 export function Post({ post: p0, detail, line, under }) {
   const { profiles } = useApp();
-  // A repost shows the original: embedded in `target`, or its text in `untrustedOriginalText` next to a bare ref.
-  const orig = p0.kind === 'repost' && p0.target && (p0.target.untrustedText != null ? p0.target
-    : p0.untrustedOriginalText != null ? { ...p0.target, untrustedText: p0.untrustedOriginalText, at: p0.target.at || p0.at, kind: 'post', likes: p0.likes, replies: p0.replies, reposts: p0.reposts } : null);
+  // A repost shows the original. Its own row (counts and my like/bookmark) loads while on screen; until then the
+  // repost row's `untrustedOriginalText` stands in (that row's `liked`/`bookmarked` are about the repost itself).
+  const tg = p0.kind === 'repost' && p0.target && p0.target.untrustedText == null ? p0.target : null;
+  const t = useTool('feed_read', tg ? { scope: 'thread', key: tg.key, id: tg.id, limit: 1 } : null, ['feed']);
+  const loaded = tg && t.data?.posts?.find((x) => x.key === tg.key && x.id === tg.id);
+  const orig = p0.kind === 'repost' && p0.target && (loaded || (p0.target.untrustedText != null ? p0.target
+    : p0.untrustedOriginalText != null ? { ...p0.target, untrustedText: p0.untrustedOriginalText, at: p0.target.at || p0.at, kind: 'post', reposted: p0.reposted } : null));
   const repost = orig ? p0 : null;
   const post = orig ? { ...orig, ranking: p0.ranking } : p0;
   // Local overrides for like/repost/bookmark; each drops once a refetch shows the server agrees.
@@ -316,6 +328,8 @@ export function Post({ post: p0, detail, line, under }) {
     const n = { ...o };
     if ('liked' in n && !!post.liked === n.liked) { delete n.liked; delete n.likes; }
     if ('reposted' in n && !!post.reposted === n.reposted) { delete n.reposted; delete n.reposts; }
+    if (!('liked' in n)) delete n.likes;
+    if (!('reposted' in n)) delete n.reposts;
     if ('bookmarked' in n && !!post.bookmarked === n.bookmarked) delete n.bookmarked;
     return n;
   }), [post.liked, post.reposted, post.bookmarked, post.likes, post.reposts]);
