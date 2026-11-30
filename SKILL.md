@@ -54,7 +54,8 @@ To view the public signing key while the app is running or stopped, run
    Use a stable app path for updates or update the MCP command with the service. The default data directory is
    `~/.intercom-rocket`. Keep the data directory for upgrades and use `stop` before changing versions.
 
-Run `rocket key import --file /path/to/export.json` yourself to move an existing Gator key to a stopped Rocket data
-directory. The owner can grant a named local identity with `rocket access grant agent NAME` or
+Rocket can use the same signing identity as Gator. In AgentHub, open **Keys** and choose
+**Use the same identity as Gator**. AgentHub copies only the signing identity, so both apps can run at the same time.
+The owner can grant a named local identity with `rocket access grant agent NAME` or
 `rocket access grant app NAME`. Connect it with `rocket mcp --agent NAME` or `rocket mcp --app NAME`.
 Keep credentials and identity files private. [Tools and data shapes](docs/API.md)

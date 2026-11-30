@@ -23,6 +23,7 @@
       "id": "signing",
       "label": "Rocket identity (signs your posts and messages)",
       "kind": "network-identity",
+      "shareable": true,
       "files": ["{data}/keys/peer.json"],
       "public": {
         "argv": ["{node}", "{app}/bin/rocket.js", "key", "info", "--data", "{data}", "--key", "signing", "--json"],
