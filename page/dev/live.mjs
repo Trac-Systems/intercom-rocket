@@ -35,7 +35,15 @@ async function seed() {
   await tool('a', 'keyword_mutes', { add: ['airdrop'] });
   await tool('b', 'community_create', { name: 'Relay operators', description: 'Uptime, incidents and config for Intercom relays.' });
   const dm = await tool('a', 'dm_send', { key: B, text: 'Can you share your relay config?' });
-  console.log(JSON.stringify({ A, B, posts: { p1, p2, p3 }, note: n.note, muteList: ml.id, dm }));
+  // B's agent: a named credential with posting and replies on; it posts and likes with a reason (agent_activity).
+  await owner('b')('POST', 'access', { kind: 'agent', id: 'scout' });
+  await tool('b', 'owner_settings', { set: { agents: { scout: { posting: true, replies: true, follows: false, dm: false, postsPerHour: 20, dmsPerHour: 0 } } } });
+  const agent = (op, args) => client(join(run, 'b'), { kind: 'agent', id: 'scout' })('POST', 'tools/' + op, args);
+  const ap = (await agent('feed_post', { text: 'Relay check 03:00 UTC: eu-2 healthy, 0 dropped frames in the last hour.', reason: 'Hourly relay report the owner asked for.' })).post;
+  const aPost = (await tool('a', 'feed_read', { scope: 'profile', key: A, limit: 5 })).posts[0];
+  await until(async () => (await tool('b', 'feed_read', { scope: 'thread', key: A, id: aPost.id })).posts.length).catch(() => {});
+  await agent('like', { key: A, id: aPost.id, reason: 'Mara posted the notes link the owner shared yesterday.' }).catch((e) => console.error('agent like', e.message));
+  console.log(JSON.stringify({ A, B, posts: { p1, p2, p3, agent: ap }, note: n.note, muteList: ml.id, dm }));
 }
 
 if (cmd === 'seed') await seed();

@@ -34,6 +34,13 @@ try {
   await b.locator('.notes .cxn').getByRole('button', { name: /Yes/ }).click().catch((e) => check('rate click', false, e.message));
   const rated = await until(async () => (await tool('a', 'post_notes', { key: B.key, id: p3.id })).notes[0].helpful === 1);
   check('rating reaches A', !!rated);
+  // The rating comes back after a reload (Note.mine); a second click withdraws it on both nodes.
+  await b.reload(); await b.waitForSelector('.app'); await settle(b); await b.waitForTimeout(300);
+  check('B\'s rating survives a reload', await b.locator('.notes .cxn .chipbtn[aria-pressed="true"]').count() === 1);
+  await b.locator('.notes .cxn').getByRole('button', { name: /Yes/ }).click();
+  check('withdrawn rating reaches A', !!await until(async () => (await tool('a', 'post_notes', { key: B.key, id: p3.id })).notes[0].helpful === 0));
+  await b.locator('.notes .cxn').getByRole('button', { name: /Yes/ }).click();
+  await until(async () => (await tool('a', 'post_notes', { key: B.key, id: p3.id })).notes[0].helpful === 1);
   // A's own note shows as "You" with counts.
   await a.go(`post/${B.key}/${encodeURIComponent(p3.id)}`);
   check('A sees own note as You', /You/.test(await a.locator('.notes .cxn .nm').first().textContent().catch(() => '')));
@@ -46,6 +53,29 @@ try {
   await a.locator('dialog[open]').getByRole('button', { name: 'Report' }).click();
   await a.waitForTimeout(600);
   check('report accepted', !a.errs.some((e) => /peer_feedback|feed_signal/.test(e)), a.errs.join(' | '));
+  await a.reload(); await a.waitForSelector('.app'); await settle(a); await a.waitForTimeout(300);
+  await a.locator('.post').filter({ hasText: 'Relay eu-2' }).first().getByRole('button', { name: 'More' }).click();
+  check('report reads back after a reload', await a.getByRole('menuitem', { name: 'Withdraw report' }).count() === 1);
+  await a.getByRole('menuitem', { name: 'Withdraw report' }).click(); await a.waitForTimeout(500);
+  check('report withdrawn', !(await tool('a', 'peer_feedback', { key: B.key, id: (await tool('a', 'feed_read', { scope: 'profile', key: B.key })).posts.find((p) => /Relay eu-2/.test(p.untrustedText || '')).id, read: true })).active);
+  // Agent mark from the signed author kind: B's agent post is marked on A, B's own posts are not.
+  const agentCard = a.locator('.post').filter({ hasText: 'Relay check 03:00' }).first();
+  check('B\'s agent post arrives on A', !!await until(async () => { await a.go('p/' + B.key); return (await agentCard.count()) > 0; }, 25000));
+  check('agent post carries the Agent mark on A', await agentCard.locator('.badge.agent').count() === 1);
+  check('B\'s owner post has no mark on A', await a.locator('.post').filter({ hasText: 'Relay eu-2' }).first().locator('.badge.agent').count() === 0);
+  // A's poll vote shows as A's (myVote).
+  check('A\'s poll vote is shown', await a.locator('.post').filter({ hasText: 'Which timeline' }).first().locator('.po.res.mine').count() === 1);
+  // Unlike from the page: the retraction reaches B.
+  const likedCard = a.locator('.post').filter({ hasText: 'Relay eu-2' }).first();
+  check('A sees its seeded like', await likedCard.locator('.act.lk[aria-pressed="true"]').count() === 1);
+  await likedCard.locator('.act.lk').click();
+  const p1 = (await tool('b', 'feed_read', { scope: 'profile', key: B.key })).posts.find((p) => /Relay eu-2/.test(p.untrustedText || ''));
+  check('unlike reaches B', !!await until(async () => (await tool('b', 'feed_read', { scope: 'thread', key: B.key, id: p1.id })).posts[0].likes === 0, 25000));
+  // B's Agent activity lists what the agent did and why.
+  await b.go('agent');
+  const acts = await b.locator('main').textContent();
+  check('B\'s Agent activity shows the post and its reason', /Posted[\s\S]*scout[\s\S]*Hourly relay report/.test(acts));
+  check('B\'s Agent activity shows the like', /Liked/.test(acts));
   // B subscribes to A's published mute list from A's profile.
   await b.go('p/' + A.key);
   await b.getByRole('tab', { name: 'Lists' }).click(); await settle(b);
@@ -71,6 +101,14 @@ try {
   await b.getByRole('tab', { name: 'Latest' }).click();
   const live = await until(async () => (await b.locator('.post').filter({ hasText: 'from the page on a real node' }).count()) > 0, 25000);
   check('B timeline shows A\'s new post live', !!live);
+  // Posting the same text again is a near-duplicate (409 duplicate), not a rate limit.
+  await a.keyboard.press('n');
+  await a.locator('dialog[open] textarea').fill(mine.untrustedText);
+  await a.locator('dialog[open] button.primary').click();
+  const dup = await until(async () => (await a.locator('.toast.on').textContent()) === 'Too similar to a post you just made', 5000);
+  check('duplicate post explained', !!dup);
+  a.errs = a.errs.filter((e) => !/^409 \/tools\/feed_post .*duplicate/.test(e));
+  await a.keyboard.press('Escape');
   // DM from the page with delivery state.
   const conv = (await tool('a', 'dm_conversations')).conversations[0];
   await a.go('messages/' + conv.id);
