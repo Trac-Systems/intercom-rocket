@@ -89,6 +89,12 @@ main { width: 600px; flex: none; min-height: 100dvh; border-left: 1px solid var(
 .brand { display: flex; align-items: center; gap: 10px; padding: 10px 12px 14px; color: var(--ink); }
 .brand .word { font-weight: 700; font-size: 20px; letter-spacing: .02em; }
 .logo { display: block; color: var(--ink); }
+.logo .lg-g { fill: var(--accent-soft); }
+.logo .lg-a { fill: var(--accent); }
+.logo .lg-b { fill: var(--accent); opacity: .5; }
+/* Inside AgentHub the hub already shows the Rocket icon and name: no second logo, the menu starts at the top. */
+.embedded .nav .brand, .embedded .brand-c { display: none; }
+.embedded .nav { padding-top: 14px; }
 .nav-list { display: flex; flex-direction: column; gap: 2px; }
 .nav-i { display: flex; align-items: center; gap: 16px; padding: 10px 14px; border-radius: 999px; color: var(--ink); font-size: 17px; width: fit-content; background: none; border: 0; cursor: pointer; }
 .nav-i:hover { background: var(--hover); }

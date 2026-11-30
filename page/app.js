@@ -11,8 +11,14 @@ import { at } from './lib/format.js';
 
 const api = createApi();
 setApi(api);
-const LOGO = 'M159.61,116.71l-33.46,7.15-5.54,1.32,2.19-3.65h0s-6.75-33.83-6.75-33.83l45.3-44.37,22.27-5.52-13.64,12.71,45.33-8.89,12.41-13.41V0H12.41L0,12.41l18.57,61.38,88.11-20.51-44.1,39.93-29.27,107.93h69.64l12.41-12.4,44.25-72.02ZM183.38,36.85l-22.27,5.52-.26.07-.11.03,6.91-6.7.19-.19.26-.07,24.65-6.33,4.86-1.25-4.01,3.02-6.67,5.02-3.54.88ZM226.72,27.85l-11.92,12.88-41.58,8.15,11.08-10.33,2.77-2.58,39.65-8.53v.41ZM106.45,52.31l-87.19,20.3L1.13,12.69,12.82,1h213.9s-212.96,0-212.96,0l17.92,59.2,88.6-20.63,3.69-.86-2.79,2.57-11.59,10.3-3.13.73ZM110.36,126.64l11.31-5.65.08.37-1.99,3.32-1.22,2.04-7.5,1.79-8.47,2.02,7.79-3.89ZM114.57,188.11l-12.03,12.03H34.62l28.85-106.39,11.45-10.37-27.89,104.35h67.77l-.23.38Z';
-export const Logo = ({ size = 28 }) => html`<svg class="logo" width=${size} height=${Math.round(size * 0.883)} viewBox="0 0 227.72 201.14" aria-hidden="true"><path fill="currentColor" d=${LOGO}/></svg>`;
+// The Rocket mark (same drawing as assets/favicon.svg and the AgentHub icon), coloured from the theme.
+export const Logo = ({ size = 28 }) => html`<svg class="logo" width=${size} height=${size} viewBox="0 0 32 32" aria-hidden="true">
+  <path class="lg-g" d="M0 0H24L32 8V32H0Z"/>
+  <circle class="lg-b" cx="5.5" cy="5.5" r="2"/><circle class="lg-b" cx="11.5" cy="4" r="1.2"/><circle class="lg-b" cx="4" cy="11.5" r="1.2"/>
+  <g transform="rotate(45 16 16)">
+    <path class="lg-b" d="M12 14.5L7.5 19V24.5L12 21.5ZM20 14.5L24.5 19V24.5L20 21.5ZM13.5 23.5H18.5L17 26.5L16 30L15 26.5Z"/>
+    <path class="lg-a" fill-rule="evenodd" d="M12 22V12C12 8.5 13.6 5.4 16 2.5C18.4 5.4 20 8.5 20 12V22ZM16 9.4A2.6 2.6 0 1 0 16 14.6H18.6V12A2.6 2.6 0 0 0 16 9.4Z"/>
+  </g></svg>`;
 
 const NAV = [
   ['home', 'Home', 'home', ''],
