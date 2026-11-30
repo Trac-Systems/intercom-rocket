@@ -281,15 +281,19 @@ export class Social extends EventEmitter {
     if (result.mention) this.emit('mention', post);
   }
 
-  async #send(channel, message, mirror = false) {
+  async #send(channel, message, mirror = false, { onLimit, ...metadata } = {}) {
     if (!validMessage(message, this.publicKey, this.rootKey)) throw new TypeError('Invalid social ' + message.t);
-    if (!mirror && !this.#store.canSend(this.publicKey, message, this.now(), this.#rates())) return false;
+    const limit = !mirror && this.#store.sendLimit(this.publicKey, message, this.now(), this.#rates());
+    if (limit) {
+      onLimit?.(limit);
+      return false;
+    }
     if (Buffer.byteLength(JSON.stringify(message)) > policyFor(channel, this.rootKey, this.#settings).maxReceiveBytes) return false;
     if (!this.#fixed.includes(channel) && (!this.#joined.has(channel) || this.#transient.has(channel))) await this.#holdForSend(channel);
     else await this.#join(channel);
     // Swarm and memory transports echo the signed copy synchronously inside send().
     this.#sending++;
-    try { return this.transport.send(channel, message); }
+    try { return this.transport.send(channel, message, metadata); }
     finally { this.#sending--; }
   }
   #noticeElsewhere(e, now) {
@@ -417,7 +421,7 @@ export class Social extends EventEmitter {
     return this.#publish(() => this.#send(this.#own, { ...opts, t: 'post', v: 1, text }));
   }
   /** Return the admitted local reference from the normal signed post/reply path. */
-  async postReference(text, { parent, quote } = {}) {
+  async postReference(text, { parent, quote, authorKind } = {}) {
     return this.#publish(async () => {
       let ref;
       const type = parent ? 'reply' : 'post';
@@ -429,8 +433,9 @@ export class Social extends EventEmitter {
         const message = parent
           ? { t: type, v: 1, text, parent: this.#reference(parent) }
           : { t: type, v: 1, text, ...(quote && { quote }) };
-        const sent = await this.#send(this.#own, message);
-        return { sent, post: ref };
+        let limit;
+        const sent = await this.#send(this.#own, message, false, { authorKind, onLimit: value => { limit = value; } });
+        return { sent, post: ref, ...(limit && { limit }) };
       } finally {
         this.off('activity', added);
       }
@@ -441,14 +446,14 @@ export class Social extends EventEmitter {
     return this.#publish(() => this.#send(this.#own, { t: 'reply', v: 1, parent: this.#reference(parent), text }));
   }
   /** @param {PostRef|string} target */
-  async like(target) {
+  async like(target, { orderedLike } = {}) {
     return this.#publish(() => {
       const ref = this.#reference(target);
-      return this.#send('soc/r/' + ref.key, { t: 'like', v: 1, target: ref });
+      return this.#send('soc/r/' + ref.key, { t: 'like', v: 1, target: ref }, false, { orderedLike });
     });
   }
   /** @param {PostRef|string} target */
-  async repost(target) {
+  async repost(target, { authorKind } = {}) {
     return this.#publish(() => {
       const ref = this.#reference(target);
       const row = this.#store.visibleEnvelope(ref);
@@ -459,9 +464,9 @@ export class Social extends EventEmitter {
         const cached = this.#store.visibleEnvelope(target);
         const source = original.message.original ?? (cached && JSON.parse(cached.envelope));
         if (!source) throw new TypeError('The original of this repost has not arrived');
-        return this.#send(this.#own, { t: 'repost', v: 1, target, original: source });
+        return this.#send(this.#own, { t: 'repost', v: 1, target, original: source }, false, { authorKind });
       }
-      return this.#send(this.#own, { t: 'repost', v: 1, target: ref, original });
+      return this.#send(this.#own, { t: 'repost', v: 1, target: ref, original }, false, { authorKind });
     });
   }
   async follow(key) {

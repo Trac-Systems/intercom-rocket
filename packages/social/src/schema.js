@@ -102,4 +102,12 @@ export const migrations = [{
       CREATE INDEX social_avatar ON profiles(avatar) WHERE avatar IS NOT NULL;
     `);
   }
+}, {
+  id: 'social-007',
+  up(db) {
+    db.exec(`
+      ALTER TABLE likes ADD COLUMN event TEXT;
+      ALTER TABLE posts ADD COLUMN source_ts INTEGER;
+    `);
+  }
 }];

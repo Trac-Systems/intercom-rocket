@@ -25,6 +25,29 @@ function frameSize(payload) {
 class GatorSidechannel extends ManagedSidechannel {
   ownSend = false;
   outbound = null;
+  authorKind = undefined;
+  orderedLike = false;
+  #lastReactionTime = 0;
+
+  _messageTime(channel, message) {
+    const now = super._messageTime(channel, message);
+    if (this.orderedLike && message.t === 'like' || this.authorKind && message.t === 'repost') {
+      // Two reactions from one process can be signed in the same millisecond.
+      // Give the newer activation a greater signed timestamp for reordered delivery.
+      this.#lastReactionTime = Math.max(now, this.#lastReactionTime + 1);
+      return this.#lastReactionTime;
+    }
+    return now;
+  }
+
+  _messageId(from, ts, channel, message) {
+    const id = super._messageId(from, ts);
+    if (this.orderedLike && message.t === 'like') return id + ':rocket:like';
+    // Message bodies have a strict Gator v1 schema. Gator treats the signed ID as opaque,
+    // including when a signed reply-lane mirror carries it as sourceId.
+    return this.authorKind && channel === 'soc/u/' + from && ['post', 'reply', 'repost'].includes(message.t)
+      ? id + ':rocket:' + this.authorKind : id;
+  }
 
   // Upstream stamps every relayed copy with this node's identity key (`relayedBy`). The field is unsigned and no
   // receiver reads it, but direct neighbours know this node's address, so it would link soc/u/<identity> to that
@@ -39,13 +62,17 @@ class GatorSidechannel extends ManagedSidechannel {
 
   /** Sign and send one application message.
    * @returns {object | null} the signed payload broadcast admitted, or null */
-  sendOwn(channel, message) {
+  sendOwn(channel, message, { authorKind, orderedLike }) {
     this.outbound = null;
     this.ownSend = true;
+    this.authorKind = authorKind;
+    this.orderedLike = orderedLike;
     try {
       return this.broadcast(channel, message) ? this.outbound : null;
     } finally {
       this.ownSend = false;
+      this.authorKind = undefined;
+      this.orderedLike = false;
       this.outbound = null;
     }
   }
@@ -186,11 +213,11 @@ export class SidechannelTransport extends EventEmitter {
   /** On success the complete signed envelope is also emitted locally as 'message'(channel, envelope), once,
    * synchronously before send returns and whether or not any peer is connected. Remote copies of it are
    * duplicates and never reach this transport's listeners. */
-  send(channel, message) {
-    return !!this.sendEnvelope(channel, message);
+  send(channel, message, options) {
+    return !!this.sendEnvelope(channel, message, options);
   }
 
-  sendEnvelope(channel, message) {
+  sendEnvelope(channel, message, { authorKind, orderedLike } = {}) {
     if (this.#closing || !this.#side.channels.get(channel)?.announced || !message || typeof message !== 'object' ||
         Array.isArray(message) || !boundedValue(message)) return false;
     // broadcast can defer serialization until a remote mux opens; keep the signed copy stable.
@@ -201,7 +228,8 @@ export class SidechannelTransport extends EventEmitter {
       return false;
     }
     if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
-    const payload = this.#side.sendOwn(channel, snapshot);
+    const kind = ['owner', 'agent', 'app'].includes(authorKind) ? authorKind : undefined;
+    const payload = this.#side.sendOwn(channel, snapshot, { authorKind: kind, orderedLike: orderedLike === true });
     if (!payload) return false;
     this.emit('message', channel, JSON.parse(JSON.stringify(payload)));
     return payload;

@@ -1,7 +1,7 @@
 import { avatarHash, parseAvatar } from './avatar.js';
 import { DAY, isKey } from './policy.js';
 import { SocialRetention } from './retention.js';
-import { extractText, isHandle, isId, isRef, reservedHandle } from './validate.js';
+import { extractText, isHandle, isId, isRef, reservedHandle, rocketPostIdentity } from './validate.js';
 
 // SQL consumers of social_visible_posts use wall time. Social uses its harness clock for the same predicate.
 const visiblePosts = '(SELECT * FROM social_unmuted_posts WHERE notice_expires IS NULL OR notice_expires > social_now_ms())';
@@ -26,13 +26,16 @@ function near(a, b) {
   return 2 * matches >= 0.88 * (left.size + right.size);
 }
 
+const fingerprintOf = text => normalized(text) || text;
+export const nearPostText = (a, b) => near(fingerprintOf(a), fingerprintOf(b));
+
 const buckets = { card: 'cards', announce: 'cards', post: 'posts', reply: 'posts', repost: 'posts',
   like: 'likes', follow: 'follows' };
 const postTypes = new Set(['post', 'reply', 'repost', 'notice']);
 
 function budgetFor(message) {
   const bucket = buckets[message.t] ?? null;
-  const fingerprint = bucket === 'posts' && message.text ? normalized(message.text) || message.text : null;
+  const fingerprint = bucket === 'posts' && message.text ? fingerprintOf(message.text) : null;
   return { bucket, fingerprint };
 }
 
@@ -220,21 +223,23 @@ export class FeedStore {
         DO UPDATE SET seq=excluded.seq, muted=excluded.muted WHERE excluded.seq > social_root_mutes.seq`).run(key, m.seq, muted);
     }
   }
-  canSend(key, message, now, rates) {
+  sendLimit(key, message, now, rates) {
     const { bucket, fingerprint } = budgetFor(message);
-    return this.withinLimits(key, bucket, fingerprint, now, rates);
+    return this.limitReason(key, bucket, fingerprint, now, rates);
   }
   withinLimits(key, bucket, fingerprint, now, rates) {
+    return !this.limitReason(key, bucket, fingerprint, now, rates);
+  }
+  limitReason(key, bucket, fingerprint, now, rates) {
     if (bucket) {
       const since = now - this.limits.windowMs;
       // Seen rows can be evicted. Recent admitted actions keep their rate charge for the full window.
       const seen = this.sql('SELECT count(*) n FROM social_seen WHERE key=? AND bucket=? AND first_at>?').get(key, bucket, since);
       const inbound = this.sql('SELECT count(*) n FROM social_inbound WHERE key=? AND bucket=? AND at>?').get(key, bucket, since);
-      if (Math.max(seen.n, inbound.n) >= rates[bucket]) return false;
+      if (Math.max(seen.n, inbound.n) >= rates[bucket]) return 'rate_limited';
     }
     if (fingerprint && this.sql('SELECT fingerprint FROM social_seen WHERE key=? AND bucket=\'posts\' AND first_at>? AND fingerprint IS NOT NULL')
-      .all(key, now - this.limits.nearDuplicateMs).some(row => near(row.fingerprint, fingerprint))) return false;
-    return true;
+      .all(key, now - this.limits.nearDuplicateMs).some(row => near(row.fingerprint, fingerprint))) return 'duplicate';
   }
   matchesCopy(prior, e, id, now) {
     const stored = JSON.parse(prior.envelope);
@@ -311,7 +316,7 @@ export class FeedStore {
     if (control) return this.controls(e);
     if (prior) {
       if (e.channel.startsWith('soc/u/') && !prior.channel.startsWith('soc/u/')) {
-        this.sql('UPDATE posts SET channel=?,ts=?,envelope=?,notice_expires=?,inbound_lane=?,copies=copies+1 WHERE key=? AND id=?')
+        this.sql('UPDATE posts SET channel=?,ts=?,envelope=?,notice_expires=?,inbound_lane=?,source_ts=NULL,copies=copies+1 WHERE key=? AND id=?')
           .run(e.channel, ts, JSON.stringify(e), expires, lane, e.from, id);
       } else this.sql('UPDATE posts SET copies=copies+1 WHERE key=? AND id=?').run(e.from, id);
       return;
@@ -320,8 +325,8 @@ export class FeedStore {
     if (t === 'card') this.upsertCard(e.from, card, ts, e.id, lane, now);
     if (t === 'announce') this.announce(e, now);
     if (t === 'like') {
-      const inserted = this.sql('INSERT OR IGNORE INTO likes(key,target_key,target_id,ts,inbound_lane,received_at) VALUES(?,?,?,?,?,?)')
-        .run(e.from, m.target.key, m.target.id, ts, lane, now);
+      const inserted = this.sql('INSERT OR IGNORE INTO likes(key,target_key,target_id,ts,inbound_lane,received_at,event) VALUES(?,?,?,?,?,?,?)')
+        .run(e.from, m.target.key, m.target.id, ts, lane, now, e.id);
       if (!inserted.changes) return;
     }
     if (e.from === this.key) {
@@ -329,9 +334,12 @@ export class FeedStore {
     }
     if (isPost) {
       const target = m.target ?? m.quote;
-      const inserted = this.sql(`INSERT OR IGNORE INTO posts(key,id,channel,t,ts,text,envelope,arrival,parent_key,parent_id,target_key,target_id,notice_expires,inbound_lane,received_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(e.from, id, e.channel, t, ts, m.text ?? '', JSON.stringify(e), this.arrival(),
-        m.parent?.key ?? null, m.parent?.id ?? null, target?.key ?? null, target?.id ?? null, expires, lane, now);
+      const source = t === 'repost' && m.sourceId ? rocketPostIdentity(m.sourceId, e.from) : null;
+      const sourceTime = source && Math.abs(source.ts - ts) <= 300_000 ? source.ts : null;
+      const inserted = this.sql(`INSERT OR IGNORE INTO posts(key,id,channel,t,ts,text,envelope,arrival,parent_key,parent_id,
+        target_key,target_id,notice_expires,inbound_lane,received_at,source_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(e.from, id, e.channel, t, ts, m.text ?? '', JSON.stringify(e), this.arrival(),
+          m.parent?.key ?? null, m.parent?.id ?? null, target?.key ?? null, target?.id ?? null, expires, lane, now, sourceTime);
       if (!inserted.changes) return;
       const mentioned = new Set(m.text ? this.handles(m.text) : []);
       if (m.parent) mentioned.add(m.parent.key);

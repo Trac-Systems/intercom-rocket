@@ -15,6 +15,12 @@ const short = (value, max, multiline = false) => typeof value === 'string' && va
 export const isHandle = value => short(value, 24) && /^[a-z0-9_]{2,24}$/.test(value);
 export const isId = value => short(value, 192) && /^[A-Za-z0-9_.:@-]+$/.test(value);
 export const isRef = ref => fields(ref, ['key', 'id']) && isKey(ref.key) && isId(ref.id);
+export function rocketPostIdentity(id, author) {
+  const match = /^([a-f0-9]{64}):([0-9]+):[a-z0-9]{0,8}:rocket:(owner|agent|app)$/u.exec(id);
+  if (!match || match[1] !== author) return null;
+  const ts = Number(match[2]);
+  return Number.isSafeInteger(ts) ? { ts, kind: match[3] } : null;
+}
 const topic = value => short(value, 40) && /^[\p{L}\p{N}_-]+$/u.test(value);
 const asset = value => short(value, 160) && /^[a-z0-9_-]+:[A-Za-z0-9._:-]+$/.test(value);
 const ticker = item => fields(item, ['sym', 'asset']) && short(item.sym, 16) &&

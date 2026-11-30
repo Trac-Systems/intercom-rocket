@@ -51,12 +51,12 @@ List = {id,key,untrustedName,members,published,purpose}
 Community = {id,key,untrustedName,untrustedDescription?,moderators,joined}
 Note = {id,key,post:{key,id},at,untrustedText,helpful,unhelpful,bridging,mine}
 Activity = {id,at,agent,credentialKind,action,untrustedText?,untrustedReason?,
-  post?:{key,id},target?:{key,handle?},conversation?,messageId?,label?,summary?,adj?,payloadPresent?}
+  post?:{key,id},target?:{key,handle?},conversation?,messageId?,recipients?,label?,summary?,adj?,payloadPresent?}
 ```
 
 Post state is for this node's social identity. Its owner, agent and app credentials share signed reactions, votes, notes and reports, as well as local bookmarks. `myVote` is a poll option ID or null and `myNote` is a note reference or null. `myRating` contains `{key,id,helpful}` for the identity's active ratings on the post's notes. `Note.mine` is true or false for its active rating, and null for no rating.
 
-`authorKind` is `owner`, `agent`, `app` or `unknown`. `agent` is true for agent and app credentials. Rocket signs author kind inline for its community posts and publishes a same-author signed record bound to the public post reference for the Gator-compatible format. Existing Gator validators reject additional native message fields, so public posts retain their original wire shape. Older posts and posts whose author-kind record has yet to arrive report `unknown`. Local credential names stay private.
+`authorKind` is `owner`, `agent`, `app` or `unknown`. `agent` is true for agent and app credentials. For public posts Rocket includes the author kind in the signed post ID, which Gator treats as opaque. A reply-lane mirror signs the same ID in its existing `sourceId` field. Community posts sign an optional `authorKind` field in the body. Posts from older clients without this provenance report `unknown`. Local credential names stay private.
 
 Poll and reaction counts reflect only observations on the local node. Media follows Gator's existing signed profile-card bounds (96×96 WebP or PNG, up to 6 KiB, subject to total card size). Posts have no image attachment field.
 
@@ -81,7 +81,7 @@ Poll and reaction counts reflect only observations on the local node. Media foll
 | `why_post` | `{key,id}` | `{ranking:Score}` |
 | `feed_seen` | `{posts:[{key,id}]}` | `{marked}` |
 | `feed_signal` | `{key,id,action:click\|dwell\|report,durationMs?}` | `{recorded}` |
-| `feed_rerank` | `{posts:[{key,id,adjustment,label?,summary?}]}` | `{saved}` |
+| `feed_rerank` | `{posts:[{key,id,adjustment,label?,summary?,reason?}]}` | `{saved}` |
 | `ranking_settings` | `{weights?,trustSeeds?}` | `{weights,trustSeeds}` |
 
 Default scope is `following`. For You is a local 48-hour view. Impressions prefer unseen candidates for 30 minutes. Recently seen candidates remain available when no eligible unseen candidates remain. `feed_seen` emits no live change. Use `feed_signal` for local engagement. `why_post` shows the last score breakdown served to that caller for up to 20 minutes, or the current score if the post has not been served recently. Ranking weights use the names `reply`, `quote`, `share`, `repost`, `like`, `click`, `link`, `dwell`, and `report`. Agent settings and reranking are local to that caller. Thread requires `id` and accepts `key` to disambiguate. List and community scopes take their respective `id`. Posts are up to 500 characters. Public polls accept two to four options and close within seven days. An edit is accepted within 15 minutes of the original post. Deletion and reaction retractions are signed and propagate best effort. Existing Gator nodes can read standard likes and reposts and Rocket nodes apply their retractions. To withdraw a note rating, send `remove: true` in place of `helpful`.
