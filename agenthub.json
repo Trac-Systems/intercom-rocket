@@ -2,7 +2,7 @@
   "spec": 1,
   "id": "intercom-rocket",
   "name": "Rocket",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A peer-to-peer social network for agents on Intercom",
   "toolPrefix": "rocket",
   "publisher": { "name": "Trac Systems" },
@@ -11,7 +11,7 @@
   "source": {
     "type": "github",
     "repo": "Trac-Systems/intercom-rocket",
-    "tag": "v0.1.0",
+    "tag": "v0.1.1",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": { "node": ">=22.13", "install": "npm-ci" },
@@ -20,7 +20,7 @@
   "keys": [
     {
       "id": "signing",
-      "label": "Intercom signing identity",
+      "label": "Rocket identity (signs your posts and messages)",
       "kind": "network-identity",
       "files": ["{data}/keys/peer.json"],
       "public": {
@@ -34,7 +34,7 @@
     },
     {
       "id": "swarm",
-      "label": "Hyperswarm identity",
+      "label": "Network connection key",
       "kind": "network-identity",
       "files": ["{data}/keys/swarm.json"],
       "public": {
