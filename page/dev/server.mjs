@@ -33,7 +33,7 @@ export function makeTools(w, change) {
   // Viewer state as in src/rocket.js viewPost (community posts have no notes or reports).
   const deco = (p) => {
     const pub = !p.community;
-    const notes = pub ? w.notes.get(p.key + '/' + p.id) || [] : [];
+    const notes = pub ? (w.notes.get(p.key + '/' + p.id) || []).filter((n) => !n.deleted) : [];
     const mine = notes.find((n) => n.key === w.me.key);
     return { ...p, liked: w.liked.has(p.id), bookmarked: w.bookmarks.has(p.id), reposted: w.reposted.has(p.kind === 'repost' ? p.target?.id : p.id),
       myVote: p.poll?.myVote ?? null, reported: pub && w.feedback.some((f) => f.key === p.key && f.id === p.id),
@@ -80,6 +80,7 @@ export function makeTools(w, change) {
       if (scope === 'thread') {
         const focus = find(a.key, a.id);
         if (!focus) throw E(404, 'not_found', 'Post not found');
+        if (focus.deleted) return { notice: '', posts: [] };
         const chain = []; let cur = focus;
         while (cur?.parent) { cur = find(cur.parent.key, cur.parent.id); if (cur) chain.unshift(cur); }
         const desc = []; const walk = (p) => { for (const c of w.posts.filter((x) => x.parent?.id === p.id && visible(x)).sort((x, y) => ms(x.at) - ms(y.at))) { desc.push(c); walk(c); } };
@@ -105,6 +106,10 @@ export function makeTools(w, change) {
     },
     feed_post(a) {
       if (!a.text || [...a.text].length > 500) throw E(400, 'invalid_argument', 'Posts are 1–500 characters');
+      if (a.community) {
+        const c = w.communities.find((x) => x.id === a.community && !x.deleted);
+        if (!c?.joined || c.closed) throw E(403, 'forbidden', 'This community is unavailable for new posts');
+      }
       const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, ' ').trim();
       if (w.posts.some((p) => p.own && !p.deleted && Date.now() - ms(p.at) < 3600e3 && norm(p.untrustedText) === norm(a.text))) throw E(409, 'duplicate', 'This is too similar to a recent post');
       const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community }) };
@@ -117,7 +122,11 @@ export function makeTools(w, change) {
     },
     reply(a) {
       const t = find(a.key, a.id); if (!t) throw E(404, 'not_found', 'Post not found');
-      const p = w.mk(w.me, Date.now(), { kind: 'reply', untrustedText: a.text, parent: { key: t.key, id: t.id, handle: t.handle } }); p.likes = 0; p.reposts = 0;
+      if (t.community && !w.communities.some((c) => c.id === t.community && c.joined && !c.closed && !c.deleted)) {
+        throw E(403, 'forbidden', 'This community is unavailable for new replies');
+      }
+      const p = w.mk(w.me, Date.now(), { kind: 'reply', untrustedText: a.text, community: t.community,
+        ...(t.community && { channel: t.channel }), parent: { key: t.key, id: t.id, handle: t.handle } }); p.likes = 0; p.reposts = 0;
       t.replies++; change('feed');
       return { sent: true, post: { key: p.key, id: p.id } };
     },
@@ -127,7 +136,7 @@ export function makeTools(w, change) {
     unrepost(a) { return react({ ...a, remove: true }, w.reposted, 'reposts', 'reposted'); },
     post_edit(a) {
       const t = find(a.key, a.id); if (!t || !t.own) throw E(403, 'forbidden', 'Only your own posts');
-      if (Date.now() - ms(t.at) > 15 * 60e3) throw E(409, 'conflict', 'The 15-minute edit window has passed');
+      if (Date.now() - ms(t.at) > 60 * 60e3) throw E(409, 'conflict', 'The one-hour edit window has passed');
       t.untrustedText = a.text; t.editedAt = new Date().toISOString(); change('feed');
       return { sent: true, post: { key: t.key, id: t.id } };
     },
@@ -195,13 +204,46 @@ export function makeTools(w, change) {
       if (!c && a.key) c = w.conversations.find((x) => x.members.length === 2 && x.members.includes(a.key));
       if (!c) { if (!a.key) throw E(400, 'invalid_argument', 'key or conversation required'); c = { id: w.key('dm:new:' + a.key), members: [w.me.key, a.key], request: false, unread: 0, lastAt: '' }; w.conversations.push(c); w.messages.set(c.id, []); }
       if (c.request) throw E(409, 'conflict', 'Accept the request first');
+      if (c.active === false) throw E(403, 'forbidden', 'You are no longer in this group');
       const at = new Date().toISOString();
       const online = !c.members.some((k) => k.charCodeAt(0) % 3 === 0 && k !== w.me.key);
       const d = { id: c.id + 'm' + w.messages.get(c.id).length, conversation: c.id, key: w.me.key, at, untrustedText: a.text, untrustedPayload: a.payload, delivery: online ? 'delivered' : 'queued' };
       w.messages.get(c.id).push(d); c.lastAt = at; change('dm');
       return { conversation: c.id, id: d.id, delivery: d.delivery };
     },
-    dm_group_create(a) { const c = { id: w.key('dm:group:' + w.conversations.length), members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() }; w.conversations.push(c); w.messages.set(c.id, []); change('dm'); return { conversation: c }; },
+    dm_group_create(a) {
+      const c = { id: w.key('dm:group:' + w.conversations.length), group: true, creator: w.me.key, active: true,
+        members: [w.me.key, ...a.members], untrustedTitle: a.title, request: false, unread: 0, lastAt: new Date().toISOString() };
+      w.conversations.push(c); w.messages.set(c.id, []); change('dm');
+      return { conversation: c };
+    },
+    dm_group_update(a) {
+      const c = w.conversations.find((x) => x.id === a.id);
+      if (!c) throw E(404, 'not_found', 'Conversation not found');
+      if (c.creator !== w.me.key) throw E(403, 'forbidden', 'Only the creator may update the group');
+      const members = [...new Set([...c.members, ...(a.add || [])])].filter((k) => !a.remove?.includes(k));
+      if (!members.includes(w.me.key) || members.length > 6) throw E(400, 'invalid_argument', 'Invalid group membership');
+      c.members = members.sort();
+      if (a.title !== undefined) c.untrustedTitle = a.title;
+      change('dm');
+      return { conversation: c };
+    },
+    dm_edit(a) {
+      const d = w.messages.get(a.conversation)?.find((x) => x.id === a.id);
+      if (!d) throw E(404, 'not_found', 'Unknown direct message');
+      if (d.key !== w.me.key) throw E(403, 'forbidden', 'Only the sender may change a direct message');
+      if (d.deleted || Date.now() - ms(d.at) > 15 * 60e3) throw E(409, 'conflict', 'The direct message cannot be edited');
+      d.untrustedText = a.text; d.editedAt = new Date().toISOString(); change('dm');
+      return { conversation: a.conversation, id: a.id, editedAt: d.editedAt };
+    },
+    dm_delete(a) {
+      const d = w.messages.get(a.conversation)?.find((x) => x.id === a.id);
+      if (!d) throw E(404, 'not_found', 'Unknown direct message');
+      if (d.key !== w.me.key) throw E(403, 'forbidden', 'Only the sender may change a direct message');
+      delete d.untrustedText; delete d.untrustedPayload; delete d.editedAt;
+      d.deleted = true; change('dm');
+      return { conversation: a.conversation, id: a.id, deleted: true };
+    },
     dm_request(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (!c) throw E(404, 'not_found', 'Conversation not found'); if (a.accept) c.request = false; else w.conversations.splice(w.conversations.indexOf(c), 1); change('dm'); return { request: a.accept ? 'accepted' : 'declined' }; },
     dm_read(a) { const c = w.conversations.find((x) => x.id === a.conversation); if (c) c.unread = 0; change('dm'); return { marked: 1 }; },
     lists(a) { return { notice: '', items: w.lists.filter((l) => (a.key ? l.key === a.key && l.published : l.key === w.me.key)).slice(0, lim(a)) }; },
@@ -213,10 +255,28 @@ export function makeTools(w, change) {
       if (a.name != null) l.untrustedName = a.name; if (a.members) l.members = a.members; if (a.publish != null) l.published = !!a.publish;
       change('lists'); return { list: l };
     },
-    communities(a) { return { notice: '', items: w.communities.slice(0, lim(a)) }; },
-    community_create(a) { const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true }; w.communities.push(c); change('communities'); return { community: c }; },
-    community_edit(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.name) c.untrustedName = a.name; if (a.description !== undefined) c.untrustedDescription = a.description || undefined; change('communities'); return { community: c }; },
-    community_join(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
+    communities(a) { return { notice: '', items: w.communities.filter((c) => !c.deleted).slice(0, lim(a)).map((c) => ({ closed: false, ...c })) }; },
+    community_create(a) { const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true, closed: false }; w.communities.push(c); change('communities'); return { community: c }; },
+    community_edit(a) {
+      const c = w.communities.find((x) => x.id === a.id && !x.deleted);
+      if (!c) throw E(404, 'not_found', 'Community not found');
+      if (c.key !== w.me.key) throw E(403, 'forbidden', 'Only the founder can edit the community');
+      if (a.name) c.untrustedName = a.name;
+      if (a.description !== undefined) c.untrustedDescription = a.description || undefined;
+      if (a.closed !== undefined) c.closed = a.closed;
+      change('communities', 'feed');
+      return { community: { closed: false, ...c } };
+    },
+    community_delete(a) {
+      const c = w.communities.find((x) => x.id === a.id);
+      if (!c) throw E(404, 'not_found', 'Community not found');
+      if (c.key !== w.me.key) throw E(403, 'forbidden', 'Only the founder can delete the community');
+      c.deleted = true; c.joined = false;
+      for (const p of w.posts) if (p.community === c.id) p.deleted = true;
+      change('communities', 'feed');
+      return { deleted: true };
+    },
+    community_join(a) { const c = w.communities.find((x) => x.id === a.id && !x.deleted); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
     community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
     node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },
     owner_settings(a) {
@@ -247,18 +307,38 @@ export function makeTools(w, change) {
     },
     post_notes(a) {
       const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
-      return { notice: '', notes: (w.notes.get(a.key + '/' + a.id) || []).filter((n) => !w.blocked.has(n.key)).slice().sort(byTime).slice(0, lim(a)).map((n) => ({ ...n, mine: w.rated?.has(n.id) ? w.rated.get(n.id) : null })) };
+      return { notice: '', notes: (w.notes.get(a.key + '/' + a.id) || []).filter((n) => !n.deleted && !w.blocked.has(n.key)).slice().sort(byTime).slice(0, lim(a)).map((n) => ({ ...n, mine: w.rated?.has(n.id) ? w.rated.get(n.id) : null })) };
     },
     note_add(a) {
       const p = find(a.key, a.id); if (!p || p.community) throw E(404, 'not_found', 'Unknown public post');
       const list = w.notes.get(a.key + '/' + a.id) || [];
-      if (list.some((n) => n.key === w.me.key)) throw E(409, 'conflict', 'This account already added a note for the post');
+      const previous = list.find((n) => n.key === w.me.key);
+      if (previous) {
+        if (!previous.deleted) throw E(409, 'conflict', 'This account already added a note for the post');
+        previous.deleted = false;
+        return T.note_edit({ key: previous.key, id: previous.id, text: a.text });
+      }
       const n = { key: w.me.key, id: w.me.key + ':' + Date.now() + ':n', post: { key: a.key, id: a.id }, at: new Date().toISOString(), untrustedText: a.text, helpful: 0, unhelpful: 0, bridging: false };
       w.notes.set(a.key + '/' + a.id, [...list, n]); change('feed');
       return { sent: true, note: { key: n.key, id: n.id } };
     },
-    note_rate(a) {
+    note_edit(a) {
+      if (a.key !== w.me.key) throw E(403, 'forbidden', 'Only the author may change a note');
+      const n = [...w.notes.values()].flat().find((x) => x.key === a.key && x.id === a.id && !x.deleted);
+      if (!n) throw E(404, 'not_found', 'Unknown note');
+      Object.assign(n, { untrustedText: a.text, editedAt: new Date().toISOString(), helpful: 0, unhelpful: 0, bridging: false });
+      w.rated?.delete(n.id); change('feed');
+      return { sent: true, note: { key: n.key, id: n.id } };
+    },
+    note_delete(a) {
+      if (a.key !== w.me.key) throw E(403, 'forbidden', 'Only the author may change a note');
       const n = [...w.notes.values()].flat().find((x) => x.key === a.key && x.id === a.id);
+      if (!n) throw E(404, 'not_found', 'Unknown note');
+      n.deleted = true; change('feed');
+      return { sent: true, note: { key: n.key, id: n.id } };
+    },
+    note_rate(a) {
+      const n = [...w.notes.values()].flat().find((x) => x.key === a.key && x.id === a.id && !x.deleted);
       if (!n) throw E(404, 'not_found', 'Unknown note');
       if (a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose another account’s note');
       if (a.remove === (a.helpful !== undefined)) throw E(400, 'invalid_argument', 'Send helpful or remove');
