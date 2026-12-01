@@ -5,6 +5,7 @@ import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rmSync } from 'node:fs';
 import { writePrivate } from '../packages/social-addon/src/files.js';
+import { BANNER_MAX_BASE64 } from '../packages/social/src/banner.js';
 import { OWNER } from './rocket.js';
 import { ApiError, digest, fields, object, requireThat } from './shared.js';
 import { callTool, errorResult, toolsFor } from './tools.js';
@@ -43,15 +44,15 @@ function setBounded(map, key, value, max) {
   map.set(key, value);
 }
 
-async function body(req) {
+async function body(req, max = limit) {
   requireThat(/^application\/json(?:[;\s]|$)/iu.test(req.headers['content-type'] ?? ''),
     'unsupported_media_type', 'Send application/json');
-  requireThat(Number(req.headers['content-length'] ?? 0) <= limit, 'too_large', 'Request body is too large');
+  requireThat(Number(req.headers['content-length'] ?? 0) <= max, 'too_large', 'Request body is too large');
   const chunks = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > limit) {
+    if (size > max) {
       req.resume();
       throw new ApiError('too_large', 'Request body is too large');
     }
@@ -254,16 +255,18 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
         return ok(res, { tools: toolsFor(caller) });
       }
       if (path === api + 'events' && method === 'GET') return live(res, auth);
-      const hash = /^\/api\/v1\/avatars\/([a-f0-9]{64})$/u.exec(path);
-      if (hash && (method === 'GET' || method === 'HEAD')) {
-        const image = service.avatar(hash[1]);
-        requireThat(image, 'not_found', 'Unknown avatar');
+      const media = /^\/api\/v1\/(avatars|banners)\/([a-f0-9]{64})$/u.exec(path);
+      if (media && (method === 'GET' || method === 'HEAD')) {
+        const [, kind, hash] = media;
+        const image = kind === 'avatars' ? service.avatar(hash) : await service.banner(hash);
+        requireThat(image, 'not_found', kind === 'avatars' ? 'Unknown avatar' : 'Unknown banner');
         res.writeHead(200, { 'content-type': image.type, 'content-length': image.bytes.length });
         return res.end(method === 'HEAD' ? undefined : image.bytes);
       }
       const match = /^\/api\/v1\/tools\/([a-z_]{1,64})$/u.exec(path);
       if (match && method === 'POST') {
-        const result = await callTool(service, caller, match[1], await body(req));
+        const name = match[1];
+        const result = await callTool(service, caller, name, await body(req, name === 'profile' ? limit + BANNER_MAX_BASE64 : limit));
         return json(res, result.ok ? 200 : errors[result.error.code], result);
       }
       throw new ApiError('not_found', 'Not found');

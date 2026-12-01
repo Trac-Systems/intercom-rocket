@@ -83,7 +83,7 @@ class RocketService extends EventEmitter {
           .all(this.me, cursor?.ts ?? Number.MAX_SAFE_INTEGER, cursor?.id ?? '', this.now() - DAY);
       },
       replayIdentity: () => {
-        const rows = this.sql("SELECT envelope FROM social_outbox WHERE slot IN ('card','announce')").all();
+        const rows = this.sql("SELECT envelope FROM social_outbox WHERE slot IN ('card','announce','banner_ref')").all();
         for (const row of rows) transport.rebroadcast(JSON.parse(row.envelope));
       },
       communityReplay: channel => this.sql(`SELECT envelope FROM rocket_extensions WHERE key=? AND channel=? AND ts>=?
@@ -105,6 +105,7 @@ class RocketService extends EventEmitter {
     this.ownFollows = new Map();
     this.baseTools = new Map(tools.map(tool => [tool.name, tool.call.bind(tool)]));
     this.onActivity = activity => this.activity(activity);
+    this.onBanner = () => this.changed('profiles', 'directory');
     this.onShare = ({ key, id, from, ts }) => {
       if (this.followed(from) || from === this.social.rootKey) {
         this.sql('INSERT OR IGNORE INTO rocket_shares VALUES(?,?,?,?)').run(key, id, from, ts);
@@ -116,6 +117,7 @@ class RocketService extends EventEmitter {
 
   async start() {
     this.social.on('activity', this.onActivity);
+    this.social.on('banner-reference', this.onBanner);
     this.social.on('public-share', this.onShare);
     this.network.transport.on('peer', this.onPeer);
     const rows = this.sql('SELECT id FROM rocket_communities WHERE joined=1').all();
@@ -128,6 +130,7 @@ class RocketService extends EventEmitter {
   async close() {
     clearInterval(this.timer);
     this.social.off('activity', this.onActivity);
+    this.social.off('banner-reference', this.onBanner);
     this.social.off('public-share', this.onShare);
     this.network.transport.off('peer', this.onPeer);
     // Drain already received traffic before wiping the DM key.
@@ -145,6 +148,15 @@ class RocketService extends EventEmitter {
   avatar(hash) {
     return this.sql('SELECT 1 FROM profiles p WHERE p.avatar=? AND NOT EXISTS(SELECT 1 FROM rocket_blocks b WHERE b.key=p.key)')
       .get(hash) ? this.social.avatar(hash) : null;
+  }
+
+  async banner(hash) {
+    const visible = () => this.sql(`SELECT 1 FROM social_banner_refs b JOIN profiles p
+      ON p.key=b.author AND p.card_id=b.revision
+      WHERE b.hash=? AND NOT EXISTS(SELECT 1 FROM rocket_blocks WHERE key=p.key)`).get(hash);
+    if (!visible()) return null;
+    const image = await this.social.banner(hash);
+    return image && visible() ? image : null;
   }
 
   #currentRules() {
@@ -201,7 +213,7 @@ class RocketService extends EventEmitter {
 
   async base(name, args) {
     const result = await this.baseTools.get(name)(args);
-    requireThat(!result.isError, result.value?.sent === false ? 'rate_limited' : 'invalid_argument',
+    requireThat(!result.isError, result.value?.sent === false && !result.invalidArgument ? 'rate_limited' : 'invalid_argument',
       result.value?.error ?? 'The operation could not be completed');
     return result.value;
   }

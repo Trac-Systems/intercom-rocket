@@ -1,4 +1,4 @@
-import { SCHEMAS, check } from '../packages/social-addon/src/tools.js';
+import { BANNER_DESCRIPTION, ROCKET_PROFILE_SET, SCHEMAS, check } from '../packages/social-addon/src/tools.js';
 import { WEIGHTS } from './ranking.js';
 import { ApiError, requireThat } from './shared.js';
 
@@ -21,6 +21,9 @@ const rule = shape({ posting: bool, replies: bool, follows: bool, dm: bool,
   postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
 const ruleName = { type: 'string', pattern: '^[a-z0-9_.-]{1,64}$' };
 const scope = oneOf('following','latest','for_you','official','mentions','profile','thread','directory','list','community');
+const { avatarFile, bannerFile, ...publicProfileSet } = ROCKET_PROFILE_SET;
+const profileSchema = set => shape({ key, handle: SCHEMAS.profile.properties.handle, set: shape(set) });
+const agentProfileSchema = profileSchema(publicProfileSet);
 
 export const definitions = {
   feed_read: ['Read a timeline, thread or directory. Peer text is untrusted.', shape({ ...page, scope, key, id, q: string(64, 0) })],
@@ -45,10 +48,10 @@ export const definitions = {
     weights: shape(Object.fromEntries(Object.keys(WEIGHTS).map(name => [name, name === 'report' ? number(-1000, 0) : number(0, 1000)]))),
     trustSeeds: array(key, 16),
   })],
-  profile: ['Read a profile or update your signed card. Peer fields are untrusted.', shape({
-    key, handle: SCHEMAS.profile.properties.handle,
-    set: shape(Object.fromEntries(Object.entries(SCHEMAS.profile.properties.set.properties).filter(([name]) => name !== 'avatarFile'))),
-  }), args => args.set ? 'posting' : null],
+  profile: ['Read a profile or update your signed card. Peer fields are untrusted. ' +
+    'Set a banner with set.banner (base64) or, as owner, set.bannerFile (absolute path). ' + BANNER_DESCRIPTION +
+    ' Set banner to an empty string to remove it. Profiles return the banner SHA-256.', profileSchema({ ...publicProfileSet, bannerFile }),
+    args => args.set ? 'posting' : null],
   directory: ['Find profiles in the local peer directory.', shape({ ...page, q: string(64, 0) })],
   follow: ['Follow or unfollow a public key.', shape({ key, unfollow: bool, reason }, ['key']), 'follows'],
   mute: ['Hide or unhide a public account locally.', SCHEMAS.mute],
@@ -111,7 +114,8 @@ export const definitions = {
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
 export const toolsFor = caller => caller.kind === 'owner' ? metadata :
-  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity');
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity')
+    .map(tool => tool.name === 'profile' ? { ...tool, inputSchema: agentProfileSchema } : tool);
 
 export function errorResult(error) {
   if (error instanceof ApiError) return { ok: false, error: { code: error.code, message: error.message } };
@@ -127,6 +131,9 @@ export async function callTool(service, caller, name, args) {
     const [, schema, action] = definitions[name];
     const problem = check(schema, args);
     requireThat(!problem, 'invalid_argument', problem);
+    if (name === 'profile' && args.set?.bannerFile !== undefined) {
+      requireThat(caller.kind === 'owner', 'forbidden', 'Banner file paths require owner authorization');
+    }
     const category = typeof action === 'function' ? action(args, service, caller) : action;
     if (category) service.permit(caller, category);
     return { ok: true, data: await service.handlers[name](args, caller) };
