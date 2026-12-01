@@ -203,8 +203,8 @@ export class Ranking {
     const authors = new Map();
     const branches = new Set();
     const results = [];
-    const candidates = unseen.length ? unseen : recent;
-    while (candidates.length && results.length < limit) {
+    while ((unseen.length || recent.length) && results.length < limit) {
+      const candidates = unseen.length ? unseen : recent;
       let index = 0;
       let highest = -Infinity;
       let chosenFactor = 1;

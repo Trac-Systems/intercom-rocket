@@ -14,7 +14,7 @@ const latest = (node, ref) => tool(node, 'feed_read', { scope: 'latest' }).then(
 const denied = (node, caller, operation, args = {}) =>
   callTool(node.extension, caller, operation, args).then(result => result.error?.code);
 
-test('For You keeps a readable fallback and ages impressions without invalidating feeds', async t => {
+test('For You fills the feed with recently seen posts and ages impressions without invalidating feeds', async t => {
   let now = Date.now();
   const env = await fixture(t);
   const node = await env.node('ranked', { clock: () => now });
@@ -25,14 +25,29 @@ test('For You keeps a readable fallback and ages impressions without invalidatin
   node.extension.on('change', areas => events.push(areas));
   assert.equal((await tool(node, 'feed_seen', { posts: [first] })).marked, 1);
   assert.equal((await tool(node, 'feed_seen', { posts: [first] })).marked, 0);
-  assert.deepEqual(await ranked(OWNER), [second.id]);
+  assert.deepEqual(await ranked(OWNER), [second.id, first.id]);
   assert.equal((await ranked(AGENT)).length, 2);
   assert.equal((await tool(node, 'feed_seen', { posts: [second] })).marked, 1);
   assert.equal((await ranked(OWNER)).length, 2);
   now += IMPRESSION_WINDOW;
   assert.equal((await tool(node, 'feed_seen', { posts: [second] })).marked, 1);
-  assert.deepEqual(await ranked(OWNER), [first.id]);
+  assert.deepEqual(await ranked(OWNER), [first.id, second.id]);
   assert.equal(events.length, 0);
+});
+
+test('For You retains acknowledged posts when the owner publishes another post', async t => {
+  const env = await fixture(t);
+  const node = await env.node('for-you-after-post');
+  const args = { scope: 'for_you', limit: 100 };
+  await tool(node, 'feed_post', { text: 'Opening times for the local library' });
+  await tool(node, 'feed_post', { text: 'The tram schedule changes this weekend' });
+  const before = (await tool(node, 'feed_read', args)).posts.map(({ key, id }) => ({ key, id }));
+  assert.equal(before.length, 2);
+  assert.equal((await tool(node, 'feed_seen', { posts: before })).marked, before.length);
+  const { post } = await tool(node, 'feed_post', { text: 'The market opens early tomorrow' });
+  const after = (await tool(node, 'feed_read', args)).posts.map(({ key, id }) => ({ key, id }));
+  assert.deepEqual(after[0], post);
+  assert.deepEqual(new Set(after.slice(1).map(row => row.id)), new Set(before.map(row => row.id)));
 });
 
 test('agent and app activity preserves reasons, permissions, ordering and DM privacy', async t => {

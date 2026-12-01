@@ -46,7 +46,7 @@ test('agents share the feature handlers with the owner and keep local settings s
   assert.equal((await tool(node, 'ranking_settings', {}, AGENT)).weights.like, 2);
   assert.equal((await tool(node, 'ranking_settings', {}, OTHER)).weights.like, 0.708);
   assert.equal((await tool(node, 'feed_seen', { posts: [second] }, AGENT)).marked, 1);
-  assert.ok(!(await tool(node, 'feed_read', { scope: 'for_you' }, AGENT)).posts.some(post => post.id === second.id));
+  assert.deepEqual((await tool(node, 'feed_read', { scope: 'for_you' }, AGENT)).posts.map(post => post.id), [ref.id, second.id]);
   await tool(node, 'keyword_mutes', { add: ['launch'] }, AGENT);
   assert.equal((await tool(node, 'search', { q: 'rocket' }, AGENT)).posts.length, 0);
   assert.equal((await tool(node, 'search', { q: 'rocket' }, OWNER)).posts.length, 1);
@@ -168,7 +168,7 @@ test('For You uses social proof, mutual follows and personalized trust before ra
   assert.ok(!ranked.some(row => row.id === unrelated.id));
   await tool(a, 'feed_seen', { posts: [parent] });
   const after = (await tool(a, 'feed_read', { scope: 'for_you' })).posts;
-  assert.ok(!after.some(row => row.id === parent.id || row.id === reply.id));
+  assert.ok(after.findIndex(row => row.id === connected.id) < after.findIndex(row => row.id === parent.id));
   assert.ok((await tool(a, 'who_to_follow')).accounts.some(row => row.key === c.publicKey));
 
   await tool(b, 'peer_feedback', connected);
