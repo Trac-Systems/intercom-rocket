@@ -117,13 +117,14 @@ export class DirectMessages {
   #running;
   #timer;
 
-  constructor({ wallet, me, sql, transaction, onCommit, followed, blocked, notify, network, now, changed, log }) {
+  constructor({ wallet, me, sql, transaction, onCommit, followed, blocked, receiveBlocked = blocked, notify, network, now, changed, log }) {
     this.me = me;
     this.sql = sql;
     this.transaction = transaction;
     this.onCommit = onCommit;
     this.followed = followed;
     this.blocked = blocked;
+    this.receiveBlocked = receiveBlocked;
     this.notify = notify;
     this.network = network;
     this.now = now;
@@ -155,8 +156,8 @@ export class DirectMessages {
     return opened(row.members, this.#publicKey, this.#secretKey);
   }
 
-  #allowed(room) {
-    return room && room.members.every(member => !this.blocked(member));
+  #allowed(room, blocked = this.blocked) {
+    return room && room.members.every(member => !blocked(member));
   }
 
   #view(row, room = this.#room(row)) {
@@ -181,18 +182,20 @@ export class DirectMessages {
     return this.#row(conversation);
   }
 
-  conversations({ limit = 20, requests = false }) {
+  conversations({ limit = 20, requests = false }, mutedKeys) {
     const rows = this.sql('SELECT * FROM rocket_dm_conversations WHERE rejected=0 AND request=? ORDER BY last_at DESC,id DESC LIMIT 1000')
       .all(+requests);
     const conversations = rows.flatMap(row => {
       const room = this.#room(row);
-      return this.#allowed(room) && room.members.length ? [this.#view(row, room)] : [];
+      return this.#allowed(room) && room.members.length &&
+        !(requests && room.members.some(key => mutedKeys?.has(key))) ? [this.#view(row, room)] : [];
     });
     return { conversations: conversations.slice(0, limit), unread: conversations.reduce((sum, row) => sum + row.unread, 0) };
   }
 
-  messages({ conversation, before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
-    this.#get(conversation);
+  messages({ conversation, before = Number.MAX_SAFE_INTEGER, limit = 20 }, mutedKeys) {
+    const { row, room } = this.#get(conversation);
+    requireThat(!row.request || !room.members.some(key => mutedKeys?.has(key)), 'not_found', 'Unknown conversation');
     const messages = this.sql(`SELECT m.*,EXISTS(SELECT 1 FROM rocket_dm_outbox o
       WHERE o.conversation=m.conversation AND o.id=m.id) OR EXISTS(SELECT 1 FROM rocket_dm_dispatch d
       WHERE d.conversation=m.conversation AND d.id=m.id AND d.kind='group_message') AS queued FROM rocket_dm_messages m
@@ -208,6 +211,15 @@ export class DirectMessages {
         }),
         ...(row.key === this.me && { delivery: row.queued ? 'queued' : 'delivered' }) }];
     }) };
+  }
+
+  filterRequestMessage(conversation, id, { mutedKeys }) {
+    const row = this.#row(conversation);
+    if (!row?.request || row.rejected) return null;
+    const room = this.#room(row);
+    if (!this.#allowed(room) || room.members.some(key => mutedKeys.has(key))) return null;
+    const message = this.#message(conversation, id);
+    return message && !message.deleted ? opened(message.ciphertext, this.#publicKey, this.#secretKey) : null;
   }
 
   activityDetails(conversation, id, includeText) {
@@ -478,7 +490,7 @@ export class DirectMessages {
     const { conversation, target, sender } = value;
     const row = this.#row(conversation);
     const room = row && this.#room(row);
-    if (row ? row.rejected || room?.creator || !this.#allowed(room) || !room.members.includes(sender) :
+    if (row ? row.rejected || room?.creator || !this.#allowed(room, this.receiveBlocked) || !room.members.includes(sender) :
       conversationId(shape([sender, this.me])) !== conversation) return false;
     const original = this.#message(conversation, target);
     return original ? this.#applyChange(value, original, sender) : this.#pendingChange(value, sender, box);
@@ -512,9 +524,9 @@ export class DirectMessages {
     if (!room?.creator || row.rejected) return false;
     const coordinator = room.creator === this.me;
     if (coordinator ? sender !== author || joined !== undefined : sender !== room.creator || joined === undefined) return false;
-    if (!verifyGroup(value) || this.blocked(author)) return false;
+    if (!verifyGroup(value) || (coordinator ? this.blocked(author) : this.receiveBlocked(author))) return false;
     if (action !== DM) return this.#receiveGroupChange(value, room, coordinator);
-    if (!this.#allowed(room)) return false;
+    if (!this.#allowed(room, this.receiveBlocked)) return false;
     const prior = this.#message(conversation, value.id);
     if (prior) return prior.key === author && prior.sent_at === value.at;
     if (coordinator ? joinedAt(room, author) !== value.epoch || value.roster > room.revision :
@@ -598,7 +610,7 @@ export class DirectMessages {
   }
 
   receive(envelope) {
-    if (envelope.from === this.me || this.blocked(envelope.from) ||
+    if (envelope.from === this.me || this.receiveBlocked(envelope.from) ||
       !fields(envelope.message, ['v', 't', 'box']) || envelope.message.t !== 'rocket_dm' || envelope.message.v !== 1) return;
     const value = opened(envelope.message.box, this.#publicKey, this.#secretKey);
     const now = this.now();
@@ -627,7 +639,7 @@ export class DirectMessages {
       }
       return;
     }
-    if (!this.#allowed(room)) return;
+    if (!this.#allowed(room, this.receiveBlocked)) return;
     const prior = this.sql('SELECT key FROM rocket_dm_messages WHERE conversation=? AND id=?').get(conversation, messageId);
     if (prior && prior.key !== sender) return;
     if (!prior) {
@@ -645,7 +657,7 @@ export class DirectMessages {
 
   #ack({ conversation, id, sender }) {
     this.onCommit(() => {
-      if (this.#acks.size < 128) {
+      if (!this.blocked(sender) && this.#acks.size < 128) {
         this.#acks.set(conversation + '/' + id + '/' + sender, { kind: ACK, sender: this.me, recipient: sender, conversation, id });
       }
     });
@@ -660,7 +672,7 @@ export class DirectMessages {
     for (const [name, ack] of [...this.#acks].slice(0, 8)) {
       this.#acks.delete(name);
       try {
-        await this.network.sendDirect(ack.recipient, sealed(ack, ack.recipient));
+        await this.network.sendDirect(ack.recipient, sealed(ack, ack.recipient), () => !this.blocked(ack.recipient));
       } catch {
         // The next delivery retry produces another acknowledgement.
       }

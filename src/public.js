@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { nearPostText } from '../packages/social/src/storage.js';
 import { extractText, isRef, isText } from '../packages/social/src/validate.js';
 import { COMMUNITY } from './network.js';
+import { filterDetailsValid, filterListCategory, filterListId, filterListParts, filterListView, preserveFilterDetails,
+  receiveFilterDetails } from './filter-lists.js';
 import { DAY, EDIT_WINDOW, authorKind, digest, fields, id, iso, keys, newerRevision, nextRevision, requireThat,
   revisionValid, short, time } from './shared.js';
 
 const kinds = {
   edit: ['id', 'text', 'originalAt'], delete: ['id'], pin: ['id'], poll: ['post', 'options', 'closesAt'],
   vote: ['post', 'option'], list: ['id', 'name', 'members', 'remove', 'purpose'],
+  filter_list_details: ['list', 'posts', 'keywords'],
   community: ['id', 'nonce', 'name', 'description', 'moderators'],
   community_state: ['id', 'nonce', 'closed', 'deleted', 'revision'],
   community_post: ['text', 'quote', 'parent', 'authorKind'], community_moderation: ['post', 'hidden'],
@@ -37,6 +40,7 @@ function valid(m, event) {
     case 'list': return id(m.id) && (m.purpose === undefined || ['feed','mute'].includes(m.purpose)) &&
       (m.remove === true ? m.name === undefined && m.members === undefined :
       m.remove === undefined && short(m.name, 80) && keys(m.members, 20));
+    case 'filter_list_details': return filterDetailsValid(m);
     case 'community': return id(m.nonce) && m.id === communityId(event.from, m.nonce) &&
       short(m.name, 80) && (m.description === undefined || short(m.description, 160)) && keys(m.moderators, 12);
     case 'community_state': return id(m.nonce) && m.id === communityId(event.from, m.nonce) && time(m.revision) &&
@@ -76,14 +80,14 @@ function closedAt(community, ts, includeClosingTick = false) {
 export class PublicEvents {
   #subscriptions = Promise.resolve();
 
-  constructor({ social, sql, now, blocked, notify, changed, rowLimit, byteLimit, onCommit, log }) {
-    Object.assign(this, { social, sql, now, blocked, notify, changed, rowLimit, byteLimit, onCommit, log });
+  constructor({ social, sql, now, blocked, receiveBlocked = blocked, notify, changed, rowLimit, byteLimit, onCommit, log }) {
+    Object.assign(this, { social, sql, now, blocked, receiveBlocked, notify, changed, rowLimit, byteLimit, onCommit, log });
     this.me = social.publicKey;
   }
 
   receive(channel, envelope) {
     const { from, message: m, ts, id: event } = envelope;
-    if (!valid(m, envelope) || this.blocked(from)) return;
+    if (!valid(m, envelope) || this.receiveBlocked(from)) return;
     const isCommunity = channel.startsWith(COMMUNITY);
     const onlyCommunity = ['community_post', 'community_moderation', 'community_reaction'].includes(m.kind);
     if (onlyCommunity && !isCommunity || isCommunity && !onlyCommunity && !['edit', 'delete'].includes(m.kind)) return;
@@ -150,7 +154,12 @@ export class PublicEvents {
           DO UPDATE SET name=excluded.name,members=excluded.members,published=1,removed=excluded.removed,
           ts=excluded.ts,event=excluded.event,purpose=excluded.purpose WHERE ${newer('rocket_lists')}`)
           .run(from, m.id, m.name ?? '', JSON.stringify(m.members ?? []), 1, +!!m.remove, ts, event, m.purpose ?? 'feed');
-        this.changed('lists', 'feed');
+        if (filterListCategory(m.id)) this.changed('lists', 'feed', 'notifications', 'dm', 'status');
+        else this.changed('lists', 'feed');
+        return;
+      case 'filter_list_details':
+        receiveFilterDetails(this.sql, envelope);
+        this.changed('lists', 'feed', 'notifications', 'dm', 'status');
         return;
       case 'community':
         this.sql(`INSERT INTO rocket_communities(id,key,name,description,moderators,ts,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id)
@@ -208,7 +217,7 @@ export class PublicEvents {
         return;
     }
     if (m.kind === 'pin') this.changed('profiles');
-    if (m.kind === 'community_post' && from !== this.me && !this.blocked(from)) {
+    if (m.kind === 'community_post' && from !== this.me && !this.receiveBlocked(from)) {
       const handle = this.sql('SELECT handle FROM profiles WHERE key=?').get(this.me)?.handle;
       const mentioned = handle && extractText(m.text).handles.includes(handle);
       if (m.parent?.key === this.me || m.quote?.key === this.me || mentioned) this.notify({ id: event,
@@ -230,6 +239,7 @@ export class PublicEvents {
   }
 
   #forgetWindow(window) {
+    preserveFilterDetails(this.sql, window);
     this.sql('DELETE FROM rocket_extensions WHERE receipt_window=?').run(window);
     this.sql('DELETE FROM rocket_extension_windows WHERE window=?').run(window);
   }
@@ -408,7 +418,7 @@ export class PublicEvents {
 
   listView(row) {
     return { id: row.id, key: row.key ?? this.me, untrustedName: row.name, members: JSON.parse(row.members),
-      published: !!row.published, purpose: row.purpose };
+      published: !!row.published, purpose: row.purpose, ...filterListView(this.sql, { ...row, key: row.key ?? this.me }) };
   }
 
   lists(caller, { key, limit = 20 }) {
@@ -418,15 +428,21 @@ export class PublicEvents {
     return { items: rows.map(row => this.listView(row)) };
   }
 
-  setList(caller, { id, name, members, publish, remove, purpose }) {
+  setList(caller, { id, name, members, publish, remove, purpose }, filter) {
+    requireThat(!id || !!filter === !!filterListCategory(id), 'invalid_argument', 'Use the filter list publishing tool for categorized lists');
     const prior = id && this.localListRow(caller, id);
     if (id) requireThat(prior, 'not_found', 'Unknown list');
     else requireThat(!this.sql('SELECT 1 FROM rocket_local_lists WHERE caller=? LIMIT 1 OFFSET 99').get(caller),
       'rate_limited', 'Local list limit reached');
-    id ??= randomUUID();
+    id ??= filter ? filterListId(filter.category, randomUUID()) : randomUUID();
+    const sendList = message => {
+      const event = this.send({ kind: 'list', id, ...message });
+      if (filter) requireThat(this.sql('SELECT event FROM rocket_lists WHERE key=? AND id=?').get(this.me, id)?.event === event.id,
+        'rate_limited', 'The signed filter list was not accepted locally');
+    };
     if (remove) {
       requireThat(prior, 'not_found', 'Unknown list');
-      if (prior.published) this.send({ kind: 'list', id, remove: true });
+      if (prior.published) sendList({ remove: true });
       this.sql('DELETE FROM rocket_local_lists WHERE caller=? AND id=?').run(caller, id);
       this.changed('lists');
       return { list: null };
@@ -435,9 +451,16 @@ export class PublicEvents {
     members ??= prior ? JSON.parse(prior.members) : [];
     purpose ??= prior?.purpose ?? 'feed';
     const published = publish ?? !!prior?.published;
+    const parts = filter ? filterListParts(name, id, filter.posts, filter.keywords) : { name };
+    name = parts.name;
     requireThat(short(name, 80) && keys(members, published ? 20 : 200), 'invalid_argument', 'A list needs a name and distinct member keys');
-    if (published) this.send({ kind: 'list', id, name, members, purpose });
-    else if (prior?.published) this.send({ kind: 'list', id, remove: true });
+    const detailsRow = { key: this.me, id, name, purpose };
+    if (parts.details && filterListView(this.sql, detailsRow).detailsPending) {
+      this.send(parts.details);
+      requireThat(!filterListView(this.sql, detailsRow).detailsPending, 'rate_limited', 'The signed filter details were not accepted locally');
+    }
+    if (published) sendList({ name, members, purpose });
+    else if (prior?.published) sendList({ remove: true });
     this.sql(`INSERT INTO rocket_local_lists VALUES(?,?,?,?,?,?,?) ON CONFLICT(caller,id)
       DO UPDATE SET name=excluded.name,members=excluded.members,published=excluded.published,ts=excluded.ts,purpose=excluded.purpose`)
       .run(caller, id, name, JSON.stringify(members), +published, this.now(), purpose);
@@ -571,6 +594,8 @@ export class PublicEvents {
       AND NOT EXISTS(SELECT 1 FROM rocket_communities c WHERE c.key=e.key AND c.event=e.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.key=e.key AND c.event=e.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_lists l WHERE l.key=e.key AND l.event=e.id)
+      AND NOT EXISTS(SELECT 1 FROM rocket_filter_list_details d JOIN rocket_lists l ON l.key=d.key
+        AND l.removed=0 AND l.purpose='mute' AND substr(l.name,-25,24)=d.digest WHERE d.key=e.key AND d.event=e.id)
       LIMIT 1024)`).run(now - cap);
   }
 }
