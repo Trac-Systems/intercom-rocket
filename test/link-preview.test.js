@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import sharp from 'sharp';
 import { firstHttpUrl, isLinkCard } from '../packages/social/src/validate.js';
 import { HTML_LIMIT, IMAGE_LIMIT, LinkPreviews, parsePreview, publicAddress } from '../src/link-preview.js';
 import { FIXTURE_IP, FIXTURE_ORIGIN, fixtureLookup, html, linkFixture } from './link-fixture.js';
@@ -44,6 +45,120 @@ test('missing metadata uses Twitter, document and host fallbacks', () => {
   assert.deepEqual(parsePreview('<title>Title</title>', url).card,
     { url: url.href, title: 'Title', description: '', site: url.hostname });
   assert.equal(parsePreview('<p>Unrelated body</p>', url), null);
+});
+
+test('a Giphy-style page prefers its direct HTTPS MP4 and leaves playback URLs untouched', async t => {
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/poster.png') return res.writeHead(404).end();
+    html(res, `
+      <meta property=og:title content="Handshake GIF">
+      <meta property=og:video content=https://giphy.example/embed/handshake>
+      <meta property=og:video:type content=text/html>
+      <meta property=og:video:width content=960>
+      <meta property=og:video content=https://media.giphy.example/handshake.webm>
+      <meta property=og:video:type content=video/webm>
+      <meta property=og:video content=http://media.giphy.example/handshake.mp4>
+      <meta property=og:video:secure_url content="https://media.giphy.example/handshake.mp4?a=1&amp;b=2">
+      <meta property=og:video:type content=video/mp4>
+      <meta property=og:video:width content=480>
+      <meta property=og:video:height content=270>
+      <meta property=og:image content=/poster.png>
+      <meta name=twitter:player:stream content=https://media.giphy.example/twitter.mp4>
+    `);
+  });
+  const preview = new LinkPreviews(site.options);
+  const { card } = await preview.fetch('https://giphy.example/gifs/handshake', 'caller');
+  assert.deepEqual(card.media, { url: 'https://media.giphy.example/handshake.mp4?a=1&b=2',
+    type: 'video', width: 480, height: 270 });
+  assert.deepEqual(site.requests.map(row => row.path), ['/gifs/handshake', '/poster.png']);
+});
+
+test('a Tenor-style page keeps its still image and takes a separate GIF from OG type metadata', async t => {
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/still.jpg') return res.writeHead(404).end();
+    html(res, `
+      <meta property=og:title content="Dancing GIF">
+      <meta property=og:image content=/still.jpg>
+      <meta property=og:image:type content=image/jpeg>
+      <meta property=og:image:width content=200>
+      <meta property=og:image content=https://media.tenor.example/dancing>
+      <meta property=og:image:type content="image/gif; charset=utf-8">
+      <meta property=og:image:width content=4096>
+      <meta property=og:image:height content=4097>
+      <meta name=twitter:player:stream content=https://media.tenor.example/dancing.mp4>
+    `);
+  });
+  const preview = new LinkPreviews(site.options);
+  const { card } = await preview.fetch('https://tenor.example/view/dancing', 'caller');
+  assert.deepEqual(card.media, { url: 'https://media.tenor.example/dancing', type: 'gif', width: 4096 });
+  assert.deepEqual(site.requests.map(row => row.path), ['/view/dancing', '/still.jpg']);
+});
+
+test('the existing GIF thumbnail fetch discovers the type and encodes only the first frame', async t => {
+  // Two 2×2 frames, red followed by green.
+  const gif = Buffer.from('R0lGODlhAgACAIAAAExpcf8AACH/C05FVFNDQVBFMi4wAwEAAAAh+QQFCgAAACwAAAAAAgACAAACAoxTACH5BAUKAAAALAAAAAACAAIAgExpcQD/AAICjFMAOw==', 'base64');
+  assert.equal((await sharp(gif).metadata()).pages, 2);
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/animation') return res.writeHead(200, { 'content-type': 'image/gif' }).end(gif);
+    if (req.url === '/large-gif') return res.writeHead(200, { 'content-type': 'image/gif', 'content-length': IMAGE_LIMIT + 1 }).end();
+    if (req.url === '/view/large') return html(res, '<title>Large GIF</title><meta property=og:image content=/large-gif>');
+    html(res, '<title>Animated preview</title><meta property=og:image content=/animation>' +
+      '<meta property=og:image:width content=2><meta property=og:image:height content=2>');
+  });
+  const preview = new LinkPreviews(site.options);
+  const { card, image } = await preview.fetch('https://tenor.example/view/frames', 'caller');
+  assert.deepEqual(card.media, { url: 'https://tenor.example/animation', type: 'gif', width: 2, height: 2 });
+  assert.equal(card.image, image.hash);
+  assert.deepEqual([image.type, image.width, image.height], ['image/webp', 2, 2]);
+  const [r, g, b] = await sharp(image.bytes).raw().toBuffer();
+  assert.ok(r > 200 && g < 50 && b < 50, 'thumbnail pixels are from the red first frame');
+  const large = await preview.fetch('https://tenor.example/view/large', 'caller');
+  assert.deepEqual(large.card.media, { url: 'https://tenor.example/large-gif', type: 'gif' });
+  assert.equal(large.card.image, undefined);
+  assert.deepEqual(site.requests.map(row => row.path), ['/view/frames', '/animation', '/view/large', '/large-gif']);
+});
+
+test('Twitter stream fallback handles an extensionless HTTPS URL without fetching playback media', async t => {
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/poster') return res.writeHead(302, { location: 'https://streams.example/raw/clip' }).end();
+    html(res, `
+      <title>Player</title>
+      <meta property=og:video content=http://streams.example/insecure.mp4>
+      <meta property=og:video content=https://streams.example/embed.html>
+      <meta property=og:video:type content=text/html>
+      <meta name=twitter:player content=https://streams.example/embed>
+      <meta name=twitter:player:stream content=https://streams.example/raw/clip>
+      <meta name=twitter:player:width content=320>
+      <meta name=twitter:player:height content=1.5>
+      <meta property=og:image content=/poster>
+    `);
+  });
+  const { card } = await new LinkPreviews(site.options).fetch('https://news.example/clip', 'caller');
+  assert.deepEqual(card.media, { url: 'https://streams.example/raw/clip', type: 'video', width: 320 });
+  assert.equal(card.image, undefined);
+  assert.deepEqual(site.requests.map(row => row.path), ['/clip', '/poster']);
+});
+
+test('invalid media URLs are omitted and wire validation enforces strict media fields and sizes', () => {
+  const url = new URL(FIXTURE_ORIGIN);
+  const prefix = 'https://media.example/clip.mp4?data=';
+  const max = prefix.padEnd(2048, 'a');
+  const oversized = max + 'a';
+  for (const address of ['http://media.example/clip.mp4', 'https://name:password@media.example/clip.mp4', oversized]) {
+    const markup = '<title>Clip</title><meta property=og:video content="' + address + '">';
+    assert.equal(parsePreview(markup, url).card.media, undefined);
+  }
+  assert.equal(parsePreview('<meta property=og:image content=http://media.example/clip.gif>' +
+    '<meta property=og:image:type content=image/gif>', url).card.media, undefined);
+  const card = parsePreview('<title>Clip</title>', url).card;
+  const media = { url: max, type: 'video', width: 1, height: 4096 };
+  assert.ok(isLinkCard({ ...card, media }));
+  assert.ok(isLinkCard({ ...card, media: { url: max, type: 'gif' } }));
+  for (const patch of [
+    { url: oversized }, { url: max.replace('https:', 'http:') }, { url: 'data:image/gif;base64,abc' },
+    { type: 'embed' }, { width: '320' }, { width: 0 }, { width: 4097 }, { height: 1.5 }, { height: null }, { extra: 'unexpected' },
+  ]) assert.equal(isLinkCard({ ...card, media: { ...media, ...patch } }), false);
+  assert.equal(isLinkCard({ ...card, media: null }), false);
 });
 
 test('limits card fields and refuses untyped, inherited, extra and overlong values', () => {

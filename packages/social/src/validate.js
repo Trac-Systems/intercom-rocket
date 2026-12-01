@@ -35,6 +35,7 @@ export function isHttpUrl(value) {
 }
 
 export const LINK_CARD_LIMITS = { url: 2048, title: 120, description: 240, site: 60 };
+export const LINK_CARD_MEDIA_SIZE = 4096;
 
 export function linkCardUrl(value) {
   if (!isHttpUrl(value)) return null;
@@ -42,11 +43,19 @@ export function linkCardUrl(value) {
   return !url.username && !url.password && isHttpUrl(url.href) ? url : null;
 }
 
+export const isLinkCardMediaSize = value => Number.isInteger(value) && value >= 1 && value <= LINK_CARD_MEDIA_SIZE;
+
+function isLinkCardMedia(media) {
+  return fields(media, ['url', 'type', 'width', 'height']) && linkCardUrl(media.url)?.protocol === 'https:' &&
+    (media.type === 'gif' || media.type === 'video') &&
+    optional(media.width, isLinkCardMediaSize) && optional(media.height, isLinkCardMediaSize);
+}
+
 export function isLinkCard(card) {
   const { title, description, site } = LINK_CARD_LIMITS;
-  return fields(card, ['url', 'title', 'description', 'site', 'image']) && !!linkCardUrl(card.url) &&
+  return fields(card, ['url', 'title', 'description', 'site', 'image', 'media']) && !!linkCardUrl(card.url) &&
     short(card.title, title) && (card.description === '' || short(card.description, description)) &&
-    short(card.site, site) && optional(card.image, isKey);
+    short(card.site, site) && optional(card.image, isKey) && optional(card.media, isLinkCardMedia);
 }
 
 // Match explicit URI schemes, including those inside Markdown link destinations.

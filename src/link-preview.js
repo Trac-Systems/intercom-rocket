@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { SAXParser } from 'parse5-sax-parser';
-import { isLinkCard, LINK_CARD_LIMITS, linkCardUrl } from '../packages/social/src/validate.js';
+import { isLinkCard, isLinkCardMediaSize, LINK_CARD_LIMITS, linkCardUrl } from '../packages/social/src/validate.js';
 import { cardThumbnail } from './card-thumbnail.js';
 import { ApiError } from './shared.js';
 
@@ -56,8 +56,10 @@ function requestResource(protocol, options, onResponse) {
 const htmlTypes = new Set(['text/html', 'application/xhtml+xml']);
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const redirectStatus = new Set([301, 302, 303, 307, 308]);
+const contentType = (header = '') => header.split(';', 1)[0].trim().toLowerCase();
+const videoPath = /\.(?:mp4|m4v|webm|ogv)$/iu;
 
-function readResponse(res, resolve, reject, types, cap) {
+function readResponse(res, resolve, reject, types, cap, onType) {
   res.on('error', reject);
   if (redirectStatus.has(res.statusCode) && res.headers.location) {
     resolve({ redirect: res.headers.location });
@@ -65,10 +67,11 @@ function readResponse(res, resolve, reject, types, cap) {
     return;
   }
   const header = res.headers['content-type'] ?? '';
-  const type = header.split(';', 1)[0].trim().toLowerCase();
+  const type = contentType(header);
   const encoding = res.headers['content-encoding'];
-  if (res.statusCode < 200 || res.statusCode >= 300 || !types.has(type) ||
-      encoding && encoding.toLowerCase() !== 'identity' || Number(res.headers['content-length']) > cap) {
+  const acceptableType = res.statusCode >= 200 && res.statusCode < 300 && types.has(type);
+  if (acceptableType) onType?.(type);
+  if (!acceptableType || encoding && encoding.toLowerCase() !== 'identity' || Number(res.headers['content-length']) > cap) {
     reject(new Error('Preview resource refused'));
     res.destroy();
     return;
@@ -85,10 +88,11 @@ function readResponse(res, resolve, reject, types, cap) {
   res.on('end', () => resolve({ bytes: Buffer.concat(parts, length), type, header }));
 }
 
-async function resource(initial, { signal, checkDeadline, hops, lookup, request, types, cap }) {
+async function resource(initial, { signal, checkDeadline, hops, lookup, request, types, cap, skip, onType }) {
   let url = initial;
   for (;;) {
     checkDeadline();
+    if (skip?.(url)) throw new Error('Preview resource refused');
     const host = url.hostname.replace(/^\[|\]$/gu, '').replace(/\.$/u, '');
     const addresses = isIP(host) ? [{ address: host }] : await abortable(lookup(host, { all: true }), signal);
     if (!addresses.length || addresses.some(({ address }) => !publicAddress(address))) throw new Error('Preview address refused');
@@ -102,7 +106,7 @@ async function resource(initial, { signal, checkDeadline, hops, lookup, request,
       headers: { Host: url.host, 'User-Agent': AGENT, Accept: [...types].join(', '), 'Accept-Encoding': 'identity' },
     };
     const response = await new Promise((resolve, reject) => {
-      const req = request(url.protocol, options, res => readResponse(res, resolve, reject, types, cap));
+      const req = request(url.protocol, options, res => readResponse(res, resolve, reject, types, cap, onType));
       req.on('error', reject);
       req.end();
     });
@@ -117,7 +121,64 @@ async function resource(initial, { signal, checkDeadline, hops, lookup, request,
 const selectedMeta = new Set([
   'og:title', 'og:description', 'og:site_name', 'og:image', 'og:image:url', 'og:image:secure_url',
   'twitter:title', 'twitter:description', 'twitter:site', 'twitter:image', 'twitter:image:src', 'description',
+  'twitter:player:stream', 'twitter:player:stream:content_type', 'twitter:player:stream:content-type',
+  'twitter:player:width', 'twitter:player:height',
 ]);
+
+function metaUrl(value, page) {
+  if (!value || value.length > LINK_CARD_LIMITS.url || /[\s\\]/u.test(value)) return null;
+  try { return linkCardUrl(new URL(value, page).href); } catch { return null; }
+}
+
+function collectRendition(renditions, name, value) {
+  const match = /^og:(image|video)(?::(url|secure_url|type|width|height))?$/u.exec(name ?? '');
+  if (!match) return;
+  const [, kind, field = 'url'] = match;
+  const list = renditions[kind];
+  const last = list.at(-1);
+  if (field === 'url') {
+    if (last?.url !== value) list.push({ url: value });
+  } else if (field === 'secure_url' && (!last || last.secure_url && last.secure_url !== value)) {
+    list.push({ secure_url: value });
+  } else if (last) last[field] ??= value;
+}
+
+function mediaFields(url, type, rendition) {
+  const media = { url: url.href, type };
+  for (const field of ['width', 'height']) {
+    const raw = rendition[field];
+    if (raw && /^\d+$/u.test(raw) && isLinkCardMediaSize(Number(raw))) media[field] = Number(raw);
+  }
+  return media;
+}
+
+const OG_GIF_PRIORITY = 3;
+function bestMedia(renditions, meta, page) {
+  const twitter = { url: meta.get('twitter:player:stream'),
+    type: meta.get('twitter:player:stream:content_type') ?? meta.get('twitter:player:stream:content-type'),
+    width: meta.get('twitter:player:width'), height: meta.get('twitter:player:height') };
+  let best;
+  for (const [kind, list] of Object.entries({ ...renditions, twitter: [twitter] })) {
+    for (const rendition of list) {
+      const declared = contentType(rendition.type);
+      const generic = !declared || declared === 'application/octet-stream';
+      for (const value of [rendition.secure_url, rendition.url]) {
+        const url = metaUrl(value, page);
+        if (url?.protocol !== 'https:') continue;
+        const gif = declared === 'image/gif' || generic && kind !== 'image' && /\.gif$/iu.test(url.pathname);
+        const mp4 = ['video/mp4', 'application/mp4'].includes(declared) || generic && /\.(?:mp4|m4v)$/iu.test(url.pathname);
+        const video = mp4 || /^video\/[a-z0-9][a-z0-9.+-]*$/u.test(declared) || generic &&
+          (videoPath.test(url.pathname) || kind === 'twitter' && !/\.[^/.]+$/u.test(url.pathname));
+        if (!gif && (kind === 'image' || !video)) continue;
+        // Prefer OG MP4, OG GIF, then Twitter MP4/GIF over other direct video formats.
+        const priority = kind === 'twitter' ? (mp4 || gif ? 2 : 1) : mp4 ? 4 : gif ? OG_GIF_PRIORITY : 1;
+        if (!best || priority > best.priority) best = { priority, media: mediaFields(url, gif ? 'gif' : 'video', rendition) };
+      }
+    }
+  }
+  return best;
+}
+
 function cleanText(text, max) {
   const clean = text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\s]+/gu, ' ').trim().toWellFormed();
   return [...clean].slice(0, max).join('').trimEnd();
@@ -126,6 +187,7 @@ function cleanText(text, max) {
 export function parsePreview(html, page, original = page) {
   const parser = new SAXParser();
   const meta = new Map();
+  const renditions = { video: [], image: [] };
   let title = '', inTitle = false, inTemplate = 0;
   parser.on('startTag', ({ tagName, attrs }) => {
     if (tagName === 'template') inTemplate++;
@@ -135,7 +197,9 @@ export function parsePreview(html, page, original = page) {
     const attr = Object.fromEntries(attrs.map(({ name, value }) => [name, value]));
     const name = (attr.property ?? attr.name)?.trim().toLowerCase();
     const value = attr.content?.trim();
-    if (selectedMeta.has(name) && value && !meta.has(name)) meta.set(name, value);
+    if (!value) return;
+    if (selectedMeta.has(name) && !meta.has(name)) meta.set(name, value);
+    collectRendition(renditions, name, value);
   });
   parser.on('endTag', ({ tagName }) => {
     if (tagName === 'title') inTitle = false;
@@ -150,17 +214,21 @@ export function parsePreview(html, page, original = page) {
   const heading = firstText(fields.title, ['og:title', 'twitter:title'], title);
   const description = firstText(fields.description, ['og:description', 'twitter:description', 'description']);
   const site = firstText(fields.site, ['og:site_name', 'twitter:site']);
-  let image;
+  let image, imageRendition;
   for (const key of ['og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image', 'twitter:image:src']) {
     const value = meta.get(key);
-    if (!value || value.length > fields.url || /[\s\\]/u.test(value)) continue;
-    try { image = linkCardUrl(new URL(value, page).href); } catch { continue; }
-    if (image) break;
+    const candidate = metaUrl(value, page);
+    if (!candidate) continue;
+    image = candidate;
+    const field = key === 'og:image:secure_url' ? 'secure_url' : 'url';
+    if (key.startsWith('og:')) imageRendition = renditions.image.find(rendition => rendition[field] === value);
+    break;
   }
-  if (!heading && !description && !site && !image) return null;
+  const media = bestMedia(renditions, meta, page);
+  if (!heading && !description && !site && !image && !media) return null;
   const card = { url: original.href, title: heading ?? cleanText(page.hostname, fields.title),
-    description: description ?? '', site: site ?? cleanText(page.hostname, fields.site) };
-  return isLinkCard(card) ? { card, image } : null;
+    description: description ?? '', site: site ?? cleanText(page.hostname, fields.site), ...(media && { media: media.media }) };
+  return isLinkCard(card) ? { card, image, imageRendition, mediaPriority: media?.priority ?? 0 } : null;
 }
 
 function decode(bytes, header) {
@@ -217,14 +285,22 @@ export class LinkPreviews {
       checkDeadline();
       if (!parsed) return null;
       let image;
+      let media = parsed.card.media;
       if (parsed.image) {
         try {
-          const imageData = await resource(parsed.image, { ...options, types: imageTypes, cap: IMAGE_LIMIT });
+          const video = media?.type === 'video' && media.url.split('#', 1)[0];
+          const canUseGif = parsed.imageRendition && parsed.image.protocol === 'https:' && parsed.mediaPriority < OG_GIF_PRIORITY;
+          const imageData = await resource(parsed.image, { ...options, types: imageTypes, cap: IMAGE_LIMIT,
+            skip: candidate => videoPath.test(candidate.pathname) || candidate.href.split('#', 1)[0] === video,
+            onType: type => {
+              if (canUseGif && type === 'image/gif') media = mediaFields(parsed.image, 'gif', parsed.imageRendition);
+            },
+          });
           checkDeadline();
           image = await abortable(cardThumbnail(imageData.bytes, imageData.type, signal), signal);
         } catch { /* The HTML card remains usable when its thumbnail fails. */ }
       }
-      return this.#closed ? null : { card: { ...parsed.card, ...(image && { image: image.hash }) }, image };
+      return this.#closed ? null : { card: { ...parsed.card, ...(media && { media }), ...(image && { image: image.hash }) }, image };
     } catch {
       return null;
     } finally {

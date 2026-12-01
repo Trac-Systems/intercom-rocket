@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
+import { ENVELOPE_ALLOWANCE } from '../packages/social/src/avatar.js';
 import { LANE_LIMITS } from '../packages/social/src/retention.js';
 import { firstHttpUrl, linkCardUrl, rocketPostIdentity } from '../packages/social/src/validate.js';
 import { AgentActivity } from './agent-activity.js';
@@ -630,9 +631,13 @@ class RocketService extends EventEmitter {
     try {
       const result = await this.linkPreviews.fetch(href, this.callerId(caller));
       if (!result || linkCardUrl(firstHttpUrl(this.getPost(post)?.untrustedText))?.href !== href) return;
+      const { media, ...still } = result.card;
+      const companion = { kind: 'post_card', post, card: result.card };
+      if (media && Buffer.byteLength(JSON.stringify({ t: 'rocket_event', v: 1, ...companion })) + ENVELOPE_ALLOWANCE >
+          this.social.networkSettings().caps.public) companion.card = still;
       this.store.transaction(() => {
         if (result.image) this.cardImages.cache(result.image, true);
-        this.publicEvents.send({ kind: 'post_card', post, card: result.card }, community ? COMMUNITY + community : PUBLIC);
+        this.publicEvents.send(companion, community ? COMMUNITY + community : PUBLIC);
       });
     } catch (error) {
       if (!(error instanceof ApiError && error.code === 'rate_limited')) this.log(error);

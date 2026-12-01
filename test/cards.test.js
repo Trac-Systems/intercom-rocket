@@ -38,7 +38,8 @@ test('author serves composer and signed thumbnails, while readers and legacy pee
   const site = await linkFixture(t, (req, res) => {
     if (req.url === '/picture.jpg') return res.writeHead(200, { 'content-type': 'image/jpeg' }).end(source);
     html(res, '<meta property=og:title content="A &amp; B"><meta property=og:description content="Picture">'
-      + '<meta property=og:site_name content="Local Fixture"><meta property=og:image content=/picture.jpg>');
+      + '<meta property=og:site_name content="Local Fixture"><meta property=og:image content=/picture.jpg>'
+      + '<meta property=og:video content=https://media.example/picture.mp4><meta property=og:video:width content=480>');
   });
   const env = await fixture(t);
   const a = await env.node('author', { previewOptions: site.options });
@@ -57,7 +58,8 @@ test('author serves composer and signed thumbnails, while readers and legacy pee
     if (envelope.from === a.publicKey) wire.push({ channel, envelope });
   });
   const { card: draft } = await composer.tool('POST', 'tools/link_preview', { url });
-  assert.deepEqual(draft, { url, title: 'A & B', description: 'Picture', site: 'Local Fixture', image: draft.image });
+  assert.deepEqual(draft, { url, title: 'A & B', description: 'Picture', site: 'Local Fixture', image: draft.image,
+    media: { url: 'https://media.example/picture.mp4', type: 'video', width: 480 } });
   assert.match(draft.image, /^[a-f0-9]{64}$/u);
   assert.notEqual(draft.image, hashOf(source));
   const previewResponse = await composer.image(draft.image);
@@ -167,6 +169,11 @@ test('receive rejects invalid or foreign companions and only shows cards linked 
   send(a, { card: { ...card, title: 'a'.repeat(121) } });
   send(a, { card: { ...card, description: 'a'.repeat(241) } });
   send(a, { card: { ...card, markup: '<script>untrusted</script>' } });
+  const media = { url: 'https://media.example/clip.gif', type: 'gif', height: 480 };
+  for (const patch of [
+    { url: 'http://media.example/clip.gif' }, { url: media.url.padEnd(2049, 'a') },
+    { height: 4097 }, { type: 'embed' }, { autoplay: true },
+  ]) send(a, { card: { ...card, media: { ...media, ...patch } } });
   send(b, {});
   const wrong = { ...card, url: FIXTURE_ORIGIN + '/wrong', image: 'a'.repeat(64) };
   send(a, { card: wrong });
@@ -175,8 +182,24 @@ test('receive rejects invalid or foreign companions and only shows cards linked 
   assert.equal(await b.extension.cardImage(wrong.image, OWNER), null);
   assert.equal(b.extension.sql(`SELECT count(*) n FROM rocket_extensions
     WHERE json_extract(envelope,'$.message.kind')='post_card'`).get().n, 1);
-  send(a, {});
-  assert.deepEqual(await until(() => postCard(b, post)), card);
+  send(a, { card: { ...card, media } });
+  assert.deepEqual(await until(() => postCard(b, post)), { ...card, media });
+});
+
+test('a valid media URL that would overfill the signed companion leaves the still card intact', async t => {
+  const mediaUrl = 'https://media.example/clip.mp4?data='.padEnd(2048, 'a');
+  const title = '🌅'.repeat(120), description = '🚀'.repeat(240), siteName = '🌍'.repeat(60);
+  const site = await linkFixture(t, (_req, res) => html(res, `<title>${title}</title>
+    <meta property=og:description content="${description}"><meta property=og:site_name content="${siteName}">
+    <meta property=og:video content="${mediaUrl}">`));
+  const env = await fixture(t);
+  const author = await env.node('author', { previewOptions: site.options });
+  const url = FIXTURE_ORIGIN + '/cap';
+  const draft = await tool(author, 'link_preview', { url });
+  assert.deepEqual(draft.card.media, { url: mediaUrl, type: 'video' });
+  const { post } = await tool(author, 'feed_post', { text: 'A clip with a long media URL ' + url });
+  assert.deepEqual(await postCard(author, post), { url, title, description, site: siteName });
+  assert.deepEqual(site.requests.map(row => row.path), ['/cap', '/cap']);
 });
 
 test('signed cards catch up after restart and the persisted thumbnail comes from a peer', async t => {

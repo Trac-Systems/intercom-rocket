@@ -35,7 +35,7 @@ export async function cardThumbnail(bytes, type, signal) {
     const { default: sharp } = await (sharpModule ??= import('sharp'));
     for (const [width, height, quality] of [[WIDTH, HEIGHT, 70], [420, 220, 55], [300, 158, 45]]) {
       signal.throwIfAborted();
-      const image = await sharp(bytes, { autoOrient: true, limitInputPixels: 12_000_000 })
+      const image = await sharp(bytes, { autoOrient: true, pages: 1, limitInputPixels: 12_000_000 })
         .resize(width, height, { fit: 'inside', withoutEnlargement: true })
         .webp({ quality, effort: 2 }).timeout({ seconds: 2 }).toBuffer();
       signal.throwIfAborted();
