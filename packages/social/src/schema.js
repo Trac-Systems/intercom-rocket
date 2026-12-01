@@ -116,4 +116,16 @@ export const migrations = [{
     db.exec(`CREATE INDEX social_public_history ON posts(ts,id,key)
       WHERE t='post' AND channel='soc/u/' || key`);
   }
+}, {
+  id: 'social-009',
+  up(db) {
+    db.exec(`
+      CREATE TABLE social_banner_refs (
+        author TEXT NOT NULL, revision TEXT NOT NULL, hash TEXT NOT NULL,
+        ts INTEGER NOT NULL, id TEXT NOT NULL, PRIMARY KEY(author, revision)
+      );
+      CREATE INDEX social_banner_hash ON social_banner_refs(hash);
+      CREATE TABLE social_banner_cache (hash TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+    `);
+  }
 }];

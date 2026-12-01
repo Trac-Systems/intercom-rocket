@@ -113,7 +113,7 @@ function canonical(value) {
   return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical(value[k])).join(',') + '}';
 }
 
-function signed(e) {
+export function signed(e) {
   if (typeof e.sig !== 'string' || e.sig.length !== 128 || !/^[\da-f]+$/i.test(e.sig)) return false;
   const key = createPublicKey({ format: 'jwk', key: {
     kty: 'OKP', crv: 'Ed25519', x: Buffer.from(e.from, 'hex').toString('base64url')

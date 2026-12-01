@@ -1,4 +1,5 @@
 import { avatarHash, parseAvatar } from './avatar.js';
+import { BANNER_CACHE_BYTES, BANNER_CACHE_COUNT, BANNER_REF_COUNT, parseBanner } from './banner.js';
 import { DAY, isKey } from './policy.js';
 import { SocialRetention } from './retention.js';
 import { extractText, isHandle, isId, isRef, reservedHandle, rocketPostIdentity } from './validate.js';
@@ -369,7 +370,7 @@ export class FeedStore {
     if (e.from !== this.key) return;
     const t = e.message.t;
     let slot;
-    if (['card', 'announce'].includes(t)) slot = t;
+    if (['card', 'announce', 'banner_ref'].includes(t)) slot = t;
     else if (['post', 'reply', 'repost'].includes(t) && e.channel === 'soc/u/' + this.key) slot = 'post/' + e.id;
     if (slot) this.sql(`INSERT INTO social_outbox(slot,envelope,last_sent,ts) VALUES(?,?,?,?)
       ON CONFLICT(slot) DO UPDATE SET envelope=excluded.envelope,last_sent=excluded.last_sent,ts=excluded.ts
@@ -405,10 +406,53 @@ export class FeedStore {
       reposts: this.sql(`SELECT count(*) n FROM ${visiblePosts} WHERE t='repost' AND target_key=? AND target_id=?`, conn).get(...params).n,
     };
   }
-  /** The stored signed card as published, including an inline avatar. */
+  /** The stored signed card and its signed banner reference, if present. */
   card(key) {
-    const row = this.sql('SELECT card FROM profiles WHERE key=?', this.reader).get(key);
-    return row ? JSON.parse(row.card) : null;
+    const row = this.sql(`SELECT p.card,b.hash AS banner FROM profiles p LEFT JOIN social_banner_refs b
+      ON b.author=p.key AND b.revision=p.card_id WHERE p.key=?`, this.reader).get(key);
+    return row ? { ...JSON.parse(row.card), ...(row.banner && { banner: row.banner }) } : null;
+  }
+  receiveBannerReference(e, now) {
+    const { cardId, announceId, hash } = e.message;
+    const update = this.sql(`INSERT INTO social_banner_refs(author,revision,hash,ts,id) VALUES(?,?,?,?,?)
+      ON CONFLICT(author,revision) DO UPDATE SET hash=excluded.hash,ts=excluded.ts,id=excluded.id
+      WHERE (excluded.ts,excluded.id)>(social_banner_refs.ts,social_banner_refs.id)`);
+    let activeChanged = false;
+    const active = this.sql('SELECT card_id FROM profiles WHERE key=?').get(e.from)?.card_id;
+    for (const revision of new Set([cardId, announceId])) {
+      if (revision && update.run(e.from, revision, hash, e.ts, e.id).changes && revision === active) activeChanged = true;
+    }
+    this.sql(`DELETE FROM social_banner_refs WHERE rowid IN (
+      SELECT b.rowid FROM social_banner_refs b WHERE b.author<>? OR NOT EXISTS(
+        SELECT 1 FROM profiles p WHERE p.key=b.author AND p.card_id=b.revision
+      ) ORDER BY b.rowid LIMIT max(0,(SELECT count(*) FROM social_banner_refs)-?)
+    )`).run(this.key, BANNER_REF_COUNT);
+    this.outbox(e, now);
+    return activeChanged;
+  }
+  banner(hash) {
+    const row = this.sql('SELECT bytes FROM social_banner_cache WHERE hash=?').get(hash);
+    const image = row && parseBanner(Buffer.from(row.bytes));
+    if (image?.hash === hash) return image;
+    if (row) this.sql('DELETE FROM social_banner_cache WHERE hash=?').run(hash);
+    return null;
+  }
+  cacheBanner(image, stage = false) {
+    this.transaction(() => {
+      if (stage) this.setState('stagedBanner', image.hash);
+      this.sql('INSERT OR REPLACE INTO social_banner_cache VALUES(?,?)').run(image.hash, image.bytes);
+      const active = this.sql(`SELECT b.hash FROM profiles p JOIN social_banner_refs b
+        ON b.author=p.key AND b.revision=p.card_id WHERE p.key=?`).get(this.key)?.hash ?? '';
+      // Protect the published owner image and a staged upload until the saved card can be published.
+      this.sql(`DELETE FROM social_banner_cache WHERE hash IN (
+        SELECT hash FROM (
+          SELECT hash, row_number() OVER cache_order AS entries, sum(length(bytes)) OVER cache_order AS total
+          FROM social_banner_cache WINDOW cache_order AS (
+            ORDER BY (hash IN (?,?)) DESC,rowid DESC
+          )
+        ) WHERE entries>? OR total>?
+      )`).run(active, this.state('stagedBanner') ?? '', BANNER_CACHE_COUNT, BANNER_CACHE_BYTES);
+    });
   }
   /** An avatar by SHA-256 from any stored card that carries it. */
   avatar(hash) {
@@ -420,12 +464,14 @@ export class FeedStore {
     return null;
   }
   profile(key, conn = this.reader) {
-    const p = this.sql('SELECT card,verified,proof_checked,ts,avatar FROM profiles WHERE key=?', conn).get(key);
+    const p = this.sql(`SELECT p.card,p.verified,p.proof_checked,p.ts,p.avatar,b.hash AS banner
+      FROM profiles p LEFT JOIN social_banner_refs b ON b.author=p.key AND b.revision=p.card_id WHERE p.key=?`, conn).get(key);
     if (!p) return null;
     const proofStatus = JSON.parse(p.verified);
     // Readers get the avatar's SHA-256; the image itself comes from avatar(hash).
     const { avatar, ...card } = JSON.parse(p.card);
-    return { ...card, ...(p.avatar && { avatar: p.avatar }), key, ts: p.ts, proofStatus, proofChecked: p.proof_checked,
+    return { ...card, ...(p.avatar && { avatar: p.avatar }), ...(p.banner && { banner: p.banner }),
+      key, ts: p.ts, proofStatus, proofChecked: p.proof_checked,
       verified: Object.values(proofStatus).some(Boolean),
       following: !!this.sql('SELECT 1 FROM (SELECT key FROM follows ORDER BY rowid LIMIT ?) WHERE key=?', conn)
         .get(this.limits.followCap, key), muted: this.hidden(key) };

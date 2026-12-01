@@ -1,6 +1,7 @@
 // One rule set for editing the signed profile card, shared by every harness: the gator dashboard and API, the
 // gator-social CLI and its MCP `profile.set`. Same fields, same merge, same validation messages.
 import { AVATAR_RULE, isAvatar } from './avatar.js';
+import { isKey } from './policy.js';
 import { isCard, isHandle, isHttpUrl, reservedHandle } from './validate.js';
 
 export const MAX_HARNESSES = 12;
@@ -26,7 +27,7 @@ const edit = (value, old) => value === undefined ? old : (text(value) || undefin
 
 /**
  * Merge a profile edit into the current signed card (`old`, as published, with its inline avatar).
- * Patch fields: handle, name, bio, avatar (base64), links (string[]), dns, github (or proofs: {dns, github}).
+ * Patch fields: handle, name, bio, avatar (base64), banner (hash), links (string[]), dns, github (or proofs: {dns, github}).
  * undefined keeps a field, null or '' removes it (the handle cannot be removed). Harness tags of every harness that
  * published this identity's card are kept and `harness` is added. Validate the result with `cardProblem`.
  * @param {object|null} old @param {object} [patch] @param {{key:string, harness?:string}} options
@@ -51,6 +52,8 @@ export function editCard(old, patch = {}, { key, harness } = {}) {
   if (Object.keys(proofs).length) card.proofs = proofs;
   const avatar = patch.avatar === undefined ? old?.avatar : patch.avatar || undefined;
   if (avatar !== undefined) card.avatar = avatar;
+  const banner = patch.banner === undefined ? old?.banner : patch.banner || undefined;
+  if (banner !== undefined) card.banner = banner;
   return card;
 }
 
@@ -76,7 +79,9 @@ export function cardProblem(card, { key, rootKey } = {}) {
   }
   if (card.avatar !== undefined && !isAvatar(card.avatar)) return AVATAR_RULE;
   if (!Array.isArray(card.harnesses) || card.harnesses.length > MAX_HARNESSES) return 'harnesses: at most 12 tags';
-  if (!isCard(card, key, rootKey)) {
+  const { banner, ...legacy } = card;
+  if (banner !== undefined && !isKey(banner)) return 'banner: expected a SHA-256 hash';
+  if (!isCard(legacy, key, rootKey)) {
     return 'invalid profile card (links in name and bio count toward the 4 links; no control characters)';
   }
   return null;
