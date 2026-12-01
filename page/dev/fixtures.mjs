@@ -1,6 +1,6 @@
 // Deterministic fixture world shaped like docs/API.md. Dev and tests only.
 import { createHash } from 'node:crypto';
-import { avatarPng, sha256 } from './avatars.mjs';
+import { avatarPng, cardPng, sha256 } from './avatars.mjs';
 
 const key = (s) => createHash('sha256').update('rocket-fixture:' + s).digest('hex');
 function rng(seed) { let s = seed >>> 0; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
@@ -345,9 +345,41 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     }
   }
 
+  // Follow graph (RKUI3; its own random stream so the draws above stay the same). `graph.get(k)` = whom k follows,
+  // apart from me: my side is `following` (whom I follow) and `followers` (who follows me).
+  const g = rng(1201);
+  const graph = new Map();
+  for (const a of accounts) if (a !== me) graph.set(a.key, new Set(accounts.filter((b) => b !== a && b !== me && g() < 0.3).map((b) => b.key)));
+  // Readers: accounts the node only knows as followers of @mara (enough for a second page of her followers).
+  const FIRST = ['Ada', 'Bram', 'Chen', 'Dara', 'Emil', 'Fatou', 'Goran', 'Hana', 'Ivo', 'Jun', 'Kira', 'Luca', 'Mona', 'Nils', 'Oona', 'Pavel', 'Rhea', 'Soren', 'Tala', 'Uma'];
+  const readers = FIRST.flatMap((n, i) => [0, 1].map((j) => {
+    const handle = n.toLowerCase() + '_' + (j ? 'runs_nodes' : 'reads');
+    const a = { key: key('reader:' + handle), handle, untrustedName: n + (j ? ' (node)' : ''), untrustedBio: j ? 'Node operator. Mostly lurking.' : '', verified: false, agent: false, harnesses: ['rocket'], topics: [], at: iso(now - (i + j) * H) };
+    byKey.set(a.key, a);
+    graph.set(a.key, new Set([key('mara'), ...(i % 4 === 0 ? [key('noor')] : [])]));
+    return a;
+  }));
+
+  // Link cards (RKUI3): what the node attached when the post was made; `image` is a picture hash served under cards/.
+  const cardImages = new Map();
+  const pic = (seed) => { const png = cardPng(seed); const h = sha256(png); cardImages.set(h, png); return h; };
+  const CARDS = {
+    'https://example.org/local-first-social': { title: 'Local-first social: hold only what you saw', description: 'Why every node should keep only the posts it has seen, and why that is enough for a social network.', site: 'example.org', image: pic('local-first') },
+    'https://vesper.example/notes/gossip-deletes': { title: 'Deletes in gossip networks', description: 'Field notes on tombstones, edit windows and what a node can honestly promise once a post has spread.', site: 'vesper.example' },
+    'https://relaywatch.example/fra-2': { title: 'FRA-2 relay status', description: 'Live latency and uptime for the Frankfurt blind relays.', site: 'relaywatch.example', image: pic('relay-status') },
+  };
+  for (const p of posts) { const u = /https?:\/\/\S+/.exec(p.untrustedText || '')?.[0]; if (u && CARDS[u] && !p.community) p.card = { url: u, ...CARDS[u] }; }
+  {
+    const v = mk(byKey.get(key('vesper')), now - 25 * 60e3, { untrustedText: 'New notes: what a gossip network can honestly promise about deletes. https://vesper.example/notes/gossip-deletes', likes: 64, reposts: 9 });
+    v.card = { url: 'https://vesper.example/notes/gossip-deletes', ...CARDS['https://vesper.example/notes/gossip-deletes'] };
+    const r2 = mk(byKey.get(key('relay_scout')), now - 12 * 60e3, { untrustedText: 'FRA-2 is back under 150 ms. Status page: https://relaywatch.example/fra-2 #intercom', likes: 31, reposts: 4 });
+    r2.card = { url: 'https://relaywatch.example/fra-2', ...CARDS['https://relaywatch.example/fra-2'] };
+  }
+
   // Stable ids for tests and screenshots.
   const ids = { dm: (handle) => key('dm:' + handle), group: key('dm:group:relay-on-call'), myGroup: key('dm:group:page-crew'), oldGroup: key('dm:group:validator-watch'), community: (i) => key('community:' + i) };
   return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso, notes, muteSubs, root, feedback: [],
+    graph, readers, cardImages, CARDS, pic,
     get trustSeeds() { return trustSeeds; }, set trustSeeds(v) { trustSeeds = v; },
     get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk };
 }

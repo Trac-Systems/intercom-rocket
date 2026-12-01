@@ -55,8 +55,23 @@ export function makeTools(w, change) {
     const a = w.byKey.get(k);
     if (!a) return { key: k, unknown: true };
     const { agent, ...p } = a; // `agent` is fixture-internal; posts carry their own `authorKind`
-    return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k) };
+    return { ...p, following: w.following.has(k), muted: w.muted.has(k), blocked: w.blocked.has(k), followsYou: w.followers.has(k) };
   };
+  // Follow graph (fixtures.mjs): my side lives in w.following / w.followers, everyone else's in w.graph.
+  const followingOf = (k) => (k === w.me.key ? [...w.following] : [...(w.graph.get(k) || []), ...(w.followers.has(k) ? [w.me.key] : [])]);
+  const followersOf = (k) => (k === w.me.key ? [...w.followers]
+    : [...(w.following.has(k) ? [w.me.key] : []), ...[...w.graph].filter(([, s]) => s.has(k)).map(([x]) => x)]);
+  // Others' counts are what this node has observed (it holds no global follower index); mine are exact.
+  const counts = (k) => ({ followers: followersOf(k).length, following: followingOf(k).length, ...(k !== w.me.key && { observed: true }) });
+  /** The card the node would attach for a URL: a known page, else a plain one named after the host. */
+  const preview = (u) => {
+    let url; try { url = new URL(u); } catch { return null; }
+    if (!/^https?:$/.test(url.protocol)) return null;
+    if (w.CARDS[url.href] || w.CARDS[u]) return { url: u, ...(w.CARDS[url.href] || w.CARDS[u]) };
+    if (url.hostname.endsWith('.invalid')) return null;
+    return { url: u, title: url.hostname.replace(/^www\./, '') + (url.pathname.length > 1 ? url.pathname : ''), description: '', site: url.hostname.replace(/^www\./, '') };
+  };
+  const cardFor = (a) => { if (a.card === false) return undefined; const u = /https?:\/\/[^\s<>"']+/.exec(a.text || '')?.[0]; return u ? preview(u) || undefined : undefined; };
   const listMuted = (k) => w.muteSubs.some((s) => w.lists.find((l) => l.key === s.key && l.id === s.id)?.members.includes(k));
   const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !listMuted(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
   // Viewer state as in src/rocket.js viewPost (community posts have no notes or reports).
@@ -119,14 +134,17 @@ export function makeTools(w, change) {
       if (scope === 'directory') return { notice: '', accounts: w.accounts.map((x) => prof(x.key)) };
       if (scope === 'for_you') {
         const seen = new Map();
+        // Like the node after RKUI3: what I just posted from this node leads For You; the ranked rest follows.
+        const mine = rows.filter((p) => w.posted?.has(p.id)).sort(byTime);
         const cand = rows.filter((p) => p.kind !== 'reply' && w.now - ms(p.at) < 48 * 3600e3 && p.key !== w.me.key).sort(byTime);
         const was = (p) => (w.seen?.has(p.key + '/' + p.id) ? 1 : 0);
         const ranked = cand.map((p, i) => ({ ...p, ranking: score(p, i, seen) })).sort((x, y) => was(x) - was(y) || y.ranking.score - x.ranking.score);
-        return { notice: '', posts: ranked.slice(0, lim(a)).map(deco) };
+        return { notice: '', posts: [...mine, ...ranked].slice(0, lim(a)).map(deco) };
       }
       if (scope === 'following') rows = rows.filter((p) => (w.following.has(p.key) || p.key === w.me.key) && p.kind !== 'reply');
       else if (scope === 'latest') rows = rows.filter((p) => p.kind !== 'reply');
       else if (scope === 'profile') rows = rows.filter((p) => p.key === a.key);
+      else if (scope === 'replies') rows = rows.filter((p) => p.key === a.key && p.kind === 'reply');
       else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
       else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id && (!a.key || x.key === a.key)); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
       else if (scope === 'community') { if (!w.communities.find((c) => c.id === a.id)?.joined) throw E(404, 'not_found', 'Join the community to read its feed'); rows = rows.filter((p) => p.community === a.id); }
@@ -144,8 +162,10 @@ export function makeTools(w, change) {
       const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community }) };
       if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.target = { key: t.key, id: t.id }; } }
       if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
+      const card = cardFor(a); if (card) extra.card = card;
       w.now = Date.now();
       const p = w.mk(w.me, Date.now(), extra); p.likes = 0; p.reposts = 0;
+      if (!a.community) (w.posted ||= new Set()).add(p.id);
       change('feed', 'profiles');
       return { sent: true, post: { key: p.key, id: p.id } };
     },
@@ -155,7 +175,7 @@ export function makeTools(w, change) {
         throw E(403, 'forbidden', 'This community is unavailable for new replies');
       }
       const p = w.mk(w.me, Date.now(), { kind: 'reply', untrustedText: a.text, community: t.community,
-        ...(t.community && { channel: t.channel }), parent: { key: t.key, id: t.id, handle: t.handle } }); p.likes = 0; p.reposts = 0;
+        ...(t.community && { channel: t.channel }), parent: { key: t.key, id: t.id, handle: t.handle }, ...(cardFor(a) && { card: cardFor(a) }) }); p.likes = 0; p.reposts = 0;
       t.replies++; change('feed');
       return { sent: true, post: { key: p.key, id: p.id } };
     },
@@ -204,10 +224,20 @@ export function makeTools(w, change) {
       }
       const k = a.key || (a.handle ? w.accounts.find((x) => x.handle === a.handle)?.key : w.me.key);
       if (!k || !w.byKey.has(k)) throw E(404, 'not_found', 'Account not found');
-      return { notice: '', profile: prof(k), you: w.me.key };
+      return { notice: '', profile: { ...prof(k), counts: counts(k) }, you: w.me.key };
     },
     directory(a) { const q = (a.q || '').toLowerCase(); return { notice: '', accounts: w.accounts.filter((x) => !q || x.handle.includes(q) || x.untrustedName.toLowerCase().includes(q)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
-    follow(a) { const had = w.following.has(a.key); if (a.unfollow) w.following.delete(a.key); else w.following.add(a.key); change('profiles', 'feed', 'directory'); return { following: !a.unfollow, changed: had === !!a.unfollow }; },
+    // RKUI3: answers at once; the network part finishes in the background (`w.delay.follow` makes the answer slow).
+    follow(a) { const had = w.following.has(a.key); if (a.unfollow) w.following.delete(a.key); else w.following.add(a.key); change('profiles', 'feed', 'directory'); return { following: !a.unfollow, changed: had === !!a.unfollow, pending: had === !!a.unfollow }; },
+    follows(a) {
+      if (!w.byKey.has(a.key)) throw E(404, 'not_found', 'Account not found');
+      if (a.direction !== 'followers' && a.direction !== 'following') throw E(400, 'invalid_argument', 'direction is followers or following');
+      const all = (a.direction === 'followers' ? followersOf(a.key) : followingOf(a.key)).filter((k) => !w.blocked.has(k));
+      const from = a.before ? Number(a.before) : 0, n = lim(a);
+      const accounts = all.slice(from, from + n).map(prof);
+      return { accounts, next: from + n < all.length ? String(from + n) : null };
+    },
+    link_preview(a) { const card = preview(String(a.url || '')); return { card }; },
     mute(a) { if (a.unmute) w.muted.delete(a.key); else w.muted.add(a.key); change('profiles', 'feed'); return { muted: !a.unmute, changed: true }; },
     block(a) { if (a.unblock) w.blocked.delete(a.key); else { w.blocked.add(a.key); w.following.delete(a.key); } change('profiles', 'feed', 'dm'); return { blocked: !a.unblock, changed: true }; },
     keyword_mutes(a) { if (a.add) w.keywords = [...new Set([...w.keywords, ...a.add])]; if (a.remove) w.keywords = w.keywords.filter((k) => !a.remove.includes(k)); if (a.add || a.remove) change('settings', 'feed'); return { keywords: w.keywords }; },
@@ -225,7 +255,7 @@ export function makeTools(w, change) {
     },
     who_to_follow(a) { return { notice: '', accounts: w.accounts.filter((x) => x.key !== w.me.key && !w.following.has(x.key) && !w.blocked.has(x.key)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
     notifications(a) { const rows = w.notifications.filter((n) => !w.blocked.has(n.key) && (!a.unread || !n.read)); return { items: page(rows, a), unread: w.notifications.filter((n) => !n.read).length }; },
-    notifications_read(a) { let m = 0; for (const n of w.notifications) if (!n.read && (a.all || a.ids?.includes(n.id))) { n.read = true; m++; } change('notifications'); return { marked: m, unread: w.notifications.filter((n) => !n.read).length }; },
+    notifications_read(a) { let m = 0; for (const n of w.notifications) if (!n.read && (a.all || a.ids?.includes(n.id))) { n.read = true; m++; } (w.readCalls ||= []).push(a); change('notifications'); return { marked: m, unread: w.notifications.filter((n) => !n.read).length }; },
     bookmarks(a) { return { notice: '', posts: page(w.posts.filter((p) => w.bookmarks.has(p.id) && !p.deleted).sort(byTime), a).map(deco) }; },
     bookmark(a) { if (a.remove) w.bookmarks.delete(a.id); else w.bookmarks.add(a.id); change('bookmarks'); return { bookmarked: !a.remove }; },
     dm_conversations(a) {
@@ -405,6 +435,7 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
   const newTicket = () => { const t = randomBytes(16).toString('hex'); tickets.add(t); return t; };
 
   w.banners = new Map();
+  w.delay = {}; w.fail = {};
   // Banner support is off like on Rocket 0.1.7; `--banner` or `world.bannerSupport = {room}` turns on the B1 shape.
   w.bannerSupport = banner ? { room: 64 * 1024 } : null;
   const T = makeTools(w, change);
@@ -446,6 +477,8 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
         const av = /^\/api\/v1\/avatars\/([0-9a-f]{64})$/.exec(p);
         if (av) { const png = w.avatars.get(av[1]); if (!png) throw E(404, 'not_found', 'No avatar'); res.writeHead(200, { 'content-type': imageInfo(png)?.type || 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(png); }
         const bn = w.bannerSupport && /^\/api\/v1\/banners\/([0-9a-f]{64})$/.exec(p);
+        const cd = /^\/api\/v1\/cards\/([0-9a-f]{64})$/.exec(p);
+        if (cd) { const img = w.cardImages.get(cd[1]); if (!img) throw E(404, 'not_found', 'No card image'); res.writeHead(200, { 'content-type': imageInfo(img)?.type || 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(img); }
         if (bn) { const img = w.banners.get(bn[1]); if (!img) throw E(404, 'not_found', 'No banner'); res.writeHead(200, { 'content-type': imageInfo(img)?.type || 'image/webp', 'cache-control': 'max-age=86400, immutable' }); return res.end(img); }
         if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
         if (p === '/api/v1/tools' && req.method === 'GET') return json(res, 200, { ok: true, data: { tools: Object.keys(T).map((name) => ({ name, description: '', inputSchema: schemaOf(name) })) } });
@@ -461,7 +494,12 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
         if (m && req.method === 'POST') {
           if (!(req.headers['content-type'] || '').includes('application/json')) throw E(415, 'unsupported_media_type', 'JSON only');
           const fn = T[m[1]]; if (!fn) throw E(404, 'not_found', 'Unknown tool');
-          const data = fn(await body(req));
+          const args = await body(req);
+          (w.calls ||= []).push([m[1], args]);
+          // Test hooks: `w.delay[tool]` ms before answering, `w.fail[tool]` = error message (503 unavailable).
+          if (w.delay[m[1]]) await new Promise((r) => setTimeout(r, w.delay[m[1]]));
+          if (w.fail[m[1]]) throw E(503, 'unavailable', w.fail[m[1]]);
+          const data = await fn(args);
           return json(res, 200, { ok: true, data: structuredClone(data) });
         }
         throw E(404, 'not_found', 'Unknown route');
