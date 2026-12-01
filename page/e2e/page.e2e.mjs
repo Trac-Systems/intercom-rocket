@@ -70,7 +70,8 @@ test('compose posts and the timeline updates live', async () => {
 test('like, bookmark and why-this-post', async () => {
   const pg = await page();
   await pg.waitForSelector('.post .act.lk[aria-pressed="false"]');
-  const i = await pg.evaluate(() => [...document.querySelectorAll('.post')].findIndex((x) => x.querySelector('.act.lk').getAttribute('aria-pressed') === 'false'));
+  // A ranked post (my own new post from the test before leads For You without a ranking).
+  const i = await pg.evaluate(() => [...document.querySelectorAll('.post')].findIndex((x) => x.querySelector('.act.lk').getAttribute('aria-pressed') === 'false' && x.querySelector('.why-b')));
   const p = pg.locator('.post').nth(i);
   const like = p.locator('.act.lk');
   const before = Number((await like.textContent()).trim() || 0);

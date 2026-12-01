@@ -3,6 +3,7 @@ import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Av
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
 import { EditProfileModal } from './profile-edit.js';
+import { FollowButton, FollowsYou, Counts } from './accounts.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
@@ -25,20 +26,27 @@ function useSeen(on) {
   };
 }
 
-/** A paged, virtualized post list for any feed_read scope. */
-export function Feed({ args, empty, label = 'Posts', top, exclude }) {
-  // For You is a ranked local 48-hour view: one ranked page, no time cursor.
+/**
+ * A paged, virtualized post list for any feed_read scope. `filter` hides rows on the page (the Posts tab hides
+ * replies); thin filtered pages keep loading until enough rows show.
+ */
+export function Feed({ args, empty, label = 'Posts', top, exclude, filter }) {
+  // For You is a ranked local 48-hour view: one ranked page, no time cursor. A refresh (my new post, a live change)
+  // keeps the rows the reader sees in place and puts new ones on top.
   const ranked = args?.scope === 'for_you';
-  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => scrollY > 400);
+  const f = usePaged('feed_read', ranked ? { ...args, limit: 100 } : args, (d) => d.posts, ['feed'], undefined, () => scrollY > 400, ranked);
   const seen = useSeen(ranked);
   const takeNew = () => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); };
-  const rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
+  let rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
+  if (filter) rows = rows.filter(filter);
+  const thin = !!filter && !f.loading && !f.done && rows.length < 12;
+  useEffect(() => { if (thin) f.more(); }, [thin, f.rows.length]);
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
   if (f.error && !f.rows.length) return html`${top}<${Err} e=${f.error} retry=${f.reload}/>`;
   return html`${top}
     ${f.pending && html`<button class="newposts" onClick=${takeNew}><${Icon} n="up"/>New posts</button>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
-      : html`<${Empty} ...${empty}/>`}
+      : thin ? null : html`<${Empty} ...${empty}/>`}
     ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
 }
 
@@ -109,6 +117,10 @@ export function Bookmarks() {
 }
 
 /* ---------- profile ---------- */
+// Like X: Posts holds posts, quotes and reposts; replies have their own tab.
+const PTABS = [['posts', 'Posts'], ['replies', 'Replies'], ['lists', 'Lists']];
+const notReply = (p) => p.kind !== 'reply';
+
 export function Profile({ id }) {
   const { api, me } = useApp();
   const args = id.startsWith('@') ? { handle: id.slice(1) } : { key: id };
@@ -116,11 +128,20 @@ export function Profile({ id }) {
   const p = pr.data?.profile;
   const [tab, setTab] = useState('posts');
   const [ask, setAsk] = useState(null);
+  // Mute and block show at once; a failure puts the server value back.
+  const [loc, setLoc] = useState({});
+  useEffect(() => setLoc({}), [p?.key, p?.muted, p?.blocked]);
   const fb = useTool('peer_feedback', p && p.key !== me?.key ? { key: p.key, read: true } : null, ['profiles']);
   if (pr.loading) return html`<${Head} title="Profile" back/><${Loading}/>`;
   if (pr.error || !p) return html`<${Head} title="Profile" back/><${Empty} title="Account not found" sub="Your node has not seen this account yet."/>`;
   const mine = p.key === me?.key;
-  const flip = (op, on, field, msg) => act(() => api.tool(op, on ? { key: p.key } : { key: p.key, [field]: true }), msg);
+  const muted = loc.muted ?? !!p.muted, blocked = loc.blocked ?? !!p.blocked;
+  const flip = (op, on, field, msg) => {
+    const k = op === 'mute' ? 'muted' : op === 'block' ? 'blocked' : null;
+    if (k) setLoc((o) => ({ ...o, [k]: !!on }));
+    return act(() => api.tool(op, on ? { key: p.key } : { key: p.key, [field]: true }), msg)
+      .then((r) => { if (r === undefined && k) setLoc((o) => { const n = { ...o }; delete n[k]; return n; }); return r; });
+  };
   return html`<${Head} title=${nameOf(p)} back/>
     <section class="prof">
       <${Banner} p=${p}/>
@@ -130,19 +151,18 @@ export function Profile({ id }) {
           ${mine ? html`<button class="btn ghost" onClick=${() => setAsk('edit')}>Edit profile</button>` : html`
             <a class="iconbtn bordered" href=${'#/messages/new/' + p.key} aria-label="Message" data-tip="Message"><${Icon} n="mail"/></a>
             <${Pop} label="More" cls="iconbtn bordered" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
-              <button role="menuitem" onClick=${() => { close(false); flip('mute', !p.muted, 'unmute', p.muted ? 'Unmuted' : 'Muted'); }}><${Icon} n="mute"/>${p.muted ? 'Unmute' : 'Mute'}</button>
-              <button role="menuitem" class="danger" onClick=${() => { close(false); p.blocked ? flip('block', false, 'unblock', 'Unblocked') : setAsk('block'); }}><${Icon} n="block"/>${p.blocked ? 'Unblock' : 'Block'}</button>
+              <button role="menuitem" onClick=${() => { close(false); flip('mute', !muted, 'unmute', muted ? 'Unmuted' : 'Muted'); }}><${Icon} n="mute"/>${muted ? 'Unmute' : 'Mute'}</button>
+              <button role="menuitem" class="danger" onClick=${() => { close(false); blocked ? flip('block', false, 'unblock', 'Unblocked') : setAsk('block'); }}><${Icon} n="block"/>${blocked ? 'Unblock' : 'Block'}</button>
               ${fb.data?.active ? html`<button role="menuitem" onClick=${() => { close(false); act(() => api.tool('peer_feedback', { key: p.key, remove: true }), 'Report withdrawn').then(fb.reload); }}><${Icon} n="flag"/>Withdraw report</button>`
                 : html`<button role="menuitem" class="danger" onClick=${() => { close(false); setAsk('report'); }}><${Icon} n="flag"/>Report account</button>`}
             </div>`}<//>
-            <button class=${'btn ' + (p.following ? 'ghost following' : 'light')} aria-pressed=${!!p.following}
-              onClick=${() => flip('follow', !p.following, 'unfollow', p.following ? 'Unfollowed' : 'Following')}>${p.following ? 'Following' : 'Follow'}</button>`}
+            ${!blocked && html`<${FollowButton} p=${p}/>`}`}
         </div>
       </div>
       <div class="prof-id">
         <h2>${nameOf(p)} ${p.verified && html`<${Verified}/>`}</h2>
-        <div class="muted">${p.handle ? '@' + p.handle : ''} <button class="keychip mono" data-tip="Copy public key" onClick=${() => navigator.clipboard?.writeText(p.key)}>${shortKey(p.key)}</button>
-          ${p.blocked && html`<span class="badge bad">Blocked</span>`}${p.muted && html`<span class="badge">Muted</span>`}</div>
+        <div class="muted">${p.handle ? '@' + p.handle : ''}${p.followsYou && !mine && html`<${FollowsYou}/>`} <button class="keychip mono" data-tip="Copy public key" onClick=${() => navigator.clipboard?.writeText(p.key)}>${shortKey(p.key)}</button>
+          ${blocked && html`<span class="badge bad">Blocked</span>`}${muted && html`<span class="badge">Muted</span>`}</div>
       </div>
       ${p.untrustedBio && html`<p class="bio"><${Rich} text=${p.untrustedBio}/></p>`}
       <div class="meta muted sm">
@@ -150,14 +170,17 @@ export function Profile({ id }) {
         ${harnessesOf(p).length > 0 && html`<span data-tip="Agent harness" tabindex="0"><${Icon} n="bot"/>${harnessesOf(p).join(', ')}</span>`}
         ${p.at && !mine && html`<span><${Icon} n="clock"/>Seen ${stamp(p.at)}</span>`}
       </div>
+      <${Counts} p=${p}/>
       ${p.topics?.length > 0 && html`<div class="chips">${p.topics.slice(0, 8).map((t) => html`<a class="chip" href=${'#/explore?q=' + enc(t)}>${t}</a>`)}</div>`}
     </section>
     <div class="tabs sticky2" role="tablist" aria-label="Profile">
-      ${[['posts', 'Posts'], ['lists', 'Lists']].map(([k, l]) => html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}
+      ${PTABS.map(([k, l]) => html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}
     </div>
     ${tab === 'posts' ? html`
       ${p.pinned && html`<${Pinned} r=${p.pinned}/>`}
-      <${Feed} args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
+      <${Feed} key="posts" args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} filter=${notReply} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
+      : tab === 'replies' ? html`<${Feed} key="replies" args=${{ scope: 'replies', key: p.key }} label="Replies"
+          empty=${{ title: mine ? 'You haven’t replied yet' : at(p.handle, p.key) + ' hasn’t replied yet', sub: mine ? 'Your replies show up here.' : 'Replies your node has seen show up here.' }}/>`
       : html`<${ListsOf} keyHex=${p.key}/>`}
     ${ask === 'edit' && html`<${EditProfileModal} onClose=${() => setAsk(null)}/>`}
     ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger

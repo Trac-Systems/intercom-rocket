@@ -1,26 +1,19 @@
 // Explore (search + trending + who to follow), account rows, right column.
-import { html, useApp, useState, useEffect, useTool, VList, Avatar, Icon, Loading, Err, Empty, act, go, enc, profileHref } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, VList, Avatar, Icon, Loading, Err, Empty, go, enc, profileHref } from '../lib/ui.js';
 import { Post, Verified, nameOf } from './post.js';
 import { Head } from './feeds.js';
+import { FollowButton, FollowsYou } from './accounts.js';
 import { at, count } from '../lib/format.js';
 
 export function Account({ p, compact }) {
-  const { api, me } = useApp();
-  const [f, setF] = useState(!!p.following);
-  useEffect(() => setF(!!p.following), [p.following]);
-  const flip = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    const on = !f; setF(on);
-    act(() => api.tool('follow', on ? { key: p.key } : { key: p.key, unfollow: true })).then((r) => { if (r === undefined) setF(!on); });
-  };
   return html`<a class=${'acct' + (compact ? ' compact' : '')} href=${profileHref(p.key)}>
     <${Avatar} p=${p} size=${40}/>
     <div class="acct-m">
       <div class="nmrow"><b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}</div>
-      <div class="muted sm">${at(p.handle, p.key)}</div>
+      <div class="muted sm hrow"><span class="clamp">${at(p.handle, p.key)}</span>${!compact && p.followsYou && html`<${FollowsYou}/>`}</div>
       ${!compact && p.untrustedBio && html`<div class="bio2">${p.untrustedBio}</div>`}
     </div>
-    ${p.key !== me?.key && html`<button class=${'btn sm ' + (f ? 'ghost following' : 'light')} aria-pressed=${f} aria-label=${(f ? 'Unfollow ' : 'Follow ') + at(p.handle, p.key)} onClick=${flip}>${f ? 'Following' : 'Follow'}</button>`}
+    <${FollowButton} p=${p} sm/>
   </a>`;
 }
 

@@ -44,7 +44,18 @@ export function Notifications() {
   const mine = new Map((own.data?.posts || []).map((p) => [p.id, p.untrustedText]));
   const [tab, setTab] = useState('all');
   const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
-  const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows);
+  // Like X: what this page shows counts as read (the nav badge drops at once, see app.js); rows that came in unread
+  // keep their highlight for this visit. New ones arriving while the page is open are marked too.
+  const sent = useRef(new Set());
+  const fresh = useRef(new Set());
+  useEffect(() => {
+    const ids = n.rows.filter((x) => !x.read && !sent.current.has(x.id)).map((x) => x.id);
+    if (!ids.length) return;
+    for (const id of ids) { sent.current.add(id); fresh.current.add(id); }
+    api.tool('notifications_read', { ids }).catch(() => { for (const id of ids) sent.current.delete(id); });
+  }, [n.rows]);
+  const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows)
+    .map((g) => (g.read && g.items.some((x) => fresh.current.has(x.id)) ? { ...g, read: false } : g));
   const unread = n.data?.unread || 0;
   return html`<${Head} title="Notifications"
       right=${unread > 0 && html`<button class="btn ghost sm" onClick=${() => act(() => api.tool('notifications_read', { all: true }))}>Mark all read</button>`}
@@ -68,8 +79,10 @@ function convTitle(c, profiles, me) {
   return others.map((k) => nameOf({ key: k, ...(profiles.get(k) || {}) })).join(', ') || 'Note to self';
 }
 
-function ConvRow({ c, active }) {
+function ConvRow({ c: c0, active }) {
   const { profiles, me } = useApp();
+  // The open conversation is being read: no unread pill while dm_read is on its way.
+  const c = active && c0.unread ? { ...c0, unread: 0 } : c0;
   const others = c.members.filter((k) => k !== me?.key);
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>

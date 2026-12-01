@@ -60,4 +60,6 @@ test('avatar URLs only for sha-256 hashes', () => {
   const api = createApi({ fetch: async () => ({}) , base: '/api/v1' });
   assert.equal(api.avatarUrl('a'.repeat(64)), '/api/v1/avatars/' + 'a'.repeat(64));
   assert.equal(api.avatarUrl('../../etc'), null);
+  assert.equal(api.cardUrl('b'.repeat(64)), '/api/v1/cards/' + 'b'.repeat(64));
+  assert.equal(api.cardUrl('../x'), null);
 });

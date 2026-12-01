@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayou
 import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
 import { hue, initials, ms, errText } from './format.js';
+import { stableMerge } from './accounts.js';
 
 export const html = htm.bind(h);
 export { errText };
@@ -50,9 +51,10 @@ export function useTool(op, args, areas = []) {
 /**
  * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value, or an object
  * of cursor arguments (agent activity pages by `{before, beforeId}`).
- * Refresh keeps already loaded pages' length.
+ * Refresh keeps already loaded pages' length. `stable` (ranked feeds): a refresh keeps the order the reader sees and
+ * puts new rows on top (lib/accounts.js stableMerge) instead of re-sorting the list under them.
  */
-export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null) {
+export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null, stable = false) {
   const { api } = useApp();
   const argKey = JSON.stringify(args);
   const [st, setSt] = useState({ rows: [], data: null, error: null, loading: true, done: false });
@@ -65,7 +67,11 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
     const my = ++seq.current;
     const want = Math.min(100, Math.max(LIMIT, ref.current.rows.length));
     api.tool(op, { ...args, limit: want }).then(
-      (data) => { if (my === seq.current) { const rows = pick(data) || []; setSt({ rows, data, error: null, loading: false, done: rows.length < want }); } },
+      (data) => {
+        if (my !== seq.current) return;
+        const rows = pick(data) || [];
+        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey) : rows, data, error: null, loading: false, done: rows.length < want }));
+      },
       (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
     );
   }, [op, argKey]);
@@ -95,6 +101,44 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
   useAreas(areas, onChange);
   const flush = useCallback(() => { setPending(false); first(); }, [first]);
   return { ...st, more, reload: first, pending, flush };
+}
+
+/**
+ * A list paged by the node's own cursor (`next` in the answer, sent back as `before`): followers and following.
+ * A refresh reloads as many rows as are shown.
+ */
+export function useCursorList(op, args, pick, areas = [], limit = 20) {
+  const { api } = useApp();
+  const argKey = JSON.stringify(args);
+  const [st, setSt] = useState({ rows: [], next: null, error: null, loading: true });
+  const ref = useRef(st); ref.current = st;
+  const seq = useRef(0);
+  const busy = useRef(false);
+  const first = useCallback(() => {
+    if (args === null) return;
+    const my = ++seq.current;
+    api.tool(op, { ...args, limit: Math.min(100, Math.max(limit, ref.current.rows.length)) }).then(
+      (d) => { if (my === seq.current) setSt({ rows: pick(d) || [], next: d.next ?? null, error: null, loading: false }); },
+      (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
+    );
+  }, [op, argKey]);
+  const more = useCallback(() => {
+    const s = ref.current;
+    if (busy.current || s.loading || s.next == null) return;
+    busy.current = true;
+    const my = seq.current;
+    api.tool(op, { ...args, limit, before: s.next }).then(
+      (d) => {
+        busy.current = false;
+        if (my !== seq.current) return;
+        setSt((p) => { const have = new Set(p.rows.map((r) => r.key)); return { ...p, rows: p.rows.concat((pick(d) || []).filter((r) => !have.has(r.key))), next: d.next ?? null }; });
+      },
+      () => { busy.current = false; },
+    );
+  }, [op, argKey]);
+  useEffect(() => { setSt({ rows: [], next: null, error: null, loading: true }); first(); }, [first]);
+  useAreas(areas, first);
+  return { ...st, done: st.next == null, more, reload: first };
 }
 
 const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));
