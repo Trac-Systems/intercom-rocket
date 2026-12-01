@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { writeFiles } from './agents.js';
 import { avatarRoom, parseAvatar } from './avatar.js';
+import { BANNER_RULE, parseBanner } from './banner.js';
+import { BannerExchange } from './banner-exchange.js';
 import { CATCHUP_AGE, CATCHUP_ANSWER_ROWS, CATCHUP_PAGE_INTERVAL, CATCHUP_PAGE_ROWS, RECONNECT_GAP, catchupSince } from './catchup.js';
 import { CardProofs } from './proofs.js';
 import { BOUNDS, DAY, FOLLOW_CAP, HOUR, PRODUCTS, isKey, lane, policyFor, settingsFor } from './policy.js';
@@ -13,6 +15,7 @@ export { migrations } from './schema.js';
 export { AGENT_HEADER, AGENT_SECTION_MARKER } from './agents.js';
 export { extractText } from './validate.js';
 export { AVATAR_MAX_BYTES, AVATAR_RULE, AVATAR_SIZE, avatarHash, avatarRoom, imageInfo, isAvatar, parseAvatar, readAvatarFile } from './avatar.js';
+export { BANNER_FORMAT, BANNER_MAX_BASE64, BANNER_RULE, parseBanner, readBannerFile } from './banner.js';
 export { cardProblem, cleanTopics, defaultHandle, editCard, MAX_HARNESSES, proofSteps, withHarness } from './card.js';
 export { claimCustomSwarmKey, claimSwarmKey, identityLockDir, lockSwarmKey } from './identity-lock.js';
 export { openSendLedger } from './send-ledger.js';
@@ -30,11 +33,13 @@ const CATCHUP_DEADLINE = 2 * HOUR;
 /**
  * @typedef {{id:string, key:string}} PostRef
  * @typedef {{handle:string, harnesses:string[], name?:string, bio?:string, links?:string[],
- *   proofs?:{dns?:string, github?:string}, avatar?:string}} Card  avatar: base64 96×96 PNG/WebP ≤ 6 KB
+ *   proofs?:{dns?:string, github?:string}, avatar?:string, banner?:string}} Card
+ *   avatar: base64 96×96 PNG/WebP ≤ 6 KB. banner: SHA-256 from the signed Rocket extension.
  * @typedef {{id:string, channel:string, from:string, ts:number, message:object, sig?:string,
  *   origin?:string, ttl?:number, pow?:object}} Envelope
  * @typedef {EventEmitter & {publicKey:string, join:(channel:string, policy:object)=>Promise<boolean>,
  *   leave:(channel:string)=>Promise<boolean>, send:(channel:string, message:object)=>boolean,
+ *   sendEnvelope?:(channel:string, message:object)=>Envelope|false,
  *   rebroadcast:(envelope:Envelope)=>boolean, channels:()=>string[], peerCount?:()=>number, setRelayTtl?:(ttl:number)=>void}} Transport
  * @typedef {import('node:sqlite').DatabaseSync} Database
  * @typedef {{writer:Database, reader:Database, profile:string, transaction:Function, onPrune?:Function, onEvict?:Function}} Store
@@ -61,6 +66,7 @@ export class Social extends EventEmitter {
   #timer;
   #store;
   #proofs;
+  #banners;
   #settings;
   #onMessage;
   #own;
@@ -84,7 +90,7 @@ export class Social extends EventEmitter {
    * proofs?:false|{resolveTxt?:typeof import('node:dns/promises').resolveTxt|null, fetch?:typeof fetch}}} options
    */
   constructor({ transport, db, rootKey, product = 'gator', dataDir, clock = Date.now, limits = {}, useRootMutes, sendLedger, proofs = {},
-    batchMs = 0, legacyFiles = true, coalesceReceipts = false }) {
+    batchMs = 0, legacyFiles = true, coalesceReceipts = false, banners = false }) {
     super();
     keyCheck(rootKey);
     keyCheck(transport.publicKey);
@@ -114,6 +120,17 @@ export class Social extends EventEmitter {
       integer(value, 1, BOUNDS.rates[name][2], 'local rate');
     }
     this.#store = new FeedStore(db, this.publicKey, this.limits, rootKey, this.now, coalesceReceipts);
+    if (banners && transport.sendEnvelope) {
+      this.#banners = new BannerExchange({
+        transport, store: this.#store, now: this.now, warn: err => this.#warn(err),
+        changed: key => {
+          if (key === this.publicKey) {
+            this.emit('own-card', { card: this.card(key), topics: this.topics(key), sent: this.#sending > 0 });
+          }
+          this.emit('banner-reference', key);
+        },
+      });
+    }
     this.#proofs = new CardProofs(this.#store, proofs === false ? { resolveTxt: null } : proofs, this.now);
     this.#settings = settingsFor(this.#store.state('net'));
     if (useRootMutes !== undefined) this.setUseRootMutes(useRootMutes);
@@ -140,6 +157,7 @@ export class Social extends EventEmitter {
         });
         this.#returnSince = catchupSince(this.now(), this.#store.latestPublicPost());
         await this.#sync();
+        this.#banners?.start();
         if (this.#sendLedger) {
           // A fresh data directory may have received only the signing key. Seed its profile using
           // signed envelopes another local harness has already published, before making a default card.
@@ -160,6 +178,7 @@ export class Social extends EventEmitter {
         if (this.#onPeer) transport.off('peer', this.#onPeer);
         clearTimeout(this.#answer?.timer);
         this.#answer = null;
+        await this.#banners?.close();
         for (const channel of this.#joined.keys()) await this.#leave(channel);
         throw err;
       }
@@ -303,7 +322,7 @@ export class Social extends EventEmitter {
     if (result.mention) this.emit('mention', post);
   }
 
-  async #send(channel, message, mirror = false, { onLimit, ...metadata } = {}) {
+  async #send(channel, message, mirror = false, { onLimit, onSent, ...metadata } = {}) {
     if (!validMessage(message, this.publicKey, this.rootKey)) throw new TypeError('Invalid social ' + message.t);
     const now = this.now(), rates = this.#rates();
     const limit = !mirror && this.#store.sendLimit(this.publicKey, message, now, rates);
@@ -323,7 +342,12 @@ export class Social extends EventEmitter {
     // Swarm and memory transports echo the signed copy synchronously inside send().
     this.#sending++;
     try {
-      const sent = this.transport.send(channel, message, metadata);
+      let sent;
+      if (onSent) {
+        const envelope = this.transport.sendEnvelope(channel, message, metadata);
+        sent = !!envelope;
+        if (envelope) onSent(envelope.id);
+      } else sent = this.transport.send(channel, message, metadata);
       if (!sent) cancel?.();
       return sent;
     } finally { this.#sending--; }
@@ -503,15 +527,33 @@ export class Social extends EventEmitter {
     if (this.publicKey !== this.rootKey && [8, 12].some(n => card?.handle === 'gator_' + this.publicKey.slice(0, n))) {
       card = { ...card, handle: 'peer_' + card.handle.slice(6) };
     }
-    if (!isCard(card, this.publicKey, this.rootKey)) throw new TypeError('Invalid social card');
-    const announce = { t: 'announce', v: 1, channel: this.#own, card, topics };
+    const { banner, ...legacy } = card ?? {};
+    if (!isCard(legacy, this.publicKey, this.rootKey) || banner !== undefined && !isKey(banner)) {
+      throw new TypeError('Invalid social card');
+    }
+    if (banner && !this.#banners) throw new TypeError('Banners require a Rocket peer transport');
+    // Both v1 messages retain their exact field allowlists. The same key signs their IDs and the companion
+    // reference, so a newer card (including one from an older client) supersedes an earlier reference.
+    const announce = { t: 'announce', v: 1, channel: this.#own, card: legacy, topics };
     if (!validMessage(announce, this.publicKey, this.rootKey)) throw new TypeError('Invalid directory announcement');
     if (card.avatar && parseAvatar(card.avatar).bytes.length > this.avatarRoom(card, { topics })) {
       throw new RangeError('The avatar does not fit into the signed card; use a smaller image');
     }
     return this.#publish(async () => {
-      const sent = await this.#send(this.#own, { ...card, t: 'card', v: 1 });
-      return sent && this.#send('soc/dir', announce);
+      let cardId, announceId;
+      const sent = await this.#send(this.#own, { ...legacy, t: 'card', v: 1 }, false,
+        banner ? { onSent: id => { cardId = id; } } : undefined);
+      if (!sent) return false;
+      const announced = await this.#send('soc/dir', announce, false, banner ? { onSent: id => { announceId = id; } } : undefined);
+      if (!banner) {
+        if (this.#banners && !this.card(this.publicKey)?.banner) this.#store.sql("DELETE FROM social_outbox WHERE slot='banner_ref'").run();
+        return announced;
+      }
+      this.#sending++;
+      try {
+        const linked = this.#banners.publish(banner, cardId, announceId);
+        return linked && announced;
+      } finally { this.#sending--; }
     });
   }
   /** @param {string} text @param {{tags?:string[], tickers?:{sym:string,asset?:string}[], quote?:PostRef}} [opts] */
@@ -629,13 +671,27 @@ export class Social extends EventEmitter {
     const seen = this.#elsewhere;
     return seen && this.now() - seen.lastSeen <= withinMs ? { ...seen } : null;
   }
-  /** The stored signed card of a key as published (with an inline base64 avatar), or null. */
+  /** The stored profile card of a key with its inline avatar and banner hash, or null. */
   card(key) {
     keyCheck(key);
     return this.#store.card(key);
   }
   /** A stored avatar by SHA-256: {type, bytes, base64, hash, width, height} or null. */
   avatar(hash) { return this.#store.avatar(hash); }
+  /** Store an upload before saving the card that references it. */
+  stageBanner(value) {
+    if (!this.#banners) throw new TypeError('Banners require a Rocket peer transport');
+    if (value === '') {
+      this.#store.setState('stagedBanner', null);
+      return '';
+    }
+    const image = parseBanner(value);
+    if (!image) throw new TypeError(BANNER_RULE);
+    this.#store.cacheBanner(image, true);
+    return image.hash;
+  }
+  /** A verified banner by SHA-256, with bounded on-demand network lookup on cache miss. */
+  async banner(hash) { return await this.#banners?.fetch(hash) ?? null; }
   /** Raw avatar bytes that still fit beside this card (without its avatar) under the current card size caps. */
   avatarRoom(card, { topics = [] } = {}) {
     return avatarRoom(card ?? {}, this.#own, topics, Math.min(this.#settings.caps.owner, this.#settings.caps.directory));
@@ -693,6 +749,7 @@ export class Social extends EventEmitter {
         this.#unregisterEvict?.();
         for (const timer of this.#transient.values()) clearTimeout(timer);
         this.#transient.clear();
+        await this.#banners?.close();
         for (const channel of this.#joined.keys()) await this.#leave(channel);
       });
     }

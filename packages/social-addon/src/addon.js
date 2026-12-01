@@ -98,7 +98,8 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       ...(product === 'rocket' && { pageBytes: 2048, fts5: true }) });
     cleanup.push(() => store.close());
     const social = new Social({ transport, db: store, rootKey, product: product === 'rocket' ? ['gator', 'dex', 'reset', 'dmw'] : product,
-      dataDir, clock, proofs, sendLedger, batchMs, limits, legacyFiles: product !== 'rocket', coalesceReceipts: product === 'rocket' });
+      dataDir, clock, proofs, sendLedger, batchMs, limits, legacyFiles: product !== 'rocket',
+      coalesceReceipts: product === 'rocket', banners: product === 'rocket' });
     social.on('warning', error => log('warn', error.message));
     cleanup.push(() => social.close());
     if (mode === 'bridge') cleanup.push(() => transport.stopReconnecting());

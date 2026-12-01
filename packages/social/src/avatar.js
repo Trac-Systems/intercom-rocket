@@ -102,10 +102,10 @@ export function imageInfo(bytes) {
 }
 
 /** Canonical base64 only (one encoding per image, so the signed card and the hash agree). @param {unknown} value */
-export function decodeBase64(value) {
-  if (typeof value !== 'string' || value.length > Math.ceil(AVATAR_MAX_BYTES / 3) * 4 || !BASE64.test(value)) return null;
+export function decodeBase64(value, maxBytes = AVATAR_MAX_BYTES) {
+  if (typeof value !== 'string' || value.length > Math.ceil(maxBytes / 3) * 4 || !BASE64.test(value)) return null;
   const bytes = Buffer.from(value, 'base64');
-  return bytes.toString('base64') === value ? bytes : null;
+  return bytes.length <= maxBytes && bytes.toString('base64') === value ? bytes : null;
 }
 
 /**
@@ -131,7 +131,7 @@ export const avatarHash = value => parseAvatar(value)?.hash ?? null;
  * @param {number} limit the smaller of the owner and directory caps
  */
 export function avatarRoom(card, channel, topics, limit) {
-  const { avatar, ...rest } = card;
+  const { avatar, banner, ...rest } = card;
   const announce = { t: 'announce', v: 1, channel, card: { ...rest, avatar: '' }, topics };
   const free = limit - ENVELOPE_ALLOWANCE - Buffer.byteLength(JSON.stringify(announce));
   return Math.max(0, Math.min(AVATAR_MAX_BYTES, Math.floor(free / 4) * 3));
@@ -142,20 +142,35 @@ export function avatarRoom(card, channel, topics, limit) {
  * Throws a TypeError with a short reason; nothing about the file's content is echoed.
  * @param {unknown} path @param {string} [platform] @returns {Promise<Buffer>}
  */
-export async function readAvatarFile(path, platform = process.platform) {
+export function readAvatarFile(path, platform) {
+  return readImageFile(path, { label: 'avatar', maxBytes: 64 * 1024, rule: AVATAR_RULE }, platform);
+}
+
+export async function readImageFile(path, { label, maxBytes, rule }, platform = process.platform) {
   const { isAbsolute } = await import('node:path');
   if (typeof path !== 'string' || path.length > 1024 || !isAbsolute(path) || path.includes('\0')) {
-    throw new TypeError('avatar: path must be an absolute file path');
+    throw new TypeError(label + ': path must be an absolute file path');
   }
+  const bytes = Buffer.alloc(maxBytes + 1);
+  let length = 0;
+  const finish = () => {
+    if (length > maxBytes) throw new TypeError(rule);
+    return bytes.subarray(0, length);
+  };
   if (platform === 'win32') {
     const { openPrivateRead } = await import('../../net/src/private-file.js');
-    const { closeSync, fstatSync, readFileSync } = await import('node:fs');
+    const { closeSync, fstatSync, readSync } = await import('node:fs');
     let fd;
     try { fd = openPrivateRead(path, platform); }
-    catch (error) { throw new TypeError(error.code ? 'avatar: file not readable' : 'avatar: path is not a regular file'); }
+    catch (error) { throw new TypeError(label + (error.code ? ': file not readable' : ': path is not a regular file')); }
     try {
-      if (fstatSync(fd).size > 64 * 1024) throw new TypeError(AVATAR_RULE);
-      return readFileSync(fd);
+      if (fstatSync(fd).size > maxBytes) throw new TypeError(rule);
+      while (length < bytes.length) {
+        const n = readSync(fd, bytes, length, bytes.length - length);
+        if (!n) break;
+        length += n;
+      }
+      return finish();
     } finally { closeSync(fd); }
   }
   // O_NONBLOCK: a FIFO must not hang the caller.
@@ -163,11 +178,16 @@ export async function readAvatarFile(path, platform = process.platform) {
   const { open } = await import('node:fs/promises');
   let handle;
   try { handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); }
-  catch { throw new TypeError('avatar: file not readable'); }
+  catch { throw new TypeError(label + ': file not readable'); }
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) throw new TypeError('avatar: path is not a regular file');
-    if (stat.size > 64 * 1024) throw new TypeError(AVATAR_RULE);
-    return await handle.readFile();
+    if (!stat.isFile()) throw new TypeError(label + ': path is not a regular file');
+    if (stat.size > maxBytes) throw new TypeError(rule);
+    while (length < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return finish();
   } finally { await handle.close(); }
 }
