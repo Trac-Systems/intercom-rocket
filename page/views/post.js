@@ -2,6 +2,7 @@
 import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, gone, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
 import { firstUrl } from '../lib/accounts.js';
+import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -339,6 +340,8 @@ export function LinkCard({ card, onRemove }) {
   const site = str(card.site, 80) || hostOf(url);
   const title = str(card.title, 200) || site;
   const desc = str(card.description, 300);
+  const media = mediaOf(card);
+  if (media) return html`<${MediaCard} card=${card} media=${media} url=${url} site=${site} title=${title} onRemove=${onRemove}/>`;
   const img = !bad && api.cardUrl?.(card.image);
   const body = img
     ? html`<span class="lc-img"><img src=${img} alt="" loading="lazy" onError=${() => setBad(true)}/><span class="lc-title">${title}</span></span>
@@ -348,6 +351,49 @@ export function LinkCard({ card, onRemove }) {
   if (onRemove) return html`<div class=${cls + ' draft'}>${body}
     <button type="button" class="lc-x" aria-label="Remove link preview" data-tip="Remove preview" onClick=${onRemove}><${Icon} n="x"/></button></div>`;
   return html`<a class=${cls} href=${url} target="_blank" rel="noopener noreferrer nofollow" aria-label=${title + ', ' + site} onClick=${(e) => e.stopPropagation()}>${body}</a>`;
+}
+
+/** A card's playable media (`{url, type:'gif'|'video', width?, height?}`, https only), or null. */
+export function mediaOf(card) {
+  const m = card?.media;
+  if (!m || (m.type !== 'gif' && m.type !== 'video')) return null;
+  let u; try { u = new URL(String(m.url)); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  const w = Number(m.width), h = Number(m.height);
+  // The box keeps the media's shape, within X's limits (no taller than square, no wider than 2:1).
+  const ratio = w > 0 && h > 0 ? Math.min(2, Math.max(1, w / h)) : 16 / 9;
+  return { url: u.href, type: m.type, host: u.hostname, ratio };
+}
+
+/**
+ * A card whose page is a GIF or a video: the node's still picture with a GIF / play badge. Nothing loads from the
+ * other site until a click; then the GIF (`<img>`) or the video (muted, looping, inline) plays in place, and a click
+ * stops it again. Never autoplays.
+ */
+function MediaCard({ card, media, url, site, title, onRemove }) {
+  const { api } = useApp();
+  const [on, setOn] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [noThumb, setNoThumb] = useState(false);
+  const thumb = !noThumb && api.cardUrl?.(card.image);
+  const gif = media.type === 'gif';
+  const what = gif ? 'GIF' : 'video';
+  const play = (e) => { e.preventDefault(); e.stopPropagation(); setFailed(false); setOn(!on); };
+  const fail = () => { setOn(false); setFailed(true); };
+  return html`<div class=${'lcard big media' + (on ? ' playing' : '') + (onRemove ? ' draft' : '')} onClick=${(e) => e.stopPropagation()}>
+    <div class="lc-img lc-media" style=${'aspect-ratio:' + media.ratio.toFixed(3)}>
+      ${on ? (gif ? html`<img class="lc-play-m" src=${media.url} alt=${title} referrerpolicy="no-referrer" onError=${fail}/>`
+          : html`<video class="lc-play-m" src=${media.url} muted loop playsinline autoplay preload="auto" aria-label=${title} onError=${fail}></video>`)
+        : thumb ? html`<img src=${thumb} alt="" loading="lazy" onError=${() => setNoThumb(true)}/>` : html`<span class="lc-blank"><${Icon} n=${gif ? 'image' : 'play'}/></span>`}
+      <button type="button" class="lc-play" aria-pressed=${on} aria-label=${(on ? 'Stop ' : 'Play ') + what + ': ' + title} data-tip=${on ? 'Stop' : null}
+        onClick=${play}>${!on && html`<span class="lc-pbtn"><${Icon} n="play"/></span>`}${!on && gif && html`<span class="lc-badge">GIF</span>`}</button>
+      ${onRemove && html`<button type="button" class="lc-x" aria-label="Remove link preview" data-tip="Remove preview" onClick=${onRemove}><${Icon} n="x"/></button>`}
+    </div>
+    <div class="lc-foot muted sm">
+      ${onRemove ? html`<span>From ${site}</span>` : html`<a class="lc-from" href=${url} target="_blank" rel="noopener noreferrer nofollow" aria-label=${title + ', ' + site}>From ${site}</a>`}
+      <span class="lc-src" data-tip=${'Playing loads it from ' + media.host + ', which then sees your IP address'} tabindex="0">${failed ? 'Couldn’t load from ' + media.host : 'Loads from ' + media.host}</span>
+    </div>
+  </div>`;
 }
 
 // Composer previews: one `link_preview` per URL per page load.
@@ -456,6 +502,8 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
   const noCard = !!url && dropped === url;
   const ta = useRef(null);
   useEffect(() => { if (!inline) ta.current?.focus(); }, []);
+  const insert = useInsert(ta, text, setText, fit);
+  const dp = useDropPaste(insert);
   const left = MAX_POST - [...text].length;
   const pollOk = !poll || poll.options.filter((o) => o.trim()).length >= 2;
   const ok = text.trim() && left >= 0 && pollOk && !busy;
@@ -474,7 +522,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
       r = await act(() => api.tool('feed_post', args), 'Posted');
     }
     setBusy(false);
-    if (r !== undefined) { setText(''); setPoll(null); setDropped(null); onDone?.(); }
+    if (r !== undefined) { setText(''); setPoll(null); setDropped(null); dp.clearNote(); onDone?.(); }
   };
   const ph = mode === 'reply' ? 'Post your reply' : mode === 'quote' ? 'Add a comment' : community ? 'Post to this community' : 'What’s happening?';
   return html`<div class=${'composer' + (inline ? ' inline' : '')}>
@@ -482,11 +530,13 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
       <${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
     <div class="crow">
       <${Avatar} p=${me?.profile} size=${40}/>
-      <div class="cmain">
+      <div class=${'cmain' + (dp.over ? ' dropping' : '')} ...${dp.zone}>
         <label class="sr" for=${'ta-' + mode}>${ph}</label>
         <textarea id=${'ta-' + mode} ref=${ta} rows=${inline ? 2 : 4} placeholder=${ph} value=${text} maxlength="2000"
-          onInput=${(e) => { setText(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(320, e.target.scrollHeight) + 'px'; }}
+          onInput=${(e) => { setText(e.target.value); fit(e.target); if (dp.note) dp.clearNote(); }} onPaste=${dp.onPaste}
           onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
+        ${dp.over && html`<div class="drop-hint" aria-hidden="true"><${Icon} n="link"/>Drop a link</div>`}
+        <${FileNote} note=${dp.note} onClose=${() => { dp.clearNote(); ta.current?.focus(); }}/>
         ${card && !noCard && html`<${LinkCard} card=${card} onRemove=${() => { setDropped(url); ta.current?.focus(); }}/>`}
         ${poll && html`<fieldset class="pollset"><legend class="sr">Poll</legend>
           ${poll.options.map((o, i) => html`<input key=${i} aria-label=${'Choice ' + (i + 1)} placeholder=${'Choice ' + (i + 1)} maxlength="25" value=${o}
@@ -498,6 +548,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
             <span class="grow"></span><button class="btn ghost sm" onClick=${() => setPoll(null)}>Remove poll</button>
           </div></fieldset>`}
         <div class="cbar">
+          <${EmojiButton} onPick=${(e) => insert(e)}/>
           ${mode === 'post' && !poll && html`<button class="iconbtn sm" aria-label="Add poll" data-tip="Poll" onClick=${() => setPoll({ options: ['', ''], hours: 24 })}><${Icon} n="poll"/></button>`}
           ${mode === 'edit' && html`<span class="info" tabindex="0" data-tip="Edits are signed and allowed for one hour after posting. Nodes that saw the original may keep it."><${Icon} n="info"/></span>`}
           <span class="grow"></span>

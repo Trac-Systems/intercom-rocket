@@ -2,6 +2,7 @@
 import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
+import { EmojiButton, useInsert, useDropPaste, FileNote } from './emoji.js';
 import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
@@ -224,6 +225,9 @@ function Conversation({ id, newKey, conv }) {
   const [ask, setAsk] = useState(false);
   const [info, setInfo] = useState(false);
   const end = useRef(null);
+  const dmTa = useRef(null);
+  const insert = useInsert(dmTa, text, setText);
+  const dp = useDropPaste(insert, !!conv?.request);
   const msgs = (m.data?.messages || []).slice().sort((a, b) => ms(a.at) - ms(b.at));
   const others = conv ? conv.members.filter((k) => k !== me?.key) : newKey ? [newKey] : [];
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
@@ -237,7 +241,7 @@ function Conversation({ id, newKey, conv }) {
   const tooLong = bytes > 2000;
   const send = async () => {
     const t = text.trim(); if (!t || tooLong) return;
-    setText('');
+    setText(''); dp.clearNote();
     const r = await act(() => api.tool('dm_send', id ? { conversation: id, text: t } : { key: newKey, text: t }));
     if (r === undefined) setText(t);
     else if (!id) go('messages/' + enc(r.conversation));
@@ -263,8 +267,11 @@ function Conversation({ id, newKey, conv }) {
     </div>
     ${gone ? html`<div class="dm-ended" role="note"><${Icon} n="lock"/><span>You’re no longer in this group</span></div>` : html`<form class="dm-compose" onSubmit=${(e) => { e.preventDefault(); send(); }}>
       <label class="sr" for="dm-in">Message</label>
-      <textarea id="dm-in" rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request}
-        onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea>
+      ${!conv?.request && html`<${EmojiButton} onPick=${(e) => insert(e)} cls="iconbtn sm"/>`}
+      <div class=${'dm-box' + (dp.over ? ' dropping' : '')} ...${dp.zone}>
+      <${FileNote} note=${dp.note} onClose=${() => { dp.clearNote(); dmTa.current?.focus(); }}/>
+      <textarea id="dm-in" ref=${dmTa} rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request} onPaste=${dp.onPaste}
+        onInput=${(e) => { setText(e.target.value); if (dp.note) dp.clearNote(); }} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea></div>
       ${bytes > 1700 && html`<span class=${'left num' + (tooLong ? ' over' : ' warn')} aria-live="polite">${2000 - bytes}</span>`}
       <button class="iconbtn send" aria-label="Send" disabled=${!text.trim() || tooLong}><${Icon} n="send"/></button>
     </form>`}

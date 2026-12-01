@@ -1,7 +1,7 @@
 // Follow buttons (optimistic, shared state), "Follows you", follower counts, the hover card and the
 // followers / following pages.
 import { html, useApp, useState, useEffect, useRef, useLayoutEffect, useAreas, useTool, useCursorList, VList, Avatar, Icon, Loading, Err, Empty, toast, errText, profileHref } from '../lib/ui.js';
-import { createFollows, stillRunning, createProfileCache, countText, followersShown } from '../lib/accounts.js';
+import { createFollows, stillRunning, createProfileCache, countText, followersShown, profileOf } from '../lib/accounts.js';
 import { at } from '../lib/format.js';
 import { nameOf, Verified, Rich } from './post.js';
 import { Head } from './feeds.js';
@@ -68,7 +68,7 @@ export function Counts({ p }) {
 
 /* ---------- hover card ---------- */
 let cards = null;
-const cardCache = (api) => (cards ||= createProfileCache((id) => api.tool('profile', id.startsWith('@') ? { handle: id.slice(1).toLowerCase() } : { key: id }).then((d) => d.profile)));
+const cardCache = (api) => (cards ||= createProfileCache((id) => api.tool('profile', id.startsWith('@') ? { handle: id.slice(1).toLowerCase() } : { key: id }).then(profileOf)));
 
 const OPEN_MS = 500, CLOSE_MS = 220;
 
@@ -196,7 +196,7 @@ const DIRS = [['followers', 'Followers'], ['following', 'Following']];
 export function Follows({ keyHex, dir }) {
   const { me } = useApp();
   const pr = useTool('profile', { key: keyHex }, ['profiles']);
-  const p = pr.data?.profile;
+  const p = profileOf(pr.data);
   const l = useCursorList('follows', { key: keyHex, direction: dir }, (d) => d.accounts, ['profiles', 'directory'], 30);
   const mine = keyHex === me?.key;
   const who = p ? at(p.handle, p.key) : 'This account';

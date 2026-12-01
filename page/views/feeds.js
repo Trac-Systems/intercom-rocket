@@ -1,10 +1,11 @@
 // Timelines, thread, profile, bookmarks.
-import { html, useApp, useState, useEffect, useRef, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useRef, useMemo, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
 import { EditProfileModal } from './profile-edit.js';
 import { FollowButton, FollowsYou, Counts } from './accounts.js';
 import { at, shortKey, stamp } from '../lib/format.js';
+import { profileOf } from '../lib/accounts.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
@@ -126,7 +127,7 @@ export function Profile({ id }) {
   const { api, me } = useApp();
   const args = id.startsWith('@') ? { handle: id.slice(1) } : { key: id };
   const pr = useTool('profile', args, ['profiles']);
-  const p = pr.data?.profile;
+  const p = useMemo(() => profileOf(pr.data), [pr.data]);
   const [tab, setTab] = useState('posts');
   const [ask, setAsk] = useState(null);
   // Mute and block show at once; a failure puts the server value back.

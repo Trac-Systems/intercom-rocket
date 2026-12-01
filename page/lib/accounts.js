@@ -95,3 +95,14 @@ export function firstUrl(text) {
   if (!m) return null;
   try { const u = new URL(m[0]); return u.protocol === 'http:' || u.protocol === 'https:' ? m[0] : null; } catch { return null; }
 }
+
+/**
+ * The account from a `profile` answer. The node sends `counts` and `followsYou` beside `profile` (top level); older
+ * shapes carried them inside it. Either way the page reads them from the profile.
+ */
+export function profileOf(d) {
+  const p = d?.profile;
+  if (!p) return p;
+  const counts = d.counts ?? p.counts, followsYou = d.followsYou ?? p.followsYou;
+  return { ...p, ...(counts && { counts }), ...(followsYou != null && { followsYou: !!followsYou }) };
+}

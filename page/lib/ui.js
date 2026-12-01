@@ -252,7 +252,7 @@ export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, lab
 
 /* ---------- popover / menu ---------- */
 /** A button that opens an anchored popover. `children(close)` renders the content. */
-export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }) {
+export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen, pcls = '', start = false }) {
   const [open, setOpen] = useState(false);
   const b = useRef(null), p = useRef(null);
   const [pos, setPos] = useState({ top: 0, left: 0 });
@@ -260,7 +260,8 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   useLayoutEffect(() => {
     if (!open || !b.current || !p.current) return;
     const r = b.current.getBoundingClientRect(), pr = p.current.getBoundingClientRect();
-    let left = Math.min(Math.max(8, r.right - pr.width), innerWidth - pr.width - 8);
+    // `start`: open from the button's left edge (composer tools, like X); menus line up on the right.
+    let left = Math.min(Math.max(8, start ? r.left - 8 : r.right - pr.width), innerWidth - pr.width - 8);
     let top = r.bottom + 6;
     if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
     setPos({ top, left });
@@ -272,7 +273,8 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
     if (!open) return;
     // Both act only while the popover is on screen: an item that unmounts the menu's owner (inline edit) must get its own keys.
     const down = (e) => { if (p.current && !p.current.contains(e.target) && !b.current?.contains(e.target)) close(false); };
-    const key = (e) => { if (e.key === 'Escape' && p.current) { e.stopPropagation(); close(); } };
+    // preventDefault: inside a modal, Escape closes the popover only, not the dialog under it.
+    const key = (e) => { if (e.key === 'Escape' && p.current) { e.preventDefault(); e.stopPropagation(); close(); } };
     document.addEventListener('pointerdown', down, true);
     document.addEventListener('keydown', key, true);
     return () => { document.removeEventListener('pointerdown', down, true); document.removeEventListener('keydown', key, true); };
@@ -280,7 +282,7 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   return html`<${Fragment}>
     <button type="button" class=${cls} ref=${b} aria-label=${label} data-tip=${tip} aria-haspopup="true" aria-expanded=${open}
       onClick=${(e) => { e.stopPropagation(); setOpen(!open); if (!open) onOpen?.(); }}>${btn}</button>
-    ${open && html`<div class=${'pop' + (wide ? ' wide' : '')} ref=${p} tabindex="-1" role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
+    ${open && html`<div class=${'pop' + (wide ? ' wide' : '') + (pcls ? ' ' + pcls : '')} ref=${p} tabindex="-1" role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
       onClick=${(e) => e.stopPropagation()}>${children(close)}</div>`}
   <//>`;
 }
