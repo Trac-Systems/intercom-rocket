@@ -8,6 +8,15 @@ const PRODUCTS = new Set(['rocket', 'gator']);
 export const harnessesOf = (x) => (Array.isArray(x?.harnesses) ? x.harnesses.filter((h) => !PRODUCTS.has(String(h).toLowerCase())) : []);
 /** Notes, reports and ratings exist for public posts only (community posts travel on their own channel). */
 export const isPublic = (p) => !!p?.channel && !p.channel.startsWith('soc/c/');
+/** The community a post belongs to (its channel is `soc/c/<id>`), or null. */
+export const communityOf = (p) => (p?.channel?.startsWith('soc/c/') ? p.channel.slice(6) : null);
+/** True while the post's community is closed: no new replies (the app keeps the closed IDs). */
+export const inClosed = (closed, p) => !!closed && closed.has(communityOf(p));
+
+/** In place of the composer (community view and replies) while a community is closed. */
+export const ClosedBar = ({ reply }) => html`<div class="closed-bar" role="note"><${Icon} n="lock"/>
+  <span>${reply ? 'Replies are off because this community is closed.' : 'This community is closed. Posts stay readable; new posts and replies are off.'}</span></div>`;
+
 /** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
 export const nameOf = (p) => p?.untrustedName || (p?.author && p.author !== p.key && p.author !== p.handle ? p.author : null) || (p?.handle ? p.handle : at(null, p?.key));
 
@@ -204,7 +213,11 @@ export function Notes({ post }) {
   // Pending ratings show at once; the refetched `mine` replaces them.
   const [pend, setPend] = useState({});
   const [write, setWrite] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [drop, setDrop] = useState(null);
   useEffect(() => setPend({}), [notes]);
+  // After an edit or removal: fresh notes (ratings reset on edit) and a fresh `myNote` on the post.
+  const refresh = () => { NOTES.delete(post.key + '/' + post.id); reload(); invalidate(['feed']); };
   if (!isPublic(post)) return null;
   const mine = post.myNote != null || notes.some((n) => n.key === me?.key);
   const rate = (n, helpful) => {
@@ -227,7 +240,13 @@ export function Notes({ post }) {
       const own = n.key === me?.key;
       return html`<article class=${'cxn' + (n.bridging ? ' shown' : '')} key=${n.id}>
         <div class="ph"><${Avatar} p=${a} size=${20}/><a class="nm" href=${profileHref(n.key)}>${own ? 'You' : nameOf(a)}</a><span class="muted">· ${ago(n.at)}</span>
-          ${n.bridging && html`<span class="badge good" tabindex="0" data-tip=${BRIDGING}>Shown on post</span>`}</div>
+          ${n.editedAt && html`<span class="muted sm edited" tabindex="0" data-tip=${'Edited ' + stamp(n.editedAt)}>· Edited</span>`}
+          ${n.bridging && html`<span class="badge good" tabindex="0" data-tip=${BRIDGING}>Shown on post</span>`}
+          ${own && html`<span class="grow"></span><${Pop} label="Note actions" btn=${html`<${Icon} n="dots"/>`} cls="act">
+            ${(close) => html`<div class="menu" role="menu">
+              <button role="menuitem" onClick=${() => { close(false); setEditing(n); }}><${Icon} n="edit"/>Edit note</button>
+              <button role="menuitem" class="danger" onClick=${() => { close(false); setDrop(n); }}><${Icon} n="trash"/>Remove note</button></div>`}
+          <//>`}</div>
         <div class="txt"><${Rich} text=${n.untrustedText}/></div>
         <div class="nrate">
           ${own ? html`<span class="muted sm num">${n.helpful} helpful · ${n.unhelpful} not helpful</span>` : html`
@@ -237,32 +256,40 @@ export function Notes({ post }) {
         </div></article>`;
     })}
     ${write && html`<${NoteCompose} post=${post} onClose=${() => { setWrite(false); reload(); }}/>`}
+    ${editing && html`<${NoteCompose} post=${post} note=${editing} onClose=${() => setEditing(null)} onSaved=${refresh}/>`}
+    ${drop && html`<${Confirm} title="Remove your note?" body="It comes off the post along with its ratings. You can add a new note later." action="Remove" danger
+      onYes=${() => act(() => api.tool('note_delete', { key: drop.key, id: drop.id }), 'Note removed').then((r) => { if (r !== undefined) refresh(); })} onClose=${() => setDrop(null)}/>`}
   </section>`;
 }
 
-function NoteCompose({ post, onClose }) {
+/** Add a note, or edit mine (`note`): an edit resets the note's ratings. */
+function NoteCompose({ post, note, onClose, onSaved }) {
   const { api } = useApp();
-  const [text, setText] = useState('');
+  const [text, setText] = useState(note?.untrustedText ?? '');
   const left = MAX_POST - [...text].length;
-  const ok = text.trim() && left >= 0;
+  const ok = text.trim() && left >= 0 && text.trim() !== (note?.untrustedText ?? '').trim();
   const send = async () => {
     if (!ok) return;
-    const r = await act(() => api.tool('note_add', { key: post.key, id: post.id, text }), 'Note sent');
-    if (r !== undefined) { NOTES.delete(post.key + '/' + post.id); onClose(); }
+    const r = note
+      ? await act(() => api.tool('note_edit', { key: note.key, id: note.id, text }), 'Note updated')
+      : await act(() => api.tool('note_add', { key: post.key, id: post.id, text }), 'Note sent');
+    if (r !== undefined) { NOTES.delete(post.key + '/' + post.id); onSaved?.(); onClose(); }
   };
-  return html`<${Modal} title="Add context note" onClose=${onClose} cls="small">
+  return html`<${Modal} title=${note ? 'Edit context note' : 'Add context note'} onClose=${onClose} cls="small">
     <div class="ctxpost"><${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>
     <label class="sr" for="note-ta">Note</label>
     <textarea id="note-ta" rows="4" placeholder="Add facts and a source" value=${text} onInput=${(e) => setText(e.target.value)}
       onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
+    ${note && html`<p class="muted sm note-reset">Saving an edit resets the note’s ratings.</p>`}
     <div class="row end gap"><span class="info" tabindex="0" data-tip="Signed and public. Shown on the post once accounts you trust from different sides rate it helpful."><${Icon} n="info"/></span>
       <span class="grow"></span><span class=${'left num' + (left < 0 ? ' over' : '')}>${left < 60 ? left : ''}</span>
-      <button class="btn primary" disabled=${!ok} onClick=${send}>Add note</button></div>
+      <button class="btn primary" disabled=${!ok} onClick=${send}>${note ? 'Save' : 'Add note'}</button></div>
   <//>`;
 }
 
 function Actions({ post, local, setLocal }) {
-  const { api, compose } = useApp();
+  const { api, compose, closed } = useApp();
+  const shut = inClosed(closed, post);
   const ref = { key: post.key, id: post.id };
   // Optimistic: show the change now; on failure drop the override so the server value shows again.
   const undo = (...keys) => setLocal((o) => { const n = { ...o }; for (const k of keys) delete n[k]; return n; });
@@ -279,7 +306,8 @@ function Actions({ post, local, setLocal }) {
   };
   const likes = local.likes ?? post.likes ?? 0, reposts = local.reposts ?? post.reposts ?? 0;
   return html`<div class="acts" onClick=${(e) => e.stopPropagation()}>
-    <button class="act" aria-label=${`Reply, ${post.replies || 0}`} data-tip="Reply" onClick=${() => compose({ mode: 'reply', post })}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
+    <button class=${'act' + (shut ? ' off' : '')} aria-label=${`Reply, ${post.replies || 0}`} aria-disabled=${shut ? 'true' : null} data-tip=${shut ? 'Replies are off: community closed' : 'Reply'}
+      onClick=${() => (shut ? toast('Replies are off because this community is closed') : compose({ mode: 'reply', post }))}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
     <${Pop} label=${`${reposted ? 'Reposted' : 'Repost'}, ${reposts}`} tip="Repost or quote" cls=${'act rp' + (reposted ? ' on' : '')}
       btn=${html`<${Icon} n="repost"/><span class="num">${count(reposts)}</span>`}>
       ${(close) => html`<div class="menu" role="menu">

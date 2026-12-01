@@ -1,5 +1,5 @@
 // Rocket page entry. Same files standalone (`rocket open`) and inside the AgentHub iframe.
-import { html, render, Ctx, setApi, useState, useEffect, useCallback, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, Icon, Avatar, go } from './lib/ui.js';
+import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, Icon, Avatar, go } from './lib/ui.js';
 import { createApi, ticketFrom, stripTicket, ApiError } from './lib/api.js';
 import { Home, Thread, Bookmarks, Profile } from './views/feeds.js';
 import { Explore, Side } from './views/people.js';
@@ -75,9 +75,12 @@ function App({ me0 }) {
   const peers = status.data?.network?.peers;
   const notes = useTool('notifications', { limit: 1, unread: true }, ['notifications']);
   const dms = useTool('dm_conversations', { limit: 1 }, ['dm']);
+  // Closed communities: their posts offer no replies anywhere in the page.
+  const comms = useTool('communities', { limit: 100 }, ['communities']);
+  const closed = useMemo(() => new Set((comms.data?.items || []).filter((c) => c.closed).map((c) => c.id)), [comms.data]);
   const badge = { notifications: notes.data?.unread || 0, messages: dms.data?.unread || 0 };
 
-  const ctx = { api, me, profiles, compose: setCompose, mod, setMod, theme, setTheme, reloadMe };
+  const ctx = { api, me, profiles, compose: setCompose, mod, setMod, theme, setTheme, reloadMe, closed };
   const r = route;
   const view =
     r.name === 'home' ? html`<${Home}/>`

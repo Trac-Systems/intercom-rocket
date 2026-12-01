@@ -1,7 +1,7 @@
 // Lists and communities.
-import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Switch, act, toast, go, enc } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Confirm, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
-import { Composer } from './post.js';
+import { Composer, ClosedBar } from './post.js';
 import { Account } from './people.js';
 import { at, shortKey } from '../lib/format.js';
 
@@ -117,27 +117,41 @@ function CommunityIndex() {
 function CommunityRow({ c }) {
   const { api } = useApp();
   return html`<a class="rowlink" href=${'#/communities/' + enc(c.id)}><span class="tile grad"><${Icon} n="users"/></span>
-    <div class="grow"><b>${c.untrustedName}</b>${c.untrustedDescription && html`<div class="muted sm clamp">${c.untrustedDescription}</div>`}
+    <div class="grow"><div class="row gap-s"><b class="clamp">${c.untrustedName}</b>${c.closed && html`<${ClosedBadge}/>`}</div>${c.untrustedDescription && html`<div class="muted sm clamp">${c.untrustedDescription}</div>`}
       <div class="muted sm">${c.moderators.length} ${c.moderators.length === 1 ? 'moderator' : 'moderators'}</div></div>
     <button class=${'btn sm ' + (c.joined ? 'ghost' : 'light')} onClick=${(e) => { e.preventDefault(); act(() => api.tool('community_join', c.joined ? { id: c.id, leave: true } : { id: c.id }), c.joined ? 'Left' : 'Joined'); }}>${c.joined ? 'Joined' : 'Join'}</button></a>`;
 }
 
+const CLOSED_TIP = 'Closed by the founder: posts stay readable, nobody can post or reply';
+const ClosedBadge = () => html`<span class="badge closed" tabindex="0" data-tip=${CLOSED_TIP}><${Icon} n="lock"/>Closed</span>`;
+
 // The network accepts names up to 80 and descriptions up to 160 characters.
+// Editing (founder): name, description, Closed (no new posts or replies), and Delete (then the list).
 function CommunityCreate({ onClose, community }) {
   const { api } = useApp();
   const [name, setName] = useState(community?.untrustedName ?? ''), [desc, setDesc] = useState(community?.untrustedDescription ?? '');
+  const [closed, setClosed] = useState(!!community?.closed);
+  const [ask, setAsk] = useState(false);
+  const flip = !!community && closed !== !!community.closed;
   return html`<${Modal} title=${community ? 'Edit community' : 'Create community'} onClose=${onClose} cls="small">
     <label class="field"><span>Name</span><input value=${name} maxlength="80" onInput=${(e) => setName(e.target.value)}/></label>
     <label class="field"><span>Description</span><textarea rows="3" maxlength="160" value=${desc} onInput=${(e) => setDesc(e.target.value)}></textarea></label>
-    <div class="row end"><button class="btn primary" disabled=${!name.trim()} onClick=${async () => {
+    ${community && html`<div class="setrow cm-close"><div><b>Closed</b><div class="muted sm">Posts stay readable. Nobody can post or reply until you reopen it.</div></div>
+      <${Switch} on=${closed} label="Closed" onChange=${setClosed}/></div>`}
+    <div class="row end gap">${community && html`<button class="btn ghost danger-t" onClick=${() => setAsk(true)}>Delete</button><span class="grow"></span>`}
+    <button class="btn primary" disabled=${!name.trim()} onClick=${async () => {
       if (community) {
-        const r = await act(() => api.tool('community_edit', { id: community.id, name: name.trim(), description: desc.trim() }), 'Community updated');
+        const r = await act(() => api.tool('community_edit', { id: community.id, name: name.trim(), description: desc.trim(), ...(flip && { closed }) }),
+          flip ? (closed ? 'Community closed' : 'Community reopened') : 'Community updated');
         if (r) onClose();
         return;
       }
       const r = await act(() => api.tool('community_create', { name, description: desc || undefined }), 'Community created');
       if (r) { onClose(); go('communities/' + enc(r.community.id)); }
     }}>${community ? 'Save' : 'Create'}</button></div>
+    ${ask && html`<${Confirm} title="Delete community?" body=${`“${community.untrustedName}” and its posts are removed for everyone on up-to-date nodes. This can’t be undone.`} action="Delete" danger
+      onYes=${() => act(() => api.tool('community_delete', { id: community.id }), 'Community deleted').then((r) => { if (r !== undefined) { onClose(); go('communities'); } })}
+      onClose=${() => setAsk(false)}/>`}
   <//>`;
 }
 
@@ -147,15 +161,19 @@ function CommunityView({ id }) {
   const x = (c.data?.items || []).find((i) => i.id === id);
   const isMod = !!x && x.moderators.includes(me?.key);
   const [editing, setEditing] = useState(false);
+  // A community that disappears while open (deleted by its founder) sends the reader back to the list.
+  const [seen, setSeen] = useState(false);
+  useEffect(() => { if (x) setSeen(true); else if (seen && c.data) go('communities'); }, [!!x, !!c.data]);
   // Post menus offer "Hide from community" while a community I moderate is open.
   useEffect(() => { setMod(isMod ? id : null); return () => setMod(null); }, [isMod, id]);
-  return html`<${Head} title=${x?.untrustedName || 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
+  return html`<${Head} title=${x ? html`${x.untrustedName}${x.closed && html`<${ClosedBadge}/>`}` : 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
       right=${x && html`<div class="row">
         ${x.key === me?.key && html`<button class="btn sm ghost" onClick=${() => setEditing(true)}>Edit</button>`}
         <button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button></div>`}/>
     ${editing && x && html`<${CommunityCreate} community=${x} onClose=${() => setEditing(false)}/>`}
     ${x?.untrustedDescription && html`<p class="pad muted">${x.untrustedDescription}</p>`}
     ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : !x ? html`<${Empty} title="Community not found"/>`
-      : x.joined ? html`<${Composer} inline community=${id}/><${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: 'Start the conversation.' }}/>`
+      : x.joined ? html`${x.closed ? html`<${ClosedBar}/>` : html`<${Composer} inline community=${id}/>`}<${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: 'Start the conversation.' }}/>`
       : html`<${Empty} title="Join to read and post"/>`}`;
 }
+

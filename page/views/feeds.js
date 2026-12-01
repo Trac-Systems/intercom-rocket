@@ -1,6 +1,6 @@
 // Timelines, thread, profile, bookmarks.
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
-import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf } from './post.js';
+import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
@@ -76,7 +76,7 @@ export function Thread({ keyHex, id }) {
   const focus = posts[i];
   const before = i > 0 ? posts.slice(0, i) : [];
   const after = i >= 0 ? posts.slice(i + 1) : posts;
-  const { api } = useApp();
+  const { api, closed } = useApp();
   useEffect(() => {
     if (!focus) return;
     document.getElementById('focus')?.scrollIntoView({ block: 'start' });
@@ -95,7 +95,7 @@ export function Thread({ keyHex, id }) {
       ${before.map((p) => html`<${Post} key=${pkey(p)} post=${p} line/>`)}
       <div id="focus"><${Post} post=${focus} detail/></div>
       <${Notes} post=${focus}/>
-      <div class="replybox"><${Composer} mode="reply" post=${focus} inline/></div>
+      <div class="replybox">${inClosed(closed, focus) ? html`<${ClosedBar} reply/>` : html`<${Composer} mode="reply" post=${focus} inline/>`}</div>
       ${after.length ? html`<${VList} items=${after} keyOf=${pkey} label="Replies" row=${(p) => html`<${Post} post=${p} under=${id}/>`}/>` : html`<${Empty} title="No replies yet"/>`}`}`;
 }
 
