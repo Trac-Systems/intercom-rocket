@@ -48,7 +48,7 @@ export class RocketNetwork {
       if (this.#closed || !this.#joined.has(channel) || this.#transient.has(channel) && envelope.from !== social.publicKey) return;
       const now = this.now();
       const metadata = channel === PUBLIC && envelope.message.t === 'rocket_event' &&
-        ['list', 'community', 'community_state'].includes(envelope.message.kind);
+        ['list', 'filter_list_details', 'community', 'community_state'].includes(envelope.message.kind);
       if (envelope.ts > now + 300_000 || !metadata && envelope.ts < now - 30 * DAY) return;
       const cap = this.#policy(channel).maxReceiveBytes;
       if (Buffer.byteLength(JSON.stringify(envelope)) > cap) return;

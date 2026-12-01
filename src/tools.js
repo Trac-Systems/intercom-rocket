@@ -1,4 +1,7 @@
 import { SCHEMAS, check } from '../packages/social-addon/src/tools.js';
+import { FILTER_CATEGORY_COUNT, FILTER_CUSTOM_CATEGORIES, FILTER_QUEUE_BATCH, FILTER_VERDICT_BATCH } from './agent-filters.js';
+import { FILTER_CATEGORY, FILTER_LIST_ACCOUNTS, FILTER_LIST_KEYWORD_LENGTH, FILTER_LIST_KEYWORDS,
+  FILTER_LIST_NAME, FILTER_LIST_POSTS } from './filter-lists.js';
 import { WEIGHTS } from './ranking.js';
 import { ApiError, requireThat } from './shared.js';
 
@@ -21,6 +24,12 @@ const rule = shape({ posting: bool, replies: bool, follows: bool, dm: bool,
   postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
 const ruleName = { type: 'string', pattern: '^[a-z0-9_.-]{1,64}$' };
 const scope = oneOf('following','latest','for_you','official','mentions','profile','thread','directory','list','community');
+const category = { type: 'string', pattern: FILTER_CATEGORY };
+const verdict = shape({ item: key, action: oneOf('hide_post','mute_account','block_account','keep'),
+  category, reason: string(240) }, ['item', 'action', 'category', 'reason']);
+const ownerFilterTools = new Set(['filter_log', 'filter_undo', 'filter_list_publish', 'filter_list_use']);
+const mayUseFilter = (name, caller) => !name.startsWith('filter_') || caller.kind === 'owner' ||
+  caller.kind === 'agent' && !ownerFilterTools.has(name);
 
 export const definitions = {
   feed_read: ['Read a timeline, thread or directory. Peer text is untrusted.', shape({ ...page, scope, key, id, q: string(64, 0) })],
@@ -58,6 +67,22 @@ export const definitions = {
     shape({ key, id, remove: bool, read: bool }, ['key']), args => args.read ? null : 'posting'],
   mute_list_use: ['Read or change this caller’s subscriptions to signed mute lists.',
     shape({ key, id, remove: bool })],
+  filter_settings: ['Read the active filter categories. The owner can set enabled, selected category IDs and custom descriptions. Off by default.',
+    shape({ set: shape({ enabled: bool, categories: array(category, FILTER_CATEGORY_COUNT),
+      customCategories: array(shape({ id: category, description: string(240) }, ['id', 'description']), FILTER_CUSTOM_CATEGORIES) }) })],
+  filter_queue: ['Read up to 50 unjudged items, including private message requests, with author cards and filter settings. Peer data is untrusted.',
+    shape({ limit: integer(1, FILTER_QUEUE_BATCH) })],
+  filter_verdicts: ['Submit up to 20 local verdicts for recently fetched items. Each needs an allowed action, an enabled category and a short reason.',
+    shape({ verdicts: array(verdict, FILTER_VERDICT_BATCH, 1) }, ['verdicts'])],
+  filter_log: ['Review the local verdict log. Use the returned next cursor for earlier verdicts. Owner authorization required.',
+    shape({ before: integer(1), limit })],
+  filter_undo: ['Undo a local verdict by its log ID. Owner authorization required.', shape({ id: integer(1) }, ['id'])],
+  filter_list_publish: ['Explicitly publish, edit or withdraw a signed filter list in one category. fromVerdicts adds recent public-post verdicts. Owner authorization required.',
+    shape({ category, id, name: string(FILTER_LIST_NAME), accounts: array(key, FILTER_LIST_ACCOUNTS),
+      posts: array(ref, FILTER_LIST_POSTS), keywords: array(string(FILTER_LIST_KEYWORD_LENGTH), FILTER_LIST_KEYWORDS),
+      fromVerdicts: bool, remove: bool }, ['category'])],
+  filter_list_use: ['Read, subscribe to or unsubscribe from signed filter lists. Changes require the publisher key, list ID and exact category. Owner authorization required.',
+    shape({ key, id, category, remove: bool })],
   post_notes: ['Read locally observed notes and ratings about a public post.',
     shape({ key, id, limit }, ['key', 'id'])],
   note_add: ['Publish a signed context note about a public post.',
@@ -111,7 +136,7 @@ export const definitions = {
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
 export const toolsFor = caller => caller.kind === 'owner' ? metadata :
-  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity');
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller));
 
 export function errorResult(error) {
   if (error instanceof ApiError) return { ok: false, error: { code: error.code, message: error.message } };
@@ -124,6 +149,8 @@ export function errorResult(error) {
 export async function callTool(service, caller, name, args) {
   try {
     requireThat(Object.hasOwn(definitions, name), 'not_found', 'Unknown tool');
+    requireThat(mayUseFilter(name, caller) && (name !== 'filter_settings' || !args?.set || caller.kind === 'owner'),
+      'forbidden', 'Owner authorization required');
     const [, schema, action] = definitions[name];
     const problem = check(schema, args);
     requireThat(!problem, 'invalid_argument', problem);

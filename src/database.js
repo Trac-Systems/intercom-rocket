@@ -343,6 +343,30 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_dm_requests ON rocket_dm_conversations(id) WHERE request=1;
     `);
   },
+}, {
+  id: 'rocket-008',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_filter_verdicts (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL,
+        action TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, caller TEXT NOT NULL,
+        ts INTEGER NOT NULL, undone_at INTEGER, UNIQUE(source,scope,id)
+      );
+      CREATE INDEX rocket_filter_effects ON rocket_filter_verdicts(category,action,key,id)
+        WHERE undone_at IS NULL AND action<>'keep';
+      CREATE TABLE rocket_filter_list_details (
+        key TEXT NOT NULL, digest TEXT NOT NULL, event TEXT NOT NULL, posts TEXT NOT NULL, keywords TEXT NOT NULL,
+        PRIMARY KEY(key,digest), FOREIGN KEY(key,event) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_filter_list_details_event ON rocket_filter_list_details(key,event);
+      CREATE TABLE rocket_filter_list_subscriptions (
+        key TEXT NOT NULL,id TEXT NOT NULL,category TEXT NOT NULL,
+        digest TEXT,posts TEXT,keywords TEXT,PRIMARY KEY(key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_filter_extra_time ON rocket_extra_posts(ts DESC,id DESC,key DESC);
+    `);
+  },
 }];
 
 export function queries(db) {

@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { fixture, until } from './fixture.js';
 import { client } from '../src/client.js';
 import { serve } from '../src/server.js';
-import { metadata } from '../src/tools.js';
+import { metadata, toolsFor } from '../src/tools.js';
 
 const exec = promisify(execFile);
 const bin = canonical => [process.execPath, [join(import.meta.dirname, '..', 'bin', 'rocket.js'), ...canonical]];
@@ -95,12 +95,16 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
   const handshake = { method: 'initialize', params: { protocolVersion: '2025-11-25' } };
   const invoke = (name, args = {}) => ({ method: 'tools/call', params: { name, arguments: args } });
   const listed = { method: 'tools/list' };
-  const [hello, list, read, refused] = await mcp(['--data', dataDir], [
+  const [hello, list, read, refused, filtering] = await mcp(['--data', dataDir], [
     handshake, listed, invoke('rocket_feed_read', { scope: 'latest' }), invoke('rocket_feed_post', { text: 'An agent dispatch' }),
+    invoke('rocket_filter_queue'),
   ]);
   assert.equal(hello.result.serverInfo.name, 'intercom-rocket');
-  assert.equal(list.result.tools.length, metadata.length - 2);
+  assert.equal(list.result.tools.length, toolsFor({ kind: 'agent', id: 'default' }).length);
   assert.ok(!list.result.tools.some(tool => tool.name === 'rocket_agent_activity'));
+  assert.ok(!list.result.tools.some(tool => tool.name === 'rocket_filter_list_publish'));
+  assert.deepEqual(JSON.parse(filtering.result.content[0].text).data.items, []);
+  assert.equal((await defaultAgent('GET', 'status')).filtering.lastRunAt, null);
   assert.equal(JSON.parse(read.result.content[0].text).data.posts[0].untrustedText, 'A browser dispatch #rocket');
   assert.equal(refused.result.isError, true);
   const [agentHub] = await mcp(['--data', dataDir, '--for', 'agent-hub'], [listed]);
