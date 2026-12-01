@@ -107,9 +107,19 @@ export async function main(argv) {
     }
     case 'status':
     case 'health': {
-      try { output(await client(dataDir)('GET', 'status')); }
-      catch { output({ running: false }); if (command === 'health') process.exitCode = 1; }
-      return;
+      // One failed check (a busy moment, a proof that missed its deadline) is not a stopped node: AgentHub shows
+      // "dashboard is not answering" for running:false. Retry once, and say why on stderr so the app log shows it.
+      for (let attempt = 1; ; attempt++) {
+        try { output(await client(dataDir)('GET', 'status')); return; }
+        catch (error) {
+          if (attempt < 2) { await new Promise(resolve => setTimeout(resolve, 1000)); continue; }
+          const cause = error?.cause?.message ?? error?.cause;
+          console.error('rocket status: ' + (error?.code ? error.code + ': ' : '') + (error?.message ?? error) + (cause ? ' (' + cause + ')' : ''));
+          output({ running: false });
+          if (command === 'health') process.exitCode = 1;
+          return;
+        }
+      }
     }
     case 'stop': {
       output(await client(dataDir, { kind: 'stop' })('POST', 'stop', {}));

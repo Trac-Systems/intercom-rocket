@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { get } from 'node:http';
@@ -121,6 +123,13 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
   assert.equal((await cli('status', '--data', dataDir)).running, true);
   assert.equal((await cli('stop', '--data', dataDir)).stopped, true);
   await until(() => stopped);
+  // A data folder with no running node reads as not running after one retry; the reason goes to stderr.
+  const empty = mkdtempSync(join(tmpdir(), 'rocket-status-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const [command, argv] = bin(['status', '--data', empty]);
+  const down = await exec(command, argv);
+  assert.equal(JSON.parse(down.stdout).running, false);
+  assert.match(down.stderr, /^rocket status: unavailable: .+/m);
   assert.equal((await post('session/end', {}, requests)).status, 200);
   assert.equal((await fetch(base + '/api/v1/status', { headers: requests })).status, 401);
 });

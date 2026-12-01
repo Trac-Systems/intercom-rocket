@@ -23,8 +23,10 @@ export function client(dataDir, { kind = 'agent', id = kind === 'agent' ? 'defau
       const expected = proof(digest(token), port, kind, id, nonce);
       if (typeof reply !== 'string' || !/^[a-f0-9]{64}$/u.test(reply) ||
         !timingSafeEqual(Buffer.from(reply, 'hex'), Buffer.from(expected, 'hex'))) throw Error('Local node proof mismatch');
-    } catch {
-      throw new ApiError('unavailable', 'Rocket is offline or this local credential is unavailable');
+    } catch (cause) {
+      const error = new ApiError('unavailable', 'Rocket is offline or this local credential is unavailable');
+      error.cause = cause;
+      throw error;
     }
     const res = await fetch(base + route, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
       headers: { authorization: 'Bearer ' + token, ...(body !== undefined && { 'content-type': 'application/json' }) },
