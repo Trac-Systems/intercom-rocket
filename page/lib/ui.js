@@ -215,8 +215,9 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   }, [open]);
   useEffect(() => {
     if (!open) return;
-    const down = (e) => { if (!p.current?.contains(e.target) && !b.current?.contains(e.target)) close(false); };
-    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    // Both act only while the popover is on screen: an item that unmounts the menu's owner (inline edit) must get its own keys.
+    const down = (e) => { if (p.current && !p.current.contains(e.target) && !b.current?.contains(e.target)) close(false); };
+    const key = (e) => { if (e.key === 'Escape' && p.current) { e.stopPropagation(); close(); } };
     document.addEventListener('pointerdown', down, true);
     document.addEventListener('keydown', key, true);
     return () => { document.removeEventListener('pointerdown', down, true); document.removeEventListener('keydown', key, true); };

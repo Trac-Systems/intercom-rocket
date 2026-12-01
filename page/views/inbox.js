@@ -1,8 +1,8 @@
 // Notifications and direct messages.
-import { html, useApp, useState, useEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, act, go, enc, toast, profileHref, postHref } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
-import { ago, at, stamp, ms } from '../lib/format.js';
+import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
 /* ---------- notifications ---------- */
@@ -75,7 +75,7 @@ function ConvRow({ c, active }) {
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
     ${others.length > 1 ? html`<span class="av-group"><${Avatar} p=${p} size=${28}/><${Avatar} p=${{ key: others[1], ...(profiles.get(others[1]) || {}) }} size=${28}/></span>` : html`<${Avatar} p=${p} size=${44}/>`}
     <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b><span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
-      <div class="muted sm clamp">${others.length > 1 ? others.length + 1 + ' people' : at(p.handle, p.key)}</div></div>
+      <div class="muted sm clamp">${c.active === false ? 'You’re no longer in this group' : others.length > 1 ? others.length + 1 + ' people' : at(p.handle, p.key)}</div></div>
     ${c.unread > 0 && html`<span class="pill" aria-label=${c.unread + ' unread'}>${c.unread}</span>`}
   </a>`;
 }
@@ -109,20 +109,29 @@ function NewGroup() {
     ${open && html`<${GroupModal} onClose=${() => setOpen(false)}/>`}`;
 }
 
+const handleList = (s) => [...new Set(s.split(/[\s,]+/).map((x) => x.replace(/^@/, '').toLowerCase()).filter(Boolean))];
+
+/** Handles or keys → account keys; toasts and returns null on the first unknown handle. */
+async function resolveKeys(api, names) {
+  const keys = [];
+  for (const n of names) {
+    if (/^[0-9a-f]{64}$/.test(n)) { keys.push(n); continue; }
+    const r = await api.tool('profile', { handle: n }).catch(() => null);
+    if (!r?.profile) { toast('Unknown account @' + n); return null; }
+    keys.push(r.profile.key);
+  }
+  return keys;
+}
+
 function GroupModal({ onClose }) {
   const { api } = useApp();
   const [title, setTitle] = useState('');
   const [handles, setHandles] = useState('');
   const create = async () => {
-    const names = [...new Set(handles.split(/[\s,]+/).map((x) => x.replace(/^@/, '').toLowerCase()).filter(Boolean))];
+    const names = handleList(handles);
     if (names.length < 2 || names.length > 5) { toast('A group has 2 to 5 other members'); return; }
-    const keys = [];
-    for (const n of names) {
-      if (/^[0-9a-f]{64}$/.test(n)) { keys.push(n); continue; }
-      const r = await api.tool('profile', { handle: n }).catch(() => null);
-      if (!r?.profile) { toast('Unknown account @' + n); return; }
-      keys.push(r.profile.key);
-    }
+    const keys = await resolveKeys(api, names);
+    if (!keys) return;
     const r = await act(() => api.tool('dm_group_create', { members: keys, title: title || undefined }));
     if (r) { onClose(); go('messages/' + enc(r.conversation.id)); }
   };
@@ -133,15 +142,81 @@ function GroupModal({ onClose }) {
   <//>`;
 }
 
+const MAX_GROUP = 6;
+const WHY_LOCKED = {
+  legacy: 'This group was made before groups could be edited, so its name and members stay as they are.',
+  removed: 'You’re no longer in this group. Earlier messages stay here.',
+  member: 'Only the person who created this group can rename it or change who’s in it.',
+};
+
+/** Group info: members for everyone; the creator renames, adds and removes (dm_group_update). */
+function GroupInfo({ conv, onClose }) {
+  const { api, me, profiles } = useApp();
+  const [title, setTitle] = useState(conv.untrustedTitle || '');
+  const [add, setAdd] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [drop, setDrop] = useState(null);
+  // Older groups carry no creator; the node also answers `conflict` for them.
+  const [legacy, setLegacy] = useState(!conv.creator);
+  const locked = legacy ? 'legacy' : conv.active === false ? 'removed' : conv.creator !== me?.key ? 'member' : null;
+  const members = conv.members.slice().sort((a, b) => (b === conv.creator) - (a === conv.creator) || (b === me?.key) - (a === me?.key));
+  const update = async (args, ok) => {
+    setBusy(true);
+    try { const r = await api.tool('dm_group_update', { id: conv.id, ...args }); toast(ok); return r; }
+    catch (e) { if (e.code === 'conflict') setLegacy(true); toast(errText(e)); return undefined; }
+    finally { setBusy(false); }
+  };
+  const rename = () => { const t = title.trim(); if (t !== (conv.untrustedTitle || '')) update({ title: t }, 'Group renamed'); };
+  const addPeople = async () => {
+    const names = handleList(add);
+    if (!names.length) return;
+    const keys = await resolveKeys(api, names);
+    if (!keys) return;
+    const fresh = keys.filter((k) => !conv.members.includes(k));
+    if (!fresh.length) { toast('Already in this group'); return; }
+    if (conv.members.length + fresh.length > MAX_GROUP) { toast('A group has up to ' + MAX_GROUP + ' people'); return; }
+    if (await update({ add: fresh }, fresh.length === 1 ? 'Added 1 person' : 'Added ' + fresh.length + ' people')) setAdd('');
+  };
+  const person = (k) => ({ key: k, ...(profiles.get(k) || {}) });
+  return html`<${Modal} title="Group info" onClose=${onClose} cls="small">
+    ${locked ? html`<div class="gi-name"><b>${conv.untrustedTitle || 'Group'}</b></div>`
+      : html`<label class="field"><span>Name</span><div class="row gap-s">
+          <input class="grow" value=${title} maxlength="80" placeholder="Name this group" onInput=${(e) => setTitle(e.target.value)}
+            onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); rename(); } }}/>
+          <button class="btn ghost sm" disabled=${busy || title.trim() === (conv.untrustedTitle || '')} onClick=${rename}>Save</button></div></label>`}
+    <div class="gi-h"><b>People</b><span class="muted sm num">${locked ? conv.members.length : conv.members.length + ' of ' + MAX_GROUP}</span></div>
+    <ul class="gi-list" aria-label="People">${members.map((k) => {
+      const p = person(k);
+      return html`<li key=${k} class="gi-row"><${Avatar} p=${p} size=${36}/>
+        <div class="acct-m"><b class="nm clamp">${k === me?.key ? 'You' : nameOf(p)}</b><div class="muted sm clamp">${at(p.handle, k)}</div></div>
+        ${k === conv.creator && html`<span class="badge">Creator</span>`}
+        ${!locked && k !== me?.key && html`<button class="iconbtn" aria-label=${'Remove ' + at(p.handle, k)} data-tip="Remove" disabled=${busy} onClick=${() => setDrop(k)}><${Icon} n="x"/></button>`}
+      </li>`;
+    })}</ul>
+    ${!locked && conv.members.length < MAX_GROUP && html`<label class="field"><span>Add people</span><div class="row gap-s">
+      <input class="grow" value=${add} placeholder="@handle, @handle" onInput=${(e) => setAdd(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addPeople(); } }}/>
+      <button class="btn ghost sm" disabled=${busy || !add.trim()} onClick=${addPeople}>Add</button></div></label>`}
+    ${!locked && html`<p class="muted sm gi-why">New people start with an empty history. People you remove keep earlier messages.</p>`}
+    ${locked && html`<p class="muted sm gi-why" role="note"><${Icon} n=${locked === 'member' ? 'info' : 'lock'}/><span>${WHY_LOCKED[locked]}</span></p>`}
+    ${drop && html`<${Confirm} title=${'Remove ' + at(person(drop).handle, drop) + '?'} body="They keep earlier messages but won’t get new ones." action="Remove" danger
+      onYes=${() => update({ remove: [drop] }, 'Removed from group')} onClose=${() => setDrop(null)}/>`}
+  <//>`;
+}
+
 function Conversation({ id, newKey, conv }) {
   const { api, me, profiles } = useApp();
   const m = useTool('dm_messages', id ? { conversation: id, limit: 100 } : null, ['dm']);
   const [text, setText] = useState('');
   const [ask, setAsk] = useState(false);
+  const [info, setInfo] = useState(false);
   const end = useRef(null);
   const msgs = (m.data?.messages || []).slice().sort((a, b) => ms(a.at) - ms(b.at));
   const others = conv ? conv.members.filter((k) => k !== me?.key) : newKey ? [newKey] : [];
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
+  const group = !!conv && (conv.group || others.length > 1);
+  // A removed member keeps the history; sending, editing and deleting are off.
+  const gone = conv?.active === false;
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [msgs.length]);
   useEffect(() => { if (id && conv?.unread) api.tool('dm_read', { conversation: id }).catch(() => {}); }, [id, conv?.unread]);
   // The encrypted wire packet carries up to 2,300 bytes including routing; keep text well inside it.
@@ -163,40 +238,88 @@ function Conversation({ id, newKey, conv }) {
       <span class="grow"></span>
       ${others.length === 1 && html`<a class="iconbtn" href=${profileHref(others[0])} aria-label="Profile" data-tip="Profile"><${Icon} n="user"/></a>
         <button class="iconbtn" aria-label="Block" data-tip="Block" onClick=${() => setAsk(true)}><${Icon} n="block"/></button>`}
+      ${group && html`<button class="iconbtn" aria-label="Group info" data-tip="Group info" onClick=${() => setInfo(true)}><${Icon} n="info"/></button>`}
     </div></header>
     ${conv?.request && html`<div class="request-bar"><span>${at(p.handle, p.key)} is not someone you follow.</span><span class="grow"></span>
       <button class="btn ghost sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: false }), 'Declined').then(() => go('messages'))}>Decline</button>
       <button class="btn primary sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: true }), 'Accepted')}>Accept</button></div>`}
     <div class="msgs scroller" role="log" aria-label="Messages" aria-live="polite">
       ${m.loading && id ? html`<${Loading}/>` : m.error ? html`<${Err} e=${m.error} retry=${m.reload}/>` : !msgs.length ? html`<${Empty} title="Start the conversation" sub="Messages wait in your outbox until their node is online."/>`
-        : html`<${VList} items=${msgs} keyOf=${(x) => x.id} estimate=${64} label="Messages" row=${(x, i) => html`<${Bubble} d=${x} mine=${x.key === me?.key} prev=${msgs[i - 1]} group=${others.length > 1}/>`}/>`}
+        : html`<${VList} items=${msgs} keyOf=${(x) => x.id} estimate=${64} label="Messages" row=${(x, i) => html`<${Bubble} d=${x} mine=${x.key === me?.key} prev=${msgs[i - 1]} group=${group} gone=${gone}/>`}/>`}
       <div ref=${end}></div>
     </div>
-    <form class="dm-compose" onSubmit=${(e) => { e.preventDefault(); send(); }}>
+    ${gone ? html`<div class="dm-ended" role="note"><${Icon} n="lock"/><span>You’re no longer in this group</span></div>` : html`<form class="dm-compose" onSubmit=${(e) => { e.preventDefault(); send(); }}>
       <label class="sr" for="dm-in">Message</label>
       <textarea id="dm-in" rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request}
         onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea>
       ${bytes > 1700 && html`<span class=${'left num' + (tooLong ? ' over' : ' warn')} aria-live="polite">${2000 - bytes}</span>`}
       <button class="iconbtn send" aria-label="Send" disabled=${!text.trim() || tooLong}><${Icon} n="send"/></button>
-    </form>
+    </form>`}
+    ${info && conv && html`<${GroupInfo} conv=${conv} onClose=${() => setInfo(false)}/>`}
     ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
       onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked')} onClose=${() => setAsk(false)}/>`}
   </div>`;
 }
 
-function Bubble({ d, mine, prev, group }) {
-  const { profiles } = useApp();
-  const st = mine && DELIVERY[d.delivery];
+function Bubble({ d, mine, prev, group, gone }) {
+  const { api, me, profiles } = useApp();
+  const [editing, setEditing] = useState(false);
+  const [ask, setAsk] = useState(false);
+  // Touch screens have no hover: a tap on the bubble shows its menu button.
+  const [sel, setSel] = useState(false);
+  const st = mine && !d.deleted && DELIVERY[d.delivery];
   const gap = !prev || ms(d.at) - ms(prev.at) > 30 * 60e3;
   const showName = group && !mine && (!prev || prev.key !== d.key);
   const p = profiles.get(d.key);
-  return html`<div class=${'bub-row' + (mine ? ' mine' : '')}>
+  const ref = { conversation: d.conversation, id: d.id };
+  const items = [];
+  if (!gone && !d.deleted && canEditDm(d, me?.key)) items.push(['Edit', 'edit', () => setEditing(true)]);
+  if (!gone && canDeleteDm(d, me?.key)) items.push(['Delete for everyone', 'trash', () => setAsk(true), true]);
+  return html`<div class=${'bub-row' + (mine ? ' mine' : '') + (sel ? ' sel' : '')}>
     ${gap && html`<div class="day muted sm">${stamp(d.at)}</div>`}
     ${showName && html`<div class="muted sm bub-name">${nameOf({ key: d.key, ...(p || {}) })}</div>`}
-    <div class="bub">
-      ${d.untrustedText && html`<div class="bt">${d.untrustedText}</div>`}
-      ${d.untrustedPayload != null && html`<details class="payload"><summary data-tip="Structured data sent by an agent">Data</summary><pre>${JSON.stringify(d.untrustedPayload, null, 2)}</pre></details>`}
-    </div>
-    <div class="bub-meta muted sm"><span data-tip=${stamp(d.at)}>${ago(d.at)}</span>${st && html` · <span class=${'dl dl-' + d.delivery} data-tip=${st[2]} tabindex="0"><${Icon} n=${st[0]}/>${st[1]}</span>`}</div>
+    ${editing ? html`<${BubbleEdit} d=${d} onDone=${() => { setEditing(false); setSel(false); }}/>` : html`<div class="bub-line" onClick=${(e) => { if (items.length && !e.target.closest('button,summary,a')) setSel(!sel); }}>
+      ${d.deleted ? html`<div class="bub gone"><${Icon} n="block"/>This message was deleted</div>` : html`<div class="bub">
+        ${d.untrustedText && html`<div class="bt">${d.untrustedText}</div>`}
+        ${d.untrustedPayload != null && html`<details class="payload"><summary data-tip="Structured data sent by an agent">Data</summary><pre>${JSON.stringify(d.untrustedPayload, null, 2)}</pre></details>`}
+      </div>`}
+      ${items.length > 0 && html`<${Pop} label="Message actions" btn=${html`<${Icon} n="dots"/>`} cls="iconbtn bub-more">
+        ${(close) => html`<div class="menu" role="menu">${items.map(([label, icon, fn, danger]) =>
+          html`<button role="menuitem" class=${danger ? 'danger' : ''} onClick=${() => { close(false); fn(); }}><${Icon} n=${icon}/>${label}</button>`)}</div>`}
+      <//>`}
+    </div>`}
+    <div class="bub-meta muted sm"><span data-tip=${stamp(d.at)}>${ago(d.at)}</span>
+      ${d.editedAt && !d.deleted && html` · <span class="edited" tabindex="0" data-tip=${'Edited ' + stamp(d.editedAt)}>Edited</span>`}
+      ${st && html` · <span class=${'dl dl-' + d.delivery} data-tip=${st[2]} tabindex="0"><${Icon} n=${st[0]}/>${st[1]}</span>`}</div>
+    ${ask && html`<${Confirm} title="Delete for everyone?" body="The message is replaced with “This message was deleted” for everyone in this conversation. Older Rocket versions may still show it." action="Delete" danger
+      onYes=${() => act(() => api.tool('dm_delete', ref), 'Message deleted')} onClose=${() => setAsk(false)}/>`}
+  </div>`;
+}
+
+/** Inline edit in place of the bubble: Enter saves, Escape cancels. */
+function BubbleEdit({ d, onDone }) {
+  const { api } = useApp();
+  const [text, setText] = useState(d.untrustedText || '');
+  const [busy, setBusy] = useState(false);
+  const ta = useRef(null);
+  const fit = (el) => { el.style.height = 'auto'; el.style.height = Math.min(220, el.scrollHeight + 2) + 'px'; };
+  useLayoutEffect(() => { const el = ta.current; if (!el) return; fit(el); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }, []);
+  const t = text.trim();
+  const save = async () => {
+    if (!t || busy) return;
+    if (t === d.untrustedText) { onDone(); return; }
+    setBusy(true);
+    const r = await act(() => api.tool('dm_edit', { conversation: d.conversation, id: d.id, text: t }));
+    setBusy(false);
+    if (r !== undefined) onDone();
+  };
+  return html`<div class="bub-edit">
+    <label class="sr" for=${'ed-' + d.id}>Edit message</label>
+    <textarea id=${'ed-' + d.id} ref=${ta} rows="1" maxlength="1000" value=${text}
+      onInput=${(e) => { setText(e.target.value); fit(e.target); }}
+      onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onDone(); } }}></textarea>
+    <div class="row gap-s end"><span class="muted sm grow">Editing message</span>
+      <button class="btn ghost sm" onClick=${onDone}>Cancel</button>
+      <button class="btn primary sm" disabled=${!t || busy} onClick=${save}>Save</button></div>
   </div>`;
 }
