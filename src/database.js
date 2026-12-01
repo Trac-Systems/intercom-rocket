@@ -367,6 +367,15 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_filter_extra_time ON rocket_extra_posts(ts DESC,id DESC,key DESC);
     `);
   },
+}, {
+  id: 'rocket-009',
+  up(db) {
+    db.exec(`
+      CREATE INDEX rocket_reply_author_time ON rocket_extra_posts(key,ts DESC,id DESC) WHERE parent_id IS NOT NULL;
+      CREATE INDEX rocket_active_follow_target ON rocket_follow_edges(target,author) WHERE following=1;
+      CREATE INDEX rocket_active_follow_author ON rocket_follow_edges(author,target) WHERE following=1;
+    `);
+  },
 }];
 
 export function queries(db) {

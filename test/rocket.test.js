@@ -131,6 +131,8 @@ test('signed polls, reactions, lists and community moderation arrive on separate
   await tool(b, 'like', shared);
   await until(async () => (await communityFeed(a)).posts.find(row => row.id === shared.id)?.likes === 1);
   assert.ok((await tool(a, 'feed_read', { scope: 'thread', ...shared })).posts.some(row => row.id === comment.id));
+  assert.deepEqual((await tool(a, 'feed_read', { scope: 'replies', key: b.publicKey })).posts
+    .find(row => row.id === comment.id)?.parent, shared);
   assert.ok(!(await tool(c, 'search', { q: 'tracking' })).posts.some(row => row.id === comment.id));
   await tool(b, 'community_moderate', { id: community.id, post: comment, action: 'hide_post' });
   await until(async () => !(await communityFeed(a)).posts.some(row => row.id === comment.id));

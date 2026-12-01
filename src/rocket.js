@@ -332,14 +332,40 @@ class RocketService extends EventEmitter {
     return data({ accounts: raw.map(profile => this.showAccount(profile)).filter(Boolean) });
   }
 
+  follows({ key, direction, before = '', limit = 20 }) {
+    if (this.blocked(key)) return data({ accounts: [], next: null });
+    const local = direction === 'following' && key === this.me;
+    const incoming = direction === 'followers';
+    const member = local ? 'key' : incoming ? 'author' : 'target';
+    const conditions = local ? '' : `following=1 AND ${incoming ? 'target' : 'author'}=? AND`;
+    const excluded = JSON.stringify([...this.filters.effects().blockedKeys]);
+    const rows = this.sql(`SELECT ${member} AS key FROM ${local ? 'follows' : 'rocket_follow_edges'} f
+      WHERE ${conditions} f.${member}>? AND NOT EXISTS(SELECT 1 FROM rocket_blocks b WHERE b.key=f.${member})
+      AND f.${member} NOT IN (SELECT value FROM json_each(?))
+      ORDER BY f.${member} LIMIT ?`).all(...(local ? [] : [key]), before, excluded, limit + 1);
+    const accounts = rows.slice(0, limit).map(({ key }) => {
+      const profile = this.social.profile(key) ?? { key, following: this.followed(key) };
+      return { ...account({ ...profile, topics: this.social.topics(key) }), blocked: false,
+        ...(this.filters.effects().mutedKeys.has(key) && { muted: true }), pinned: this.publicEvents.pinned(key) };
+    });
+    return data({ accounts, next: rows.length > limit ? rows[limit - 1].key : null });
+  }
+
   async profile(args) {
     if (args.set) return this.base('profile', args);
     const result = await this.base('profile', args);
     const key = result.profile.key;
-    if (this.blocked(key)) return data({ profile: { key, blocked: true }, you: false });
+    const counts = {
+      followers: this.sql('SELECT count(*) AS n FROM rocket_follow_edges WHERE target=? AND following=1').get(key).n,
+      following: result.you ? this.sql('SELECT count(*) AS n FROM follows').get().n :
+        this.sql('SELECT count(*) AS n FROM rocket_follow_edges WHERE author=? AND following=1').get(key).n,
+      ...(!result.you && { observed: true }),
+    };
+    const followsYou = !!this.sql('SELECT 1 FROM rocket_follow_edges WHERE author=? AND target=? AND following=1').get(key, this.me);
+    if (this.blocked(key)) return data({ profile: { key, blocked: true }, you: false, counts, followsYou });
     const pinned = this.publicEvents.pinned(key);
     if (result.you) result.avatarRoom = this.social.avatarRoom(this.social.card(this.me) ?? {}, { topics: this.social.topics(this.me) ?? [] });
-    return { ...result, profile: { ...result.profile, blocked: false,
+    return { ...result, counts, followsYou, profile: { ...result.profile, blocked: false,
       ...(this.filters.effects().mutedKeys.has(key) && { muted: true }),
       pinned: pinned && !this.filtered(this.getPost(pinned), this.filterRules()) ? pinned : null } };
   }
@@ -382,6 +408,7 @@ class RocketService extends EventEmitter {
   feed(caller, { scope = 'following', key, id, q, before, limit = 20 }) {
     if (scope === 'directory') return this.directory({ q, before, limit });
     if (scope === 'for_you') return this.postData(this.ranking.feed(caller, { before, limit }));
+    if (scope === 'replies') requireThat(key, 'invalid_argument', 'Replies need an account key');
     const rules = this.visibilityRules(caller);
     if (scope === 'thread') return this.postData(this.thread({ key, id, limit }, rules));
     let rows;
@@ -397,7 +424,9 @@ class RocketService extends EventEmitter {
       rows = this.publicEvents.extras({ channel: COMMUNITY + id, before, limit: 100 });
     } else {
       key ??= this.me;
-      rows = this.social.timeline({ scope, key, before, limit: 100 }).map(row => this.publicEvents.decorate(gatorPost(row, this.me)));
+      rows = this.social.timeline({ scope, key, before, limit: 100, includeReplies: false })
+        .map(row => this.publicEvents.decorate(gatorPost(row, this.me)));
+      if (scope === 'replies') rows.push(...this.publicEvents.extras({ repliesBy: key, before }));
     }
     const posts = rows.filter(row => !this.filtered(row, rules));
     posts.sort(compare);
@@ -658,6 +687,7 @@ class RocketService extends EventEmitter {
       },
       profile: args => this.profile(args),
       directory: args => this.directory(args),
+      follows: args => this.follows(args),
       follow: async ({ reason, ...args }, caller) => {
         requireThat(!this.blocked(args.key) || args.unfollow, 'forbidden', 'Unblock this account before following');
         this.ownFollows.delete(args.key);

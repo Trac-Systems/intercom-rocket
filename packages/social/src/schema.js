@@ -128,4 +128,9 @@ export const migrations = [{
       CREATE TABLE social_banner_cache (hash TEXT PRIMARY KEY, bytes BLOB NOT NULL);
     `);
   }
+}, {
+  id: 'social-010',
+  up(db) {
+    db.exec('CREATE INDEX social_posts_author_time ON posts(key,ts DESC,id DESC)');
+  }
 }];

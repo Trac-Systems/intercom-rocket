@@ -288,14 +288,19 @@ export class PublicEvents {
     return post;
   }
 
-  extras({ channel, before = Number.MAX_SAFE_INTEGER, limit = 100 }) {
+  extras({ channel, repliesBy, before = Number.MAX_SAFE_INTEGER, limit = 100 }) {
+    const source = repliesBy
+      ? `p.key=? AND p.parent_id IS NOT NULL
+        AND EXISTS(SELECT 1 FROM rocket_communities c WHERE c.id=substr(p.channel,7) AND c.joined=1)
+        AND NOT EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.id=substr(p.channel,7) AND c.deleted=1)`
+      : 'p.channel=?';
     return this.sql(`SELECT p.*,e.envelope FROM rocket_extra_posts p JOIN rocket_extensions e USING(key,id)
-      WHERE p.channel=? AND p.ts<? AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
+      WHERE ${source} AND p.ts<? AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
       AND NOT EXISTS(SELECT 1 FROM rocket_tombstones t WHERE t.key=p.key AND t.id=p.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_community_moderation m WHERE m.community=substr(p.channel,7)
         AND m.key=p.key AND m.id=p.id AND m.hidden=1)
       AND ${closedAt('substr(p.channel,7)', 'p.ts')}=0
-      ORDER BY p.ts DESC,p.id DESC,p.key DESC LIMIT ?`).all(channel, before, limit).map(row => this.extra(row));
+      ORDER BY p.ts DESC,p.id DESC,p.key DESC LIMIT ?`).all(repliesBy ?? channel, before, limit).map(row => this.extra(row));
   }
 
   extraByRef({ key, id }) {

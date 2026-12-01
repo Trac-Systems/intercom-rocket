@@ -43,8 +43,8 @@ const CATCHUP_DEADLINE = 2 * HOUR;
  *   rebroadcast:(envelope:Envelope)=>boolean, channels:()=>string[], peerCount?:()=>number, setRelayTtl?:(ttl:number)=>void}} Transport
  * @typedef {import('node:sqlite').DatabaseSync} Database
  * @typedef {{writer:Database, reader:Database, profile:string, transaction:Function, onPrune?:Function, onEvict?:Function}} Store
- * @typedef {{scope?:'following'|'latest'|'official'|'mentions'|'directory'|'profile', key?:string,
- *   before?:number|(PostRef & {ts:number}), limit?:number}} TimelineOptions
+ * @typedef {{scope?:'following'|'latest'|'official'|'mentions'|'directory'|'profile'|'replies', key?:string,
+ *   before?:number|(PostRef & {ts:number}), limit?:number, includeReplies?:boolean}} TimelineOptions
  * @typedef {{profile?:'small'|'normal'|'large', directoryCap?:number, laneRows?:number, laneBytes?:number, laneRate?:number, windowMs?:number,
  * nearDuplicateMs?:number, rates?:{posts?:number, likes?:number, cards?:number, follows?:number}}} Limits
  */

@@ -23,7 +23,7 @@ const ref = shape({ key, id }, ['key', 'id']);
 const rule = shape({ posting: bool, replies: bool, follows: bool, dm: bool,
   postsPerHour: integer(0, 1000), dmsPerHour: integer(0, 1000) });
 const ruleName = { type: 'string', pattern: '^[a-z0-9_.-]{1,64}$' };
-const scope = oneOf('following','latest','for_you','official','mentions','profile','thread','directory','list','community');
+const scope = oneOf('following','latest','for_you','official','mentions','profile','replies','thread','directory','list','community');
 const { avatarFile, bannerFile, ...publicProfileSet } = ROCKET_PROFILE_SET;
 const profileSchema = set => shape({ key, handle: SCHEMAS.profile.properties.handle, set: shape(set) });
 const agentProfileSchema = profileSchema(publicProfileSet);
@@ -62,6 +62,8 @@ export const definitions = {
     ' Set banner to an empty string to remove it. Profiles return the banner SHA-256.', profileSchema({ ...publicProfileSet, bannerFile }),
     args => args.set ? 'posting' : null],
   directory: ['Find profiles in the local peer directory.', shape({ ...page, q: string(64, 0) })],
+  follows: ['Read locally known followers or followed accounts. Peer fields are untrusted.',
+    shape({ key, direction: oneOf('followers', 'following'), before: key, limit }, ['key', 'direction'])],
   follow: ['Follow or unfollow a public key.', shape({ key, unfollow: bool, reason }, ['key']), 'follows'],
   mute: ['Hide or unhide a public account locally.', SCHEMAS.mute],
   block: ['Block or unblock an account locally, including DMs.', shape({ key, unblock: bool }, ['key'])],

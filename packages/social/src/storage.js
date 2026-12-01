@@ -497,13 +497,15 @@ export class FeedStore {
         ...this.profile(row.key), id: row.id, topics: JSON.parse(row.topics), ts: row.ts, arrival: row.arrival
       }));
   }
-  timeline({ scope = 'following', key = this.key, before = Number.MAX_SAFE_INTEGER, limit = 50 } = {}) {
+  timeline({ scope = 'following', key = this.key, before = Number.MAX_SAFE_INTEGER, limit = 50, includeReplies = true } = {}) {
     if (scope === 'directory') return this.directory({ before, limit });
     const filters = {
       latest: ["p.t IN ('post','repost')"],
       following: ["(p.key=? OR p.key IN (SELECT key FROM follows ORDER BY rowid LIMIT ?) OR p.channel='soc/official' OR p.channel LIKE 'soc/p/%')", this.key, this.limits.followCap],
       official: ["p.channel='soc/official' AND p.t='notice'"],
-      profile: ['p.key=?', key], mentions: ['EXISTS(SELECT 1 FROM social_mentions m WHERE m.author=p.key AND m.id=p.id AND m.key=?)', key]
+      profile: [includeReplies ? 'p.key=?' : "p.key=? AND p.t<>'reply'", key],
+      replies: ["p.key=? AND p.t='reply'", key],
+      mentions: ['EXISTS(SELECT 1 FROM social_mentions m WHERE m.author=p.key AND m.id=p.id AND m.key=?)', key]
     };
     if (!Object.hasOwn(filters, scope)) throw new TypeError('Unknown timeline scope');
     const [where, ...params] = filters[scope];
