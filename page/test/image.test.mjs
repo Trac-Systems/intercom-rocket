@@ -29,8 +29,8 @@ test('encodeUnder steps quality down, then falls back to the next type', () => {
   const noWebp = encodeUnder(canvas(false), 6144, AVATAR.types);
   assert.equal(noWebp.type, 'image/png');
   assert.equal(encodeUnder(canvas(false, 9000), 6144, AVATAR.types), null);
-  // Banner: WebP, else JPEG, never PNG.
-  assert.equal(encodeUnder(canvas(false), 3000, BANNER.types).type, 'image/jpeg');
+  // Banner: WebP only (the node accepts static WebP banners); without a WebP encoder there is no banner.
+  assert.equal(encodeUnder(canvas(false), 3000, BANNER.types), null);
 });
 
 test('encodeCrop tries smaller banner sizes until one fits', () => {

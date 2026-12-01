@@ -258,6 +258,38 @@ export function Confirm({ title, body, action, danger, onYes, onClose }) {
   <//>`;
 }
 
+/* ---------- outgoing links ---------- */
+/** Links to other sites come from untrusted posts and profiles: ask before leaving, show the full address. */
+export function OutgoingLinks() {
+  const [url, setUrl] = useState(null);
+  useEffect(() => {
+    const onClick = (e) => {
+      if (e.defaultPrevented || e.button > 1) return;
+      const a = e.target?.closest?.('a[href]');
+      if (!a) return;
+      let u;
+      try { u = new URL(a.getAttribute('href'), location.href); } catch { return; }
+      if (u.origin === location.origin || !/^https?:$/.test(u.protocol)) return;
+      // The click is answered by the dialog: it must not also open the post around the link.
+      e.preventDefault();
+      e.stopPropagation();
+      setUrl(u.href);
+    };
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('auxclick', onClick, true);
+    return () => { document.removeEventListener('click', onClick, true); document.removeEventListener('auxclick', onClick, true); };
+  }, []);
+  if (!url) return null;
+  const host = (() => { try { return new URL(url).host; } catch { return url; } })();
+  return html`<${Modal} title="You are leaving Rocket" onClose=${() => setUrl(null)} cls="small">
+    <p class="muted">This link goes to another website that Rocket does not check. Only continue if you trust it.</p>
+    <p class="out-host"><b>${host}</b></p>
+    <p class="out-url mono">${url}</p>
+    <div class="row end gap"><button class="btn ghost" onClick=${() => setUrl(null)}>Cancel</button>
+    <button class="btn primary" onClick=${() => { window.open(url, '_blank', 'noopener,noreferrer'); setUrl(null); }}>Open link</button></div>
+  <//>`;
+}
+
 /* ---------- tooltip (one floating element; reads data-tip) ---------- */
 export function installTips() {
   const tip = document.createElement('div');
@@ -302,8 +334,15 @@ let toastFn = (_m) => {};
 export const toast = (m) => toastFn(m);
 export function Toasts() {
   const [m, setM] = useState(null);
+  const el = useRef(null);
   useEffect(() => { let t; toastFn = (x) => { setM(x); clearTimeout(t); t = setTimeout(() => setM(null), 3200); }; }, []);
-  return html`<div class=${'toast' + (m ? ' on' : '')} role="status" aria-live="polite">${m || ''}</div>`;
+  // A modal <dialog> sits in the top layer above every z-index; re-showing the popover puts the toast above it.
+  useEffect(() => {
+    const d = el.current;
+    if (!d?.showPopover) return;
+    try { if (d.matches(':popover-open')) d.hidePopover(); if (m) d.showPopover(); } catch { /* no popover support */ }
+  }, [m]);
+  return html`<div ref=${el} popover="manual" class=${'toast' + (m ? ' on' : '')} role="status" aria-live="polite">${m || ''}</div>`;
 }
 
 /** Run an action; toast the API error message on failure. */

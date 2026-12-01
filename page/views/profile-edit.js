@@ -7,7 +7,9 @@ import { loadBannerSpec, bannerPatch } from '../lib/banner.js';
 const HANDLE = /^[a-z0-9_]{2,24}$/;
 const TOPIC = /^[\p{L}\p{N}_-]{1,40}$/u;
 // The node says "does not fit" when the rest of the card leaves less room than 6 KB: try smaller encodings.
-const AVATAR_RETRY = [4608, 3584, 2560, 1792];
+const AVATAR_RETRY = [2048, 1536, 1152, 864];
+// Used until the node reports its room: a 4 KB card leaves about 2.4 KB for the picture.
+const AVATAR_ROOM_GUESS = 2400;
 
 const fieldsOf = (p) => ({ name: p.untrustedName || '', handle: p.handle || '', bio: p.untrustedBio || '',
   links: (p.untrustedLinks || []).join('\n'), topics: (p.topics || []).join(', ') });
@@ -50,7 +52,13 @@ function useEditor(onDone) {
   const [banner, setBanner] = useState(undefined);
   const [spec, setSpec] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [avatarRoom, setAvatarRoom] = useState(AVATAR_ROOM_GUESS);
   useEffect(() => { let on = true; loadBannerSpec(api).then((s) => on && setSpec(s)); return () => { on = false; }; }, []);
+  useEffect(() => {
+    let on = true;
+    api.tool('profile', {}).then((d) => { if (on && Number.isInteger(d?.avatarRoom) && d.avatarRoom > 0) setAvatarRoom(Math.min(AVATAR.room, d.avatarRoom)); }, () => {});
+    return () => { on = false; };
+  }, []);
   const take = (kind, r) => (kind === 'avatar' ? setAvatar(r) : setBanner(r));
 
   async function save() {
@@ -80,19 +88,19 @@ function useEditor(onDone) {
       onDone?.();
     } catch (e) { toast(errText(e)); } finally { setBusy(false); }
   }
-  return { p, f, setF, avatar, setAvatar, banner, setBanner, spec, busy, save, take };
+  return { p, f, setF, avatar, setAvatar, banner, setBanner, spec, avatarRoom, busy, save, take };
 }
 
 function EditorBody({ ed, onCrop }) {
   const { api } = useApp();
-  const { p, f, setF, avatar, banner, spec } = ed;
+  const { p, f, setF, avatar, banner, spec, avatarRoom } = ed;
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
   const avFile = useRef(null), bnFile = useRef(null);
   const pick = (kind) => async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    try { const img = await readImage(file); onCrop(cropJob(kind, img, kind === 'avatar' ? AVATAR : spec)); } catch (x) { toast(x.message); }
+    try { const img = await readImage(file); onCrop(cropJob(kind, img, kind === 'avatar' ? { ...AVATAR, room: avatarRoom } : spec)); } catch (x) { toast(x.message); }
   };
   const bannerShown = banner === '' ? null : banner?.url || (p.banner ? api.bannerUrl(p.banner) : null);
   const hasAvatar = avatar === '' ? false : !!(avatar || p.avatar);

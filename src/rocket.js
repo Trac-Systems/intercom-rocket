@@ -229,7 +229,9 @@ class RocketService extends EventEmitter {
 
   async base(name, args) {
     const result = await this.baseTools.get(name)(args);
-    requireThat(!result.isError, result.value?.sent === false && !result.invalidArgument ? 'rate_limited' : 'invalid_argument',
+    // Only the social layer's own "Not sent" answer is a rate limit; a refused card or image says why.
+    const limited = result.value?.sent === false && !result.invalidArgument && /^Not sent:/.test(result.value?.error ?? '');
+    requireThat(!result.isError, limited ? 'rate_limited' : 'invalid_argument',
       result.value?.error ?? 'The operation could not be completed');
     return result.value;
   }
@@ -336,6 +338,7 @@ class RocketService extends EventEmitter {
     const key = result.profile.key;
     if (this.blocked(key)) return data({ profile: { key, blocked: true }, you: false });
     const pinned = this.publicEvents.pinned(key);
+    if (result.you) result.avatarRoom = this.social.avatarRoom(this.social.card(this.me) ?? {}, { topics: this.social.topics(this.me) ?? [] });
     return { ...result, profile: { ...result.profile, blocked: false,
       ...(this.filters.effects().mutedKeys.has(key) && { muted: true }),
       pinned: pinned && !this.filtered(this.getPost(pinned), this.filterRules()) ? pinned : null } };

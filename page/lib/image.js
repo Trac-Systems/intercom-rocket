@@ -7,7 +7,7 @@ export const AVATAR = { w: 96, h: 96, room: 6144, types: ['image/webp', 'image/p
  * Banner defaults until the node says otherwise (lib/banner.js reads the limits from the tool schema): 3:1 like X,
  * at most 1500 × 500 WebP or JPEG. Smaller sizes are tried when the largest does not fit the budget.
  */
-export const BANNER = { w: 1500, h: 500, room: 64 * 1024, types: ['image/webp', 'image/jpeg'], sizes: [[1500, 500], [1200, 400], [900, 300]] };
+export const BANNER = { w: 1500, h: 500, room: 64 * 1024, types: ['image/webp'], sizes: [[1500, 500], [1200, 400], [900, 300]] };
 export const QUALITIES = [0.92, 0.85, 0.78, 0.7, 0.62, 0.54, 0.46, 0.38, 0.3, 0.22];
 /** Files above this are refused before decoding. */
 export const MAX_FILE = 20 * 1024 * 1024;

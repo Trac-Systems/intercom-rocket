@@ -1,5 +1,5 @@
 // Rocket page entry. Same files standalone (`rocket open`) and inside the AgentHub iframe.
-import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, Icon, Avatar, go } from './lib/ui.js';
+import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, OutgoingLinks, Icon, Avatar, go } from './lib/ui.js';
 import { createApi, ticketFrom, stripTicket, ApiError } from './lib/api.js';
 import { Home, Thread, Bookmarks, Profile } from './views/feeds.js';
 import { Explore, Side } from './views/people.js';
@@ -149,6 +149,7 @@ function App({ me0 }) {
       ${NAV.filter((n) => !BOTTOM.includes(n[0])).map(navItem)}</div></div>`}
     <button class="fab" aria-label="New post" onClick=${() => setCompose({ mode: 'post' })}><${Icon} n="feather"/></button>
     ${compose && html`<${ComposeModal} opts=${compose} onClose=${() => setCompose(null)}/>`}
+    <${OutgoingLinks}/>
     <${Toasts}/>
   <//>`;
 }

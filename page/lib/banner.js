@@ -8,7 +8,8 @@ import { BANNER } from './image.js';
  * new picture (≤ 8,192 base64 chars) plus the text fields next to the banner. So the banner gets at most what is left,
  * as raw bytes: (32,768 − 8,192 − 2,048) × 3 / 4. Raise this together with the server limit.
  */
-export const BODY_ROOM = Math.floor((32 * 1024 - 8192 - 2048) * 3 / 4);
+// The node accepts a profile body of 32 KiB plus one base64 banner (src/server.js), so the banner limit itself binds.
+export const BODY_ROOM = 64 * 1024;
 
 /**
  * Banner limits from the `profile` tool schema, or null when this node has no banner support.

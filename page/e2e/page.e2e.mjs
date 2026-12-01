@@ -706,7 +706,7 @@ test('Edit profile: banner appears once the node lists set.banner, crops 3:1 and
     await pg.getByRole('button', { name: 'Save' }).click();
     await pg.waitForSelector('dialog[open]', { state: 'detached' });
     const b = w.banners.get(w.me.banner);
-    assert.ok(b && b.length <= 16896, `banner ${b?.length} bytes`);
+    assert.ok(b && b.length <= 65536, `banner ${b?.length} bytes`);
     await settle(pg);
     assert.ok(await pg.locator(`.banner img[src$="${w.me.banner}"]`).count());
     await go(pg, 'settings/profile');
@@ -718,4 +718,21 @@ test('Edit profile: banner appears once the node lists set.banner, crops 3:1 and
     assert.deepEqual(pg.errors, []);
     await pg.context().close();
   } finally { w.bannerSupport = null; }
+});
+
+test('a link to another site asks first; Cancel stays, Open link opens a new tab', async () => {
+  const pg = await page({ route: 'explore?q=local-first' });
+  await pg.waitForSelector('.post a.lnk[href^="http"]');
+  const href = await pg.getAttribute('.post a.lnk[href^="http"]', 'href');
+  await pg.click('.post a.lnk[href^="http"]');
+  await pg.waitForSelector('dialog[open] .out-url');
+  assert.equal(await pg.textContent('dialog[open] .out-url'), new URL(href).href);
+  assert.equal(pg.context().pages().length, 1);
+  await pg.click('dialog[open] >> text=Cancel');
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  await pg.click('.post a.lnk[href^="http"]');
+  const [tab] = await Promise.all([pg.context().waitForEvent('page'), pg.click('dialog[open] >> text=Open link')]);
+  assert.ok(tab);
+  await tab.close();
+  await pg.context().close();
 });

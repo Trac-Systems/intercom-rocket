@@ -417,7 +417,8 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
   /* ---------- http ---------- */
   const json = (res, status, body, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(body)); };
   const cookie = (req) => /(?:^|;\s*)rocket_session=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
-  const body = (req) => new Promise((ok, bad) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 32 * 1024) bad(E(413, 'too_large', 'Request body is too large')); }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { bad(E(400, 'invalid_argument', 'Invalid JSON')); } }); });
+  // Same as src/server.js: 32 KiB, plus one base64 banner (64 KiB raw) for profile calls.
+  const body = (req, limit = 32 * 1024 + (/\/tools\/profile$/.test(req.url || '') ? Math.ceil(65536 / 3) * 4 : 0)) => new Promise((ok, bad) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > limit) bad(E(413, 'too_large', 'Request body is too large')); }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { bad(E(400, 'invalid_argument', 'Invalid JSON')); } }); });
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
