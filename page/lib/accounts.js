@@ -54,18 +54,24 @@ export function createProfileCache(load, { ttl = 60e3, max = 200, now = Date.now
 }
 
 /**
- * Refresh of a ranked feed without moving what the reader already sees: rows still in the fresh answer keep their
- * place (with fresh data), rows new to the reader go on top, rows the node no longer returns are gone.
+ * Refresh of a ranked feed without moving what the reader already sees:
+ * - rows still in the fresh answer keep their place (with fresh data);
+ * - rows newer than anything shown (my new post) go on top, other rows new to the reader go at the bottom;
+ * - rows missing from the answer stay when the answer was cut at the page limit (`full`): a re-rank pushed them past
+ *   the end. Otherwise the node dropped them on purpose (deleted, blocked, muted) and they go.
  * @param {any[]} old @param {any[]} fresh @param {(r:any) => string} keyOf
+ * @param {{full?: boolean, at?: (r:any) => number}} [o]
  */
-export function stableMerge(old, fresh, keyOf) {
+export function stableMerge(old, fresh, keyOf, { full = false, at = (r) => Date.parse(r.at) } = {}) {
   if (!old.length) return fresh;
   const byKey = new Map(fresh.map((r) => [keyOf(r), r]));
   const had = new Set(old.map(keyOf));
-  const top = fresh.filter((r) => !had.has(keyOf(r)));
+  const newest = Math.max(...old.map((r) => at(r) || 0));
+  const top = [], tail = [];
+  for (const r of fresh) if (!had.has(keyOf(r))) (at(r) > newest ? top : tail).push(r);
   const kept = [];
-  for (const r of old) { const f = byKey.get(keyOf(r)); if (f) kept.push(f); }
-  return top.concat(kept);
+  for (const r of old) { const f = byKey.get(keyOf(r)); if (f) kept.push(f); else if (full) kept.push(r); }
+  return top.concat(kept, tail);
 }
 
 /** "0", "999", "1,234", "12.3K", "4.5M" like X's profile counts. */

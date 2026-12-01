@@ -46,12 +46,16 @@ test('profile cache: one request per id, handle answers fill the key, stale refe
   assert.equal(bad.size(), 0);
 });
 
-test('ranked refresh keeps what the reader sees and puts new rows on top', () => {
+test('ranked refresh keeps what the reader sees, puts newer rows on top and the rest below', () => {
   const k = (r) => r.id;
-  const old = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }];
-  // The node re-ranked (seen posts last), added my new post and lost `c` (muted).
-  const fresh = [{ id: 'new' }, { id: 'd', likes: 2 }, { id: 'b' }, { id: 'a' }];
-  assert.deepEqual(stableMerge(old, fresh, k), [{ id: 'new' }, { id: 'a' }, { id: 'b' }, { id: 'd', likes: 2 }]);
+  const t = (id, at, x = {}) => ({ id, at: new Date(at * 1000).toISOString(), ...x });
+  const old = [t('a', 50), t('b', 40), t('c', 30), t('d', 20)];
+  // The node re-ranked (seen posts last), added my new post, lost `c` (muted) and brought in an older `e`.
+  const fresh = [t('new', 99), t('e', 10), t('d', 20, { likes: 2 }), t('b', 40), t('a', 50)];
+  assert.deepEqual(stableMerge(old, fresh, k).map(k), ['new', 'a', 'b', 'd', 'e']);
+  assert.equal(stableMerge(old, fresh, k)[3].likes, 2);
+  // An answer cut at the page limit: `c` was pushed past the end, it stays where the reader saw it.
+  assert.deepEqual(stableMerge(old, fresh, k, { full: true }).map(k), ['new', 'a', 'b', 'c', 'd', 'e']);
   assert.deepEqual(stableMerge([], fresh, k), fresh);
 });
 

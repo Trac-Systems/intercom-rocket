@@ -1,5 +1,5 @@
 // Post card, rich text, poll, "why this post", compose.
-import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, gone, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
 import { firstUrl } from '../lib/accounts.js';
 export { writtenBy };
@@ -135,7 +135,7 @@ function More({ post }) {
         act(() => api.tool('post_pin', me?.profile?.pinned?.id === post.id ? { remove: true } : { id: post.id }), 'Profile updated'))]);
       list.push(['Delete', 'trash', run(() => setAsk('delete')), true]);
     } else {
-      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
+      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted').then((r) => { if (r) gone.author(post.key, true); }))]);
       list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
       if (isPublic(post) && post.myNote == null) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
       list.push(reported ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) { setRep(false); invalidate(['feed']); } }))]
@@ -150,9 +150,9 @@ function More({ post }) {
       html`<button role="menuitem" class=${danger ? 'danger' : ''} onClick=${fn}><${Icon} n=${icon}/>${label}</button>`)}</div>`}
   <//>
   ${ask === 'delete' && html`<${Confirm} title="Delete post?" body="Other nodes may keep copies they already have." action="Delete" danger
-     onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted')} onClose=${() => setAsk(null)}/>`}
+     onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted').then((r) => { if (r) gone.post(ref); })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
-     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}
+     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked').then((r) => { if (r) gone.author(post.key, true); })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'report' && html`<${Confirm} title="Report post?" body=${isPublic(post) ? 'Your report is signed and shared. People who trust you see this post ranked lower.' : 'Ranks it far down your For You feed.'} action="Report" danger
      onYes=${() => report(api, post).then((r) => { if (r) { setRep(true); invalidate(['feed']); } })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'note' && html`<${NoteCompose} post=${post} onClose=${() => setAsk(null)}/>`}`;

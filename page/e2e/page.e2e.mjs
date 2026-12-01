@@ -737,3 +737,310 @@ test('a link to another site asks first; Cancel stays, Open link opens a new tab
   await tab.close();
   await pg.context().close();
 });
+
+/* ---------- RKUI3 ---------- */
+/** Wait for a condition on the fixture server's side. */
+async function until(fn, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!fn()) { if (Date.now() > end) throw new Error('condition not met: ' + fn); await new Promise((r) => setTimeout(r, 25)); }
+}
+const acct = (h) => env.server.world.accounts.find((a) => a.handle === h);
+const calls = (name, pred = () => true) => (env.server.world.calls || []).filter(([n, a]) => n === name && pred(a));
+
+test('follow flips at once on a slow node and rolls back with the node message on failure; like and mute too', async () => {
+  const w = env.server.world;
+  const priya = acct('priya');
+  w.following.delete(priya.key);
+  const pg = await page({ route: 'p/@priya' });
+  const btn = pg.locator('.prof-top .fbtn');
+  const followers = async () => Number((await pg.textContent('.fcounts a[href$="/followers"] b')).replace(/\D/g, ''));
+  const n0 = await followers();
+  assert.equal(await btn.getAttribute('aria-pressed'), 'false');
+  w.delay.follow = 2500;
+  try {
+    const t0 = Date.now();
+    await btn.click();
+    await pg.waitForFunction(() => document.querySelector('.prof-top .fbtn').getAttribute('aria-pressed') === 'true', null, { timeout: 400 });
+    assert.ok(Date.now() - t0 < 600, 'flipped in ' + (Date.now() - t0) + ' ms');
+    assert.equal(await btn.isDisabled(), false);
+    assert.equal(await followers(), n0 + 1);
+    // Every button for the account agrees at once (Who to follow in the side column).
+    await pg.waitForTimeout(100);
+    assert.equal(await pg.locator(`.side .fbtn[aria-label="Follow @priya"]`).count(), 0);
+    assert.equal(w.following.has(priya.key), false); // the node has not answered yet
+    await until(() => w.following.has(priya.key));
+    await pg.waitForTimeout(400);
+    assert.equal(await btn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await pg.locator('.toast.on').count(), 0);
+  } finally { delete w.delay.follow; }
+  // A refusal puts the old state back and says why.
+  w.fail.follow = 'Follow limit reached on this node';
+  try {
+    await btn.click();
+    assert.equal(await btn.getAttribute('aria-pressed'), 'false');
+    await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Follow limit reached on this node');
+    assert.equal(await btn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await followers(), n0 + 1);
+  } finally { delete w.fail.follow; }
+  // Mute shows at once while the node is slow.
+  w.delay.mute = 1500;
+  try {
+    await pg.locator('.prof-top').getByRole('button', { name: 'More' }).click();
+    await pg.getByRole('menuitem', { name: 'Mute' }).click();
+    await pg.waitForSelector('.prof-id .badge:text("Muted")', { timeout: 400 });
+    await until(() => w.muted.has(priya.key));
+  } finally { delete w.delay.mute; }
+  w.muted.delete(priya.key); w.following.delete(priya.key); env.server.change('profiles', 'feed');
+  // Like on a slow node: pressed at once.
+  await go(pg, '');
+  await pg.getByRole('tab', { name: 'Latest' }).click(); await settle(pg);
+  w.delay.like = 1500;
+  try {
+    const i = await pg.evaluate(() => [...document.querySelectorAll('.post')].findIndex((x) => x.querySelector('.act.lk').getAttribute('aria-pressed') === 'false'));
+    const like = pg.locator('.post').nth(i).locator('.act.lk');
+    await like.click();
+    assert.equal(await like.getAttribute('aria-pressed'), 'true');
+  } finally { delete w.delay.like; }
+  // The refused follow (503) is the only failed request.
+  assert.deepEqual(pg.errors.filter((e) => !/status of 503/.test(e)), []);
+  await pg.context().close();
+});
+
+test('opening Notifications marks what it shows as read: the badge drops at once and stays down for new ones', async () => {
+  const w = env.server.world;
+  w.notifications.forEach((n, i) => { n.read = i >= 5; });
+  const pg = await page();
+  const badge = '.nav a[href="#/notifications"] .nbadge';
+  await pg.waitForFunction((b) => document.querySelector(b)?.textContent === '5', badge);
+  w.delay.notifications_read = 1500;
+  try {
+    await pg.click('.nav a[href="#/notifications"]');
+    await pg.waitForFunction((b) => !document.querySelector(b), badge, { timeout: 600 });
+    await pg.waitForSelector('.note');
+    assert.ok(await pg.locator('.note.unread').count() >= 1, 'rows that came in unread keep their highlight');
+    await until(() => w.notifications.slice(0, 5).every((n) => n.read));
+  } finally { delete w.delay.notifications_read; }
+  assert.deepEqual(calls('notifications_read').at(-1)[1].ids.sort(), w.notifications.slice(0, 5).map((n) => n.id).sort());
+  // A new one while the page is open counts as read too.
+  w.notifications.unshift({ id: 'n-live', kind: 'follow', at: new Date().toISOString(), key: acct('kofi').key, read: false });
+  env.server.change('notifications');
+  await until(() => w.notifications[0].read);
+  await pg.waitForTimeout(300);
+  assert.equal(await pg.locator(badge).count(), 0);
+  await go(pg, '');
+  await pg.waitForTimeout(300);
+  assert.equal(await pg.locator(badge).count(), 0);
+  assert.equal(await pg.locator('.bottombar a[href="#/notifications"] .nbadge').count(), 0);
+  await pg.context().close();
+});
+
+test('opening a conversation takes its unread messages off the Messages badge at once', async () => {
+  const w = env.server.world;
+  const mara = w.conversations.find((c) => c.id === w.ids.dm('mara'));
+  mara.unread = 2;
+  const total = w.conversations.filter((c) => !c.request).reduce((n, c) => n + c.unread, 0);
+  const pg = await page({ route: 'messages' });
+  const badge = '.nav a[href="#/messages"] .nbadge';
+  await pg.waitForFunction(([b, t]) => document.querySelector(b)?.textContent === String(t), [badge, total]);
+  w.delay.dm_read = 1500;
+  try {
+    await pg.click(`a.conv[href="#/messages/${mara.id}"]`);
+    await pg.waitForFunction(([b, t]) => (document.querySelector(b)?.textContent || '0') === String(t), [badge, total - 2], { timeout: 600 });
+    assert.equal(await pg.locator(`a.conv[href="#/messages/${mara.id}"] .pill`).count(), 0);
+    await until(() => mara.unread === 0);
+  } finally { delete w.delay.dm_read; }
+  await go(pg, 'messages');
+  await pg.waitForFunction(([b, t]) => (document.querySelector(b)?.textContent || '0') === String(t), [badge, total - 2]);
+  await pg.context().close();
+});
+
+test('For You keeps its rows after I post; my post goes on top', async () => {
+  const w = env.server.world;
+  w.seen?.clear();
+  const pg = await page();
+  await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg);
+  const hrefs = () => pg.evaluate(() => [...document.querySelectorAll('.post a.tm')].map((a) => a.getAttribute('href')));
+  await pg.waitForTimeout(2200); // feed_seen marked the rows on screen: the node now ranks them after unseen ones
+  const before = await hrefs();
+  assert.ok(before.length >= 6);
+  await pg.fill('.composer.inline textarea', 'For You keeps its place, e2e');
+  await pg.click('.composer.inline button.primary');
+  await pg.waitForFunction(() => document.querySelector('.post .txt')?.textContent.includes('For You keeps its place, e2e'));
+  await settle(pg);
+  const after = await hrefs();
+  assert.deepEqual(after.slice(1, 6), before.slice(0, 5));
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('profile tabs: Posts without replies, Replies, Lists; on others and on me', async () => {
+  const pg = await page({ route: 'p/@mara' });
+  assert.deepEqual(await pg.locator('.tabs.sticky2 [role="tab"]').allTextContents(), ['Posts', 'Replies', 'Lists']);
+  await pg.waitForSelector('.post');
+  assert.equal(await pg.locator('.post .replying').count(), 0);
+  await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg);
+  const n = await pg.locator('.post').count();
+  assert.ok(n > 0);
+  assert.equal(await pg.locator('.post .replying').count(), n);
+  assert.ok(calls('feed_read', (a) => a.scope === 'replies' && a.key === acct('mara').key).length > 0);
+  await go(pg, 'me');
+  await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg);
+  assert.ok(await pg.locator('.post .replying').count() > 0);
+  // An account without replies gets an empty state.
+  await go(pg, 'p/@sam_r');
+  const w = env.server.world;
+  if (w.posts.some((p) => p.key === acct('sam_r').key && p.kind === 'reply')) w.posts.filter((p) => p.key === acct('sam_r').key && p.kind === 'reply').forEach((p) => { p.kind = 'post'; delete p.parent; });
+  env.server.change('feed');
+  await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg);
+  assert.match(await pg.textContent('.empty'), /@sam_r hasn’t replied yet/);
+  await pg.context().close();
+});
+
+test('Following and Followers: counts link to lists with tabs, follow buttons, paging and empty states', async () => {
+  const w = env.server.world;
+  const mara = acct('mara');
+  const pg = await page({ route: 'p/@mara' });
+  assert.equal(await pg.textContent('.prof-id .badge.fy'), 'Follows you');
+  const link = pg.locator('.fcounts a[href$="/followers"]');
+  assert.match(await link.getAttribute('data-tip'), /what your node has seen/);
+  const shown = Number((await link.locator('b').textContent()).replace(/\D/g, ''));
+  await link.click(); await settle(pg);
+  assert.ok(pg.url().endsWith('#/u/' + mara.key + '/followers'));
+  assert.equal(await pg.getByRole('tab', { name: 'Followers' }).getAttribute('aria-selected'), 'true');
+  // Pages of 30 by the node's cursor until all followers are there.
+  for (let i = 0; i < 8 && Number(await pg.locator('.vrow').first().getAttribute('aria-setsize')) < shown; i++) { await pg.mouse.wheel(0, 4000); await pg.waitForTimeout(250); }
+  assert.equal(Number(await pg.locator('.vrow').first().getAttribute('aria-setsize')), shown);
+  assert.ok(calls('follows', (a) => a.key === mara.key && a.before).length > 0);
+  await pg.evaluate(() => scrollTo(0, 0)); await settle(pg);
+  // Follow from the list: flips at once.
+  const ri = await pg.evaluate(() => [...document.querySelectorAll('.acct')].findIndex((a) => a.querySelector('.fbtn[aria-pressed="false"]')));
+  const b = pg.locator('.acct').nth(ri).locator('.fbtn');
+  const name = (await b.getAttribute('aria-label')).replace('Follow @', '');
+  await b.click();
+  assert.equal(await b.getAttribute('aria-pressed'), 'true');
+  await until(() => w.following.has(w.byKey.get([...w.byKey.keys()].find((k) => w.byKey.get(k).handle === name)).key));
+  // The other tab.
+  await pg.getByRole('tab', { name: 'Following' }).click(); await settle(pg);
+  assert.ok(pg.url().endsWith('/following'));
+  assert.ok(await pg.locator('.acct').count() > 0);
+  // Empty states.
+  const reader = w.readers[0];
+  await go(pg, 'u/' + reader.key + '/followers');
+  assert.match(await pg.textContent('.empty'), /has no followers yet/);
+  await go(pg, 'me');
+  assert.equal(await pg.locator('.fcounts a[data-tip]').count(), 0); // my own counts are exact
+  await pg.locator('.fcounts a[href$="/following"]').click(); await settle(pg);
+  assert.equal(await pg.getByRole('tab', { name: 'Following' }).getAttribute('aria-selected'), 'true');
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('hover card: after a rest on name, avatar or mention, keyboard too, never on touch; cached; closes on leave and Escape', async () => {
+  const pg = await page();
+  await pg.getByRole('tab', { name: 'Latest' }).click(); await settle(pg);
+  const who = pg.locator('.post .who').nth(1);
+  const key = await who.getAttribute('data-hc');
+  const asked = () => calls('profile', (a) => a.key === key && !a.set).length;
+  const n0 = asked();
+  // Passing over names quickly opens nothing and asks the node nothing (all on screen: scrolling closes the card).
+  for (let i = 0; i < 3; i++) { await pg.locator('.post .who').nth(i).hover(); await pg.waitForTimeout(60); }
+  await pg.mouse.move(5, 5);
+  await pg.waitForTimeout(600);
+  assert.equal(await pg.locator('.hcard').count(), 0);
+  assert.equal(asked(), n0);
+  await pg.evaluate(() => scrollTo(0, 0)); await pg.waitForTimeout(100);
+  await who.hover();
+  await pg.waitForTimeout(250);
+  assert.equal(await pg.locator('.hcard').count(), 0);
+  await pg.waitForSelector('.hcard');
+  const text = await pg.textContent('.hcard');
+  assert.match(text, /Following[\s\S]*Followers/);
+  assert.equal(asked(), n0 + 1);
+  // Into the card: it stays; out of both: it closes.
+  const box = await pg.locator('.hcard').boundingBox();
+  await pg.mouse.move(box.x + 40, box.y + box.height - 20, { steps: 4 });
+  await pg.waitForTimeout(400);
+  assert.equal(await pg.locator('.hcard').count(), 1);
+  await pg.mouse.move(box.x + box.width + 300, box.y + box.height + 200, { steps: 4 });
+  await pg.waitForSelector('.hcard', { state: 'detached' });
+  // Avatar of the same account: cached, no second request.
+  await pg.locator(`.post .pav[data-hc="${key}"]`).first().hover();
+  await pg.waitForSelector('.hcard');
+  assert.equal(asked(), n0 + 1);
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.hcard', { state: 'detached' });
+  // Mentions open the card by handle.
+  await go(pg, 'p/@relay_scout');
+  await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg);
+  const mention = pg.locator('.post .txt a[data-hc^="@"]').first();
+  const handle = (await mention.getAttribute('data-hc')).slice(1);
+  await mention.hover();
+  await pg.waitForSelector('.hcard');
+  assert.match(await pg.textContent('.hcard .hc-h'), new RegExp('@' + handle));
+  await pg.mouse.move(5, 5);
+  await pg.waitForSelector('.hcard', { state: 'detached' });
+  // Keyboard focus opens it; Escape closes it.
+  await pg.locator('.post .who').first().focus();
+  await pg.waitForSelector('.hcard');
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.hcard', { state: 'detached' });
+  // Follow from the card flips at once, and the profile agrees.
+  const me = env.server.world.me.key;
+  const other = pg.locator(`.post .who:not([data-hc="${me}"])`).first();
+  const okey = await other.getAttribute('data-hc');
+  await other.hover();
+  await pg.waitForSelector('.hcard .fbtn');
+  const was = await pg.getAttribute('.hcard .fbtn', 'aria-pressed');
+  await pg.click('.hcard .fbtn');
+  assert.equal(await pg.getAttribute('.hcard .fbtn', 'aria-pressed'), was === 'true' ? 'false' : 'true');
+  await until(() => env.server.world.following.has(okey) === (was !== 'true'));
+  await pg.keyboard.press('Escape');
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+  // Touch: no card.
+  const ph = await page({ device: PHONE });
+  await ph.getByRole('tab', { name: 'Latest' }).click(); await settle(ph);
+  await ph.locator('.post .who').first().dispatchEvent('pointerover', { pointerType: 'touch', bubbles: true });
+  await ph.waitForTimeout(800);
+  assert.equal(await ph.locator('.hcard').count(), 0);
+  await ph.context().close();
+});
+
+test('link cards: large and compact under posts, opened through the warning; the composer preview can be removed', async () => {
+  const w = env.server.world;
+  const pg = await page({ route: 'p/@vesper' });
+  const small = pg.locator('.post .lcard.small').first();
+  await small.waitFor();
+  assert.match(await small.textContent(), /vesper\.example[\s\S]*Deletes in gossip networks/);
+  await small.click();
+  await pg.waitForSelector('dialog[open] .out-url');
+  assert.equal(await pg.textContent('dialog[open] .out-url'), 'https://vesper.example/notes/gossip-deletes');
+  assert.ok(pg.url().includes('#/p/@vesper'), 'the card opened the link warning, not the post');
+  await pg.click('dialog[open] >> text=Cancel');
+  await go(pg, 'p/@relay_scout');
+  const big = pg.locator('.post .lcard.big').first();
+  await big.waitFor();
+  await pg.waitForFunction(() => document.querySelector('.post .lcard.big img')?.naturalWidth > 0);
+  assert.match(await big.textContent(), /FRA-2 relay status[\s\S]*From relaywatch\.example/);
+  // Composer: the preview shows for a link; removing it sends card: false.
+  await pg.keyboard.press('n');
+  await pg.locator('dialog[open] textarea').fill('Status page, no preview please https://relaywatch.example/fra-2');
+  await pg.waitForSelector('dialog[open] .lcard.draft.big');
+  await pg.getByRole('button', { name: 'Remove link preview' }).click();
+  assert.equal(await pg.locator('dialog[open] .lcard').count(), 0);
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  assert.equal(calls('feed_post').at(-1)[1].card, false);
+  assert.equal(w.posts.at(-1).card, undefined);
+  // Kept: the node attaches the card.
+  await pg.keyboard.press('n');
+  await pg.locator('dialog[open] textarea').fill('Gossip deletes, with the card https://vesper.example/notes/gossip-deletes');
+  await pg.waitForSelector('dialog[open] .lcard.draft.small');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  assert.equal('card' in calls('feed_post').at(-1)[1], false);
+  assert.equal(w.posts.at(-1).card?.title, 'Deletes in gossip networks');
+  assert.equal(calls('link_preview', (a) => a.url === 'https://vesper.example/notes/gossip-deletes').length, 1);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});

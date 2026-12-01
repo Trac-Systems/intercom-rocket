@@ -70,7 +70,7 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
       (data) => {
         if (my !== seq.current) return;
         const rows = pick(data) || [];
-        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey) : rows, data, error: null, loading: false, done: rows.length < want }));
+        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey, { full: rows.length >= want }).filter((r) => !gone.has(r)) : rows, data, error: null, loading: false, done: rows.length < want }));
       },
       (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
     );
@@ -102,6 +102,17 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
   const flush = useCallback(() => { setPending(false); first(); }, [first]);
   return { ...st, more, reload: first, pending, flush };
 }
+
+/**
+ * Rows the owner removed on this page (delete, mute, block) leave every list at once, also the ranked feed that keeps
+ * rows a truncated refresh did not return. Unmute and unblock take the author back.
+ */
+export const gone = {
+  authors: new Set(), posts: new Set(),
+  has(r) { const t = r.kind === 'repost' && r.target ? r.target : null; return this.authors.has(r.key) || this.posts.has(r.key + '/' + r.id) || (!!t && (this.authors.has(t.key) || this.posts.has(t.key + '/' + t.id))); },
+  author(key, on) { if (on) this.authors.add(key); else this.authors.delete(key); },
+  post(ref) { this.posts.add(ref.key + '/' + ref.id); },
+};
 
 /**
  * A list paged by the node's own cursor (`next` in the answer, sent back as `before`): followers and following.

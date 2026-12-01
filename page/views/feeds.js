@@ -1,5 +1,5 @@
 // Timelines, thread, profile, bookmarks.
-import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useRef, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
 import { EditProfileModal } from './profile-edit.js';
@@ -39,6 +39,7 @@ export function Feed({ args, empty, label = 'Posts', top, exclude, filter }) {
   const takeNew = () => { f.flush(); scrollTo({ top: 0, behavior: 'smooth' }); };
   let rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (filter) rows = rows.filter(filter);
+  rows = rows.filter((r) => !gone.has(r));
   const thin = !!filter && !f.loading && !f.done && rows.length < 12;
   useEffect(() => { if (thin) f.more(); }, [thin, f.rows.length]);
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;
@@ -140,7 +141,12 @@ export function Profile({ id }) {
     const k = op === 'mute' ? 'muted' : op === 'block' ? 'blocked' : null;
     if (k) setLoc((o) => ({ ...o, [k]: !!on }));
     return act(() => api.tool(op, on ? { key: p.key } : { key: p.key, [field]: true }), msg)
-      .then((r) => { if (r === undefined && k) setLoc((o) => { const n = { ...o }; delete n[k]; return n; }); return r; });
+      .then((r) => {
+        if (r === undefined && k) setLoc((o) => { const n = { ...o }; delete n[k]; return n; });
+        // Their posts leave the lists on this page now; unmuting takes them back unless they are still blocked.
+        if (r !== undefined && k) gone.author(p.key, k === 'muted' ? !!on || blocked : !!on || muted);
+        return r;
+      });
   };
   return html`<${Head} title=${nameOf(p)} back/>
     <section class="prof">

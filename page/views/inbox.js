@@ -1,5 +1,5 @@
 // Notifications and direct messages.
-import { html, useApp, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
+import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
 import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
@@ -270,7 +270,7 @@ function Conversation({ id, newKey, conv }) {
     </form>`}
     ${info && conv && html`<${GroupInfo} conv=${conv} onClose=${() => setInfo(false)}/>`}
     ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
-      onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked')} onClose=${() => setAsk(false)}/>`}
+      onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked').then((r) => { if (r) removed.author(others[0], true); })} onClose=${() => setAsk(false)}/>`}
   </div>`;
 }
 
