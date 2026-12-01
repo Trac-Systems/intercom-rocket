@@ -63,12 +63,13 @@ function EmojiPicker({ onPick }) {
     setQ(''); setCat(id);
     requestAnimationFrame(() => {
       const sec = grid.current?.querySelector(`[data-sec="${id}"]`);
-      if (sec && grid.current) grid.current.scrollTop = /** @type {HTMLElement} */ (sec).offsetTop - grid.current.offsetTop;
+      // The grid is the sections' offset parent (position: relative).
+      if (sec && grid.current) grid.current.scrollTop = /** @type {HTMLElement} */ (sec).offsetTop;
     });
   };
   const onScroll = () => {
     if (q.trim() || !grid.current) return;
-    const top = grid.current.scrollTop + grid.current.offsetTop + 8;
+    const top = grid.current.scrollTop + 8;
     let cur = sections[0]?.[0];
     for (const el of grid.current.querySelectorAll('[data-sec]')) if (/** @type {HTMLElement} */ (el).offsetTop <= top) cur = el.getAttribute('data-sec');
     if (cur !== shownCat) setCat(cur);

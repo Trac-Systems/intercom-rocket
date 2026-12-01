@@ -1132,7 +1132,12 @@ test('emoji picker: search, categories, recently used, keyboard; inserts at the 
   // Categories jump; the tab follows.
   await pg.locator('.ej-cats [aria-label="Flags"]').click();
   await pg.waitForFunction(() => document.querySelector('.ej-cats [aria-label="Flags"]').getAttribute('aria-selected') === 'true');
-  assert.ok(await pg.locator('.emoji-pop [data-sec="flags"] .ej').first().isVisible());
+  // The section's heading lands at the top of the grid (not the section before it).
+  const atTop = (sec) => pg.waitForFunction((x) => Math.abs(document.querySelector(`[data-sec="${x}"]`).getBoundingClientRect().top - document.querySelector('.ej-grid').getBoundingClientRect().top) < 2, sec, { timeout: 2000 });
+  await atTop('flags');
+  await pg.locator('.ej-cats [aria-label="Food & drink"]').click();
+  await atTop('food');
+  assert.equal(await pg.locator('.ej-cats [aria-label="Food & drink"]').getAttribute('aria-selected'), 'true');
   // Escape closes the picker only, and the composer keeps the text.
   await pg.keyboard.press('Escape');
   assert.equal(await pg.locator('.emoji-pop').count(), 0);

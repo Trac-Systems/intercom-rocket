@@ -330,7 +330,6 @@ button.po:hover { background: var(--accent-soft); }
 .ej-cats button.on { border-bottom-color: var(--accent); filter: none; opacity: 1; }
 .ej-cats .i { width: 18px; height: 18px; }
 .ej-grid { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 8px; position: relative; }
-.ej-grid section { content-visibility: auto; contain-intrinsic-size: auto 300px; }
 .ej-h { position: sticky; top: 0; z-index: 1; margin: 0; padding: 10px 4px 6px; font-size: 14px; font-weight: 700; background: var(--surface); }
 .ej-row { display: grid; grid-template-columns: repeat(9, 1fr); }
 .ej { aspect-ratio: 1; min-width: 0; border: 0; border-radius: 50%; background: none; font-size: 24px; line-height: 1; padding: 0; cursor: pointer;
@@ -676,5 +675,7 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
   .pop.emoji-pop { left: 8px !important; width: calc(100vw - 16px); max-width: none; }
   .emoji { height: min(380px, 50dvh); }
   .ej { font-size: 26px; }
+  .lc-foot { flex-direction: column; }
+  .lc-src::before { content: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
