@@ -5,18 +5,21 @@ import { join } from 'node:path';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
+import { ENVELOPE_ALLOWANCE } from '../packages/social/src/avatar.js';
 import { LANE_LIMITS } from '../packages/social/src/retention.js';
-import { rocketPostIdentity } from '../packages/social/src/validate.js';
+import { firstHttpUrl, linkCardUrl, rocketPostIdentity } from '../packages/social/src/validate.js';
 import { AgentActivity } from './agent-activity.js';
 import { AgentFilters } from './agent-filters.js';
+import { CardImages } from './card-images.js';
 import { queries, rocketMigrations } from './database.js';
 import { DirectMessages } from './direct.js';
 import { FilterLists, normalizeFilterText as normalized } from './filter-lists.js';
+import { LinkPreviews } from './link-preview.js';
 import { Moderation } from './moderation.js';
-import { COMMUNITY, RocketNetwork } from './network.js';
+import { COMMUNITY, PUBLIC, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
 import { Ranking } from './ranking.js';
-import { DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, refKey, requireThat } from './shared.js';
+import { ApiError, DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, refKey, requireThat } from './shared.js';
 
 const MAX_HISTORY = 30 * DAY;
 const OWNER = { kind: 'owner', id: 'owner' };
@@ -36,7 +39,7 @@ function parseSearch(q) {
 class RocketService extends EventEmitter {
   #reactionQueue = Promise.resolve();
 
-  constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs }) {
+  constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs, previewOptions }) {
     super();
     this.social = social;
     this.store = store;
@@ -64,6 +67,16 @@ class RocketService extends EventEmitter {
     this.publicEvents = new PublicEvents({ social, sql: this.sql, now: this.now, blocked, receiveBlocked, notify, changed: this.changed,
       onCommit: store.onCommit, log,
       rowLimit, byteLimit });
+    this.linkPreviews = new LinkPreviews(previewOptions);
+    this.cardImages = new CardImages({ sql: this.sql, store, transport, now: this.now, log,
+      visible: hash => {
+        for (const ref of this.sql('SELECT key,id FROM rocket_post_cards WHERE image=?').iterate(hash)) {
+          if (this.getPost(ref)?.card?.image === hash) return true;
+        }
+        return false;
+      },
+      hidden: key => this.blocked(key) || !!this.sql('SELECT 1 FROM social_hidden WHERE key=?').get(key),
+    });
     this.moderation = new Moderation({ sql: this.sql, me: this.me, social, publicEvents: this.publicEvents,
       now: this.now, post: ref => this.getPost(ref), changed: this.changed });
     this.publicEvents.moderation = this.moderation;
@@ -125,6 +138,11 @@ class RocketService extends EventEmitter {
       this.changed('feed', 'profiles');
     };
     this.onFollowProof = () => this.changed('feed', 'profiles');
+    this.onPostShared = ({ key, id }) => {
+      const card = this.sql(`SELECT e.envelope FROM rocket_post_cards c JOIN rocket_extensions e ON e.key=c.key AND e.id=c.event
+        WHERE c.key=? AND c.id=? AND c.channel=?`).get(key, id, PUBLIC);
+      if (card && this.getPost({ key, id })?.card) transport.rebroadcast(JSON.parse(card.envelope));
+    };
     this.onShare = ({ key, id, from, ts }) => {
       if (this.followed(from) || from === this.social.rootKey) {
         this.sql('INSERT OR IGNORE INTO rocket_shares VALUES(?,?,?,?)').run(key, id, from, ts);
@@ -139,10 +157,12 @@ class RocketService extends EventEmitter {
     this.social.on('banner-reference', this.onBanner);
     this.social.on('follow-settled', this.onFollowSettled);
     this.social.on('follow-proof', this.onFollowProof);
+    this.social.on('public-post-shared', this.onPostShared);
     this.social.on('public-share', this.onShare);
     this.network.transport.on('peer', this.onPeer);
     const rows = this.sql('SELECT id FROM rocket_communities WHERE joined=1').all();
     await this.network.start(rows.map(row => row.id));
+    this.cardImages.start();
     this.direct.start();
     this.maintain().catch(this.log);
     this.timer = setInterval(() => { this.maintain().catch(this.log); }, HOUR).unref();
@@ -150,13 +170,16 @@ class RocketService extends EventEmitter {
 
   async close() {
     clearInterval(this.timer);
+    this.linkPreviews.close();
     this.social.off('activity', this.onActivity);
     this.social.off('banner-reference', this.onBanner);
     this.social.off('follow-settled', this.onFollowSettled);
     this.social.off('follow-proof', this.onFollowProof);
+    this.social.off('public-post-shared', this.onPostShared);
     this.social.off('public-share', this.onShare);
     this.network.transport.off('peer', this.onPeer);
     // Drain already received traffic before wiping the DM key.
+    await this.cardImages.close();
     await this.#reactionQueue;
     await this.publicEvents.settle();
     await this.network.close();
@@ -183,6 +206,15 @@ class RocketService extends EventEmitter {
     const image = await this.social.banner(hash);
     return image && visible() ? image : null;
   }
+
+  async linkPreview(url, caller) {
+    const key = this.callerId(caller);
+    const result = await this.linkPreviews.fetch(url, key);
+    if (result?.image) this.cardImages.stage(key, result.image);
+    return { card: result?.card ?? null };
+  }
+
+  cardImage(hash, caller) { return this.cardImages.fetch(hash, this.callerId(caller)); }
 
   #currentRules() {
     const row = this.sql("SELECT value FROM rocket_settings WHERE name='owner'").get();
@@ -601,7 +633,7 @@ class RocketService extends EventEmitter {
     return { recorded: Boolean(recorded) };
   }
 
-  async publish({ text, quote, community, poll, parent, reason }, caller) {
+  async publish({ text, quote, community, poll, parent, reason, card }, caller) {
     const context = this.getParent(parent ?? quote);
     if (context?.channel.startsWith(COMMUNITY)) {
       const expected = context.channel.slice(COMMUNITY.length);
@@ -623,7 +655,27 @@ class RocketService extends EventEmitter {
     this.agentActivity.record(caller, [{ action: parent ? 'reply' : quote ? 'quote' : 'post', post: result.post,
       untrustedText: text, untrustedReason: reason }]);
     if (poll) this.publicEvents.send({ kind: 'poll', post: result.post, ...poll });
+    if (card !== false) await this.publishLinkCard(firstHttpUrl(text), result.post, community, caller);
     return result;
+  }
+
+  async publishLinkCard(url, post, community, caller) {
+    const href = linkCardUrl(url)?.href;
+    if (!href) return;
+    try {
+      const result = await this.linkPreviews.fetch(href, this.callerId(caller));
+      if (!result || linkCardUrl(firstHttpUrl(this.getPost(post)?.untrustedText))?.href !== href) return;
+      const { media, ...still } = result.card;
+      const companion = { kind: 'post_card', post, card: result.card };
+      if (media && Buffer.byteLength(JSON.stringify({ t: 'rocket_event', v: 1, ...companion })) + ENVELOPE_ALLOWANCE >
+          this.social.networkSettings().caps.public) companion.card = still;
+      this.store.transaction(() => {
+        if (result.image) this.cardImages.cache(result.image, true);
+        this.publicEvents.send(companion, community ? COMMUNITY + community : PUBLIC);
+      });
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === 'rate_limited')) this.log(error);
+    }
   }
 
   getParent(ref) {
@@ -671,8 +723,9 @@ class RocketService extends EventEmitter {
     const moderation = this.moderation;
     return {
       feed_read: (args, caller) => this.feed(this.callerId(caller), args),
+      link_preview: ({ url }, caller) => this.linkPreview(url, caller),
       feed_post: (args, caller) => this.publish(args, caller),
-      reply: ({ key, id, text, reason }, caller) => this.publish({ parent: { key, id }, text, reason }, caller),
+      reply: ({ key, id, text, reason, card }, caller) => this.publish({ parent: { key, id }, text, reason, card }, caller),
       like: (args, caller) => this.react('like', args, caller),
       repost: (args, caller) => this.react('repost', args, caller),
       unlike: (args, caller) => this.react('like', { ...args, remove: true }, caller),
@@ -803,13 +856,13 @@ class RocketService extends EventEmitter {
 
 export async function startRocket(options) {
   const { dataDir, bootstrap, blindRelayServe, blindRelays, log = error => console.error(error.message), wallet,
-    batchMs = 5000, ...rest } = options;
+    batchMs = 5000, previewOptions, ...rest } = options;
   return startAddon({ ...rest, dataDir, bootstrap, identityWallet: wallet, product: 'rocket', agentPosting: true,
     control: false, batchMs, extraMigrations: rocketMigrations,
     blindRelay: { serve: !!blindRelayServe, relays: blindRelays ?? [], defaults: bootstrap === undefined ? RELAYS : [] },
     log: (_kind, message) => log(new Error(message)),
     extend: async dependencies => {
-      const service = new RocketService({ ...dependencies, dataDir, log, batchMs, limits: options.limits });
+      const service = new RocketService({ ...dependencies, dataDir, log, batchMs, previewOptions, limits: options.limits });
       dependencies.onClose(() => service.close());
       await service.start();
       return service;

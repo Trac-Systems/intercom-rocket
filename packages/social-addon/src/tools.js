@@ -73,6 +73,7 @@ const rocketProfileSchema = { ...SCHEMAS.profile, properties: {
 
 /** Check a value against the small JSON Schema subset used above. Returns an error string or null. */
 export function check(schema, value, path = 'arguments') {
+  if (Object.hasOwn(schema, 'const') && value !== schema.const) return path + ' must be ' + schema.const;
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return path + ' must be an object';
     for (const name of schema.required ?? []) if (value[name] === undefined) return path + '.' + name + ' is required';

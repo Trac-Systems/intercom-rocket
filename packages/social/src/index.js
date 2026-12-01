@@ -511,7 +511,9 @@ export class Social extends EventEmitter {
   }
   async #share(original) {
     try {
-      if (!await this.#send('soc/all', { t: 'share', v: 1, original }, true)) this.#warn(new Error('Public share send failed'));
+      if (await this.#send('soc/all', { t: 'share', v: 1, original }, true)) {
+        this.emit('public-post-shared', { key: original.from, id: original.id });
+      } else this.#warn(new Error('Public share send failed'));
     } catch (err) { this.#warn(err); }
   }
   #peerChanged(count) {

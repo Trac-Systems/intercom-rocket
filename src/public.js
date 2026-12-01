@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { nearPostText } from '../packages/social/src/storage.js';
-import { extractText, isRef, isText } from '../packages/social/src/validate.js';
-import { COMMUNITY } from './network.js';
+import { extractText, firstHttpUrl, isLinkCard, isRef, isText, linkCardUrl } from '../packages/social/src/validate.js';
+import { COMMUNITY, PUBLIC } from './network.js';
 import { filterDetailsValid, filterListCategory, filterListId, filterListParts, filterListView, preserveFilterDetails,
   receiveFilterDetails } from './filter-lists.js';
 import { DAY, EDIT_WINDOW, authorKind, digest, fields, id, iso, keys, newerRevision, nextRevision, requireThat,
@@ -17,7 +17,7 @@ const kinds = {
   community_reaction: ['post', 'reaction', 'active', 'revision'], follow_state: ['key', 'following', 'source'],
   feedback: ['key', 'id', 'active', 'revision'], note: ['post', 'text'], note_rate: ['note', 'helpful', 'revision'],
   note_change: ['id', 'text', 'revision'], note_rate_version: ['note', 'helpful', 'version', 'revision'],
-  unlike: ['post', 'event', 'through'],
+  unlike: ['post', 'event', 'through'], post_card: ['post', 'card'],
 };
 const cap = 30 * DAY;
 const RECEIPT_WINDOW = 300_000;
@@ -62,6 +62,7 @@ function valid(m, event) {
       // Same authorship and rating bounds as the unversioned rating.
     case 'note_rate': return isRef(m.note) && m.note.key !== event.from && (typeof m.helpful === 'boolean' || m.helpful === null);
     case 'unlike': return isRef(m.post) && (m.event === null || id(m.event)) && time(m.through) && m.through <= event.ts + 300_000;
+    case 'post_card': return isRef(m.post) && m.post.key === event.from && isLinkCard(m.card);
   }
 }
 
@@ -90,7 +91,7 @@ export class PublicEvents {
     if (!valid(m, envelope) || this.receiveBlocked(from)) return;
     const isCommunity = channel.startsWith(COMMUNITY);
     const onlyCommunity = ['community_post', 'community_moderation', 'community_reaction'].includes(m.kind);
-    if (onlyCommunity && !isCommunity || isCommunity && !onlyCommunity && !['edit', 'delete'].includes(m.kind)) return;
+    if (onlyCommunity && !isCommunity || isCommunity && !onlyCommunity && !['edit', 'delete', 'post_card'].includes(m.kind)) return;
     const community = isCommunity && this.communityRow(channel.slice(COMMUNITY.length));
     if (isCommunity && (!community || !community.joined)) return;
     if (m.kind === 'community_post' &&
@@ -115,6 +116,13 @@ export class PublicEvents {
     if (!this.sql('INSERT OR IGNORE INTO rocket_extensions(key,id,ts,channel,envelope,receipt_window) VALUES(?,?,?,?,?,?)')
       .run(from, event, ts, channel, text, window).changes) return;
     switch (m.kind) {
+      case 'post_card':
+        this.sql(`INSERT INTO rocket_post_cards VALUES(?,?,?,?,?,?,?) ON CONFLICT(key,id,channel)
+          DO UPDATE SET event=excluded.event,ts=excluded.ts,card=excluded.card,image=excluded.image
+          WHERE ${newer('rocket_post_cards')}`)
+          .run(from, m.post.id, channel, event, ts, JSON.stringify(m.card), m.card.image ?? null);
+        this.changed('feed');
+        return;
       case 'edit': {
         if (!this.sql(`INSERT INTO rocket_edits VALUES(?,?,?,?,?) ON CONFLICT(key,id)
           DO UPDATE SET text=excluded.text,ts=excluded.ts,event=excluded.event WHERE ${newer('rocket_edits')}`)
@@ -247,7 +255,7 @@ export class PublicEvents {
   originalTime({ key, id }) {
     const predicate = ' WHERE key=? AND id=?';
     const row = this.sql('SELECT envelope FROM posts' + predicate).get(key, id) ??
-      this.sql('SELECT envelope FROM rocket_extensions' + predicate).get(key, id);
+      this.sql('SELECT e.envelope FROM rocket_extra_posts JOIN rocket_extensions e USING(key,id)' + predicate).get(key, id);
     return row ? JSON.parse(row.envelope).ts : undefined;
   }
 
@@ -268,10 +276,18 @@ export class PublicEvents {
 
   decorate(post) {
     if (!post || this.deleted(post) || this.blocked(post.key)) return null;
+    const channel = post.channel.startsWith(COMMUNITY) ? post.channel : PUBLIC;
+    const preview = ['post', 'reply'].includes(post.kind) && this.sql('SELECT card FROM rocket_post_cards WHERE key=? AND id=? AND channel=?')
+      .get(post.key, post.id, channel);
+    const originalUrl = preview && linkCardUrl(firstHttpUrl(post.untrustedText))?.href;
     const edit = this.#edit(post);
     if (edit) {
       const { tags, tickers } = extractText(edit.text);
       post = { ...post, untrustedText: edit.text, editedAt: iso(edit.ts), tags, tickers: tickers.map(item => item.sym) };
+    }
+    if (originalUrl && (!edit || linkCardUrl(firstHttpUrl(edit.text))?.href === originalUrl)) {
+      const card = JSON.parse(preview.card);
+      if (linkCardUrl(card.url)?.href === originalUrl) post = { ...post, card };
     }
     const poll = this.sql('SELECT options,closes,ts FROM rocket_polls WHERE key=? AND id=?').get(post.key, post.id);
     if (poll) {

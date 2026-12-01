@@ -374,6 +374,14 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_reply_author_time ON rocket_extra_posts(key,ts DESC,id DESC) WHERE parent_id IS NOT NULL;
       CREATE INDEX rocket_active_follow_target ON rocket_follow_edges(target,author) WHERE following=1;
       CREATE INDEX rocket_active_follow_author ON rocket_follow_edges(author,target) WHERE following=1;
+      CREATE TABLE rocket_post_cards (
+        key TEXT NOT NULL,id TEXT NOT NULL,channel TEXT NOT NULL,event TEXT NOT NULL,
+        ts INTEGER NOT NULL,card TEXT NOT NULL,image TEXT,
+        PRIMARY KEY(key,id,channel), FOREIGN KEY(key,event) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_post_cards_image ON rocket_post_cards(image) WHERE image IS NOT NULL;
+      CREATE INDEX rocket_post_cards_event ON rocket_post_cards(key,event);
+      CREATE TABLE rocket_card_images (hash TEXT PRIMARY KEY,bytes BLOB NOT NULL,owned INTEGER NOT NULL);
     `);
   },
 }];
