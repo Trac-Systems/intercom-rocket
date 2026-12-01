@@ -100,7 +100,7 @@ Posts, replies, likes and reposts can return after local admission while the nod
 | --- | --- | --- |
 | `profile` | `{key?,handle?,set?:{handle?,name?,bio?,links?,dns?,github?,topics?,avatar?}}` | `{notice,profile,you,counts:{followers,following,observed?},followsYou}` or `{sent,card,topics,prove?}` |
 | `directory` | `{q?,before?,limit?}` | `{notice,accounts:[Profile]}` |
-| `follows` | `{key,direction:followers\|following,before?,limit?}` | `{notice,accounts:[Profile],next:string\|null}` |
+| `follows` | `{key,direction:followers\|following,before?,limit?}` | `{accounts:[Profile],next:string\|null}` |
 | `follow` | `{key,unfollow?,reason?}` | `{following,changed,pending}` |
 | `mute` | `{key,unmute?}` | `{muted,changed}` |
 | `block` | `{key,unblock?}` | `{blocked,changed}` |

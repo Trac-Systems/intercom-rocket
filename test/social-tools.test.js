@@ -171,6 +171,7 @@ test('profiles and read-only follow lists use local and latest observed edges', 
 
   const ascending = [b.publicKey, c.publicKey].sort();
   const first = await list(a.publicKey, 'followers', { limit: 1 });
+  assert.deepEqual(Object.keys(first).sort(), ['accounts', 'next']);
   assert.equal(first.accounts[0].key, ascending[0]);
   assert.equal(first.next, ascending[0]);
   const second = await list(a.publicKey, 'followers', { limit: 1, before: first.next });

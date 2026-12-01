@@ -342,7 +342,7 @@ class RocketService extends EventEmitter {
   }
 
   follows({ key, direction, before = '', limit = 20 }) {
-    if (this.blocked(key)) return data({ accounts: [], next: null });
+    if (this.blocked(key)) return { accounts: [], next: null };
     const local = direction === 'following' && key === this.me;
     const incoming = direction === 'followers';
     const member = local ? 'key' : incoming ? 'author' : 'target';
@@ -357,7 +357,7 @@ class RocketService extends EventEmitter {
       return { ...account({ ...profile, topics: this.social.topics(key) }), blocked: false,
         ...(this.filters.effects().mutedKeys.has(key) && { muted: true }), pinned: this.publicEvents.pinned(key) };
     });
-    return data({ accounts, next: rows.length > limit ? rows[limit - 1].key : null });
+    return { accounts, next: rows.length > limit ? rows[limit - 1].key : null };
   }
 
   async profile(args) {
