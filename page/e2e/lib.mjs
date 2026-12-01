@@ -9,6 +9,8 @@ const W = createWorld();
 export const R = {
   dm: (handle) => 'messages/' + W.ids.dm(handle),
   group: 'messages/' + W.ids.group,
+  myGroup: 'messages/' + W.ids.myGroup,
+  oldGroup: 'messages/' + W.ids.oldGroup,
   community: (i) => 'communities/' + W.ids.community(i),
 };
 

@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setup, open, go, settle, DESKTOP, PHONE, R } from './lib.mjs';
 
-const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local/rocket/shots';
+const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local/rocket/shots' + (process.env.SET === 'edits' ? '/edits' : '');
 mkdirSync(OUT, { recursive: true });
 
 /** Route to a post with notes: the one with a note shown to everyone, or (shown=false) one without. */
@@ -81,6 +81,77 @@ const SURFACES = [
   ['settings-display', 'settings/display'],
 ];
 
+/* ---------- edit features (SET=edits → shots/edits/) ---------- */
+/** Keep my newest message in the page-crew group inside the 15-minute DM edit window. */
+const freshDm = (env) => {
+  const w = env.server.world;
+  const own = w.messages.get(w.ids.myGroup).filter((x) => x.key === w.me.key && !x.deleted);
+  own[own.length - 1].at = new Date(Date.now() - 4 * 60e3).toISOString();
+};
+const dmMenu = async (pg, env) => {
+  freshDm(env); await go(pg, R.myGroup);
+  const row = pg.locator('.bub-row.mine').filter({ hasText: 'Build is up' });
+  await row.hover(); if (!(await row.evaluate((r) => r.classList.contains('sel')))) await row.locator('.bub').click(); await row.getByRole('button', { name: 'Message actions' }).click(); await pg.waitForSelector('.menu');
+};
+const groupInfo = async (pg, route) => { await go(pg, route); await pg.getByRole('button', { name: 'Group info' }).click(); await pg.waitForSelector('dialog[open]'); };
+/** A post carrying my own (edited) context note; returns its route. */
+const myNote = (env) => {
+  const w = env.server.world;
+  const k = [...w.notes.keys()].find((x) => !w.notes.get(x).some((n) => n.bridging));
+  const list = w.notes.get(k);
+  const [key, id] = k.split('/');
+  let n = list.find((x) => x.key === w.me.key);
+  if (!n) { n = { key: w.me.key, id: w.me.key + ':shots:n', post: { key, id }, untrustedText: '', helpful: 0, unhelpful: 0, bridging: false }; list.push(n); }
+  Object.assign(n, { deleted: false, at: new Date(Date.now() - 50 * 60e3).toISOString(), editedAt: new Date(Date.now() - 12 * 60e3).toISOString(),
+    untrustedText: 'The pause guard is documented in the audit, section 4.2: https://example.org/audit', helpful: 2, unhelpful: 1 });
+  return 'post/' + k;
+};
+/** Open the post with my note; a node emits `feed` after a note change, which refreshes the page's note cache. */
+const openMyNote = async (pg, env) => { await go(pg, myNote(env)); env.server.change('feed'); await settle(pg); await pg.waitForSelector('.cxn .ph .act'); };
+const noteMenu = async (pg, env) => {
+  await openMyNote(pg, env);
+  await pg.getByRole('button', { name: 'Note actions' }).click(); await pg.waitForSelector('.menu');
+};
+const mine = (env) => env.server.world.communities.find((c) => c.key === env.server.world.me.key && !c.deleted);
+const editCommunity = async (pg, env) => {
+  await go(pg, 'communities/' + mine(env).id);
+  await pg.locator('.chead').getByRole('button', { name: 'Edit' }).click(); await pg.waitForSelector('dialog[open]');
+};
+const closedCommunity = (env) => env.server.world.communities.find((c) => c.closed && c.joined);
+const EDITS = [
+  ['post-edit-menu', async (pg, env) => {
+    const w = env.server.world;
+    const p = w.posts.filter((x) => x.own && x.kind === 'post' && !x.poll && !x.community && !x.deleted && !x.agent)[0];
+    p.at = new Date(Date.now() - 40 * 60e3).toISOString();
+    await go(pg, 'post/' + p.key + '/' + encodeURIComponent(p.id));
+    await pg.locator('.post.detail').getByRole('button', { name: 'More' }).click(); await pg.waitForSelector('.menu');
+  }],
+  ['dm-edited-deleted', async (pg, env) => { freshDm(env); await go(pg, R.myGroup); }],
+  ['dm-menu', dmMenu],
+  ['dm-inline-edit', async (pg, env) => { await dmMenu(pg, env); await pg.getByRole('menuitem', { name: 'Edit' }).click(); await pg.waitForFunction(() => document.activeElement?.closest('.bub-edit')); await pg.keyboard.type(' Link in the channel.'); }],
+  ['dm-delete-confirm', async (pg, env) => { await dmMenu(pg, env); await pg.getByRole('menuitem', { name: 'Delete for everyone' }).click(); await pg.waitForSelector('dialog[open]'); }],
+  ['group-info-creator', (pg) => groupInfo(pg, R.myGroup)],
+  ['group-info-legacy', (pg) => groupInfo(pg, R.group)],
+  ['group-removed', (pg) => go(pg, R.oldGroup)],
+  ['group-info-removed', (pg) => groupInfo(pg, R.oldGroup)],
+  ['note-own-edited', async (pg, env) => { await openMyNote(pg, env); await pg.locator('.notes').scrollIntoViewIfNeeded(); }],
+  ['note-menu', noteMenu],
+  ['note-edit', async (pg, env) => { await noteMenu(pg, env); await pg.getByRole('menuitem', { name: 'Edit note' }).click(); await pg.waitForSelector('dialog[open]'); }],
+  ['note-remove-confirm', async (pg, env) => { await noteMenu(pg, env); await pg.getByRole('menuitem', { name: 'Remove note' }).click(); await pg.waitForSelector('dialog[open]'); }],
+  ['community-edit-founder', editCommunity],
+  ['community-edit-closing', async (pg, env) => { await editCommunity(pg, env); await pg.locator('dialog[open]').getByRole('switch', { name: 'Closed' }).click(); }],
+  ['community-delete-confirm', async (pg, env) => { await editCommunity(pg, env); await pg.locator('dialog[open]').getByRole('button', { name: 'Delete' }).click(); await pg.waitForFunction(() => document.querySelectorAll('dialog[open]').length === 2); }],
+  ['community-closed', async (pg, env) => { await go(pg, 'communities/' + closedCommunity(env).id); }],
+  ['communities-closed-badge', 'communities'],
+  ['thread-closed-community', async (pg, env) => {
+    const w = env.server.world;
+    const p = w.posts.find((x) => x.community === closedCommunity(env).id && !x.deleted);
+    await go(pg, 'post/' + p.key + '/' + encodeURIComponent(p.id));
+  }],
+];
+
+const EDIT_SET = process.env.SET === 'edits';
+const LIST = EDIT_SET ? EDITS : SURFACES;
 const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
 const env = await setup();
 const problems = [];
@@ -89,7 +160,7 @@ try {
   for (const [dev, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     for (const theme of ['dark', 'light']) {
       const pg = await open(env.browser, env.base, env.server, { theme, device });
-      for (const [name, how] of SURFACES) {
+      for (const [name, how] of LIST) {
         if (only && !only.test(name)) continue;
         await pg.keyboard.press('Escape').catch(() => {});
         await pg.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close()));
@@ -107,7 +178,7 @@ try {
     }
   }
   // AgentHub dashboard tab (sandboxed iframe), desktop, both themes.
-  for (const theme of ['dark', 'light']) {
+  for (const theme of EDIT_SET ? [] : ['dark', 'light']) {
     const ctx = await env.browser.newContext({ ...DESKTOP, colorScheme: theme });
     const pg = await ctx.newPage();
     await pg.goto(env.base + 'dev/hub');

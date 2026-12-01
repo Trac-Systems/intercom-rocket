@@ -362,3 +362,244 @@ test('agent activity pages, filters and shows message text on request', async ()
   assert.deepEqual(pg.errors, []);
   await pg.context().close();
 });
+
+/* ---------- edit features ---------- */
+const toastIs = (pg, text) => pg.waitForFunction((t) => document.querySelector('.toast.on')?.textContent === t, text);
+
+test('group info: the creator renames, adds and removes; legacy and removed groups are read-only', async () => {
+  const w = env.server.world;
+  const c = w.conversations.find((x) => x.id === w.ids.myGroup);
+  const pg = await page({ route: R.myGroup });
+  await pg.getByRole('button', { name: 'Group info' }).click();
+  const dlg = pg.locator('dialog[open]');
+  await dlg.locator('.field input').first().fill('Rocket page team');
+  await dlg.getByRole('button', { name: 'Save' }).click();
+  await toastIs(pg, 'Group renamed');
+  assert.equal(c.untrustedTitle, 'Rocket page team');
+  await pg.waitForFunction(() => document.querySelector('.conv-wrap .chead h1')?.textContent === 'Rocket page team');
+  await dlg.getByPlaceholder('@handle, @handle').fill('@mara');
+  await dlg.getByRole('button', { name: 'Add', exact: true }).click();
+  await toastIs(pg, 'Added 1 person');
+  assert.ok(c.members.includes(w.key('mara')));
+  await pg.waitForFunction(() => /5 of 6/.test(document.querySelector('dialog[open] .gi-h').textContent));
+  await dlg.getByRole('button', { name: 'Remove @felix' }).click();
+  await pg.locator('dialog[open][aria-label="Remove @felix?"]').getByRole('button', { name: 'Remove', exact: true }).click();
+  await toastIs(pg, 'Removed from group');
+  assert.ok(!c.members.includes(w.key('felix')));
+  await pg.keyboard.press('Escape');
+  // Legacy group: members shown, nothing editable, one line why.
+  await go(pg, R.group);
+  await pg.getByRole('button', { name: 'Group info' }).click();
+  assert.match(await pg.textContent('dialog[open]'), /made before groups could be edited/);
+  assert.equal(await pg.locator('dialog[open] input').count(), 0);
+  assert.equal(await pg.locator('dialog[open] .gi-row').count(), 4);
+  await pg.keyboard.press('Escape');
+  // Removed: history stays, the composer is replaced by a note.
+  await go(pg, R.oldGroup);
+  await pg.waitForSelector('.dm-ended');
+  assert.match(await pg.textContent('.dm-ended'), /no longer in this group/);
+  assert.equal(await pg.locator('#dm-in').count(), 0);
+  assert.ok((await pg.locator('.bub-row').count()) >= 3);
+  assert.equal(await pg.locator('.bub-more').count(), 0);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('group info turns read-only when the node answers conflict', async () => {
+  const w = env.server.world;
+  const c = w.conversations.find((x) => x.id === w.ids.myGroup);
+  const pg = await page({ route: R.myGroup });
+  await pg.getByRole('button', { name: 'Group info' }).click();
+  const creator = c.creator; delete c.creator; // the node now treats it as legacy
+  await pg.locator('dialog[open] .field input').first().fill('Renamed');
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Save' }).click();
+  await pg.waitForFunction(() => /made before groups could be edited/.test(document.querySelector('dialog[open]').textContent));
+  assert.equal(await pg.locator('dialog[open] input').count(), 0);
+  c.creator = creator;
+  await pg.context().close();
+});
+
+test('DM menu: edit inline within 15 minutes, delete for everyone, placeholders and markers', async () => {
+  const w = env.server.world;
+  const msgs = w.messages.get(w.ids.myGroup);
+  const own = msgs.filter((x) => x.key === w.me.key);
+  own[own.length - 1].at = new Date(Date.now() - 3 * 60e3).toISOString();
+  const pg = await page({ route: R.myGroup });
+  // Fixture: a deleted message and an edited one render in place.
+  assert.equal(await pg.locator('.bub.gone').count(), 1);
+  assert.match(await pg.textContent('.bub.gone'), /This message was deleted/);
+  assert.ok(await pg.locator('.bub-meta .edited').count() >= 1);
+  // Others' messages have no menu.
+  assert.equal(await pg.locator('.bub-row:not(.mine) .bub-more').count(), 0);
+  const row = pg.locator('.bub-row.mine').filter({ hasText: 'Build is up' });
+  await row.hover();
+  await row.getByRole('button', { name: 'Message actions' }).click();
+  await pg.getByRole('menuitem', { name: 'Edit' }).click();
+  await pg.waitForFunction(() => document.activeElement?.closest('.bub-edit'));
+  await pg.keyboard.press('End');
+  await pg.keyboard.type(' Link in the channel.');
+  await pg.keyboard.press('Enter');
+  await pg.waitForSelector('.bub-edit', { state: 'detached' });
+  const edited = own[own.length - 1];
+  assert.equal(edited.untrustedText, 'Build is up on the staging node. Link in the channel.');
+  assert.ok(edited.editedAt);
+  await pg.waitForFunction(() => [...document.querySelectorAll('.bub-row.mine')].some((r) => r.textContent.includes('Link in the channel') && r.querySelector('.edited')));
+  // Escape cancels an edit without a call.
+  await row.hover();
+  await row.getByRole('button', { name: 'Message actions' }).click();
+  await pg.getByRole('menuitem', { name: 'Edit' }).click();
+  await pg.waitForFunction(() => document.activeElement?.closest('.bub-edit'));
+  await pg.keyboard.type(' nope');
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.bub-edit', { state: 'detached' });
+  assert.ok(!edited.untrustedText.includes('nope'));
+  // Delete for everyone.
+  const first = own[0];
+  const r0 = pg.locator('.bub-row.mine').filter({ hasText: first.untrustedText });
+  await r0.hover();
+  await r0.getByRole('button', { name: 'Message actions' }).click();
+  await pg.getByRole('menuitem', { name: 'Delete for everyone' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Delete' }).click();
+  await toastIs(pg, 'Message deleted');
+  assert.equal(first.deleted, true);
+  await pg.waitForFunction(() => document.querySelectorAll('.bub.gone').length === 2);
+  // An old message can be deleted but no longer edited.
+  await go(pg, R.dm('ledger_lens'));
+  const old = pg.locator('.bub-row.mine').last();
+  await old.hover();
+  await old.getByRole('button', { name: 'Message actions' }).click();
+  assert.equal(await pg.getByRole('menuitem', { name: 'Edit' }).count(), 0);
+  assert.equal(await pg.getByRole('menuitem', { name: 'Delete for everyone' }).count(), 1);
+  await pg.keyboard.press('Escape');
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('DM menu opens with a tap on phones', async () => {
+  const w = env.server.world;
+  const own = w.messages.get(w.ids.myGroup).filter((x) => x.key === w.me.key && !x.deleted);
+  own[own.length - 1].at = new Date(Date.now() - 2 * 60e3).toISOString();
+  const pg = await page({ device: PHONE, route: R.myGroup });
+  const row = pg.locator('.bub-row.mine').last();
+  assert.equal(await row.locator('.bub-more').evaluate((b) => getComputedStyle(b).pointerEvents), 'none');
+  await row.locator('.bub').tap();
+  await row.getByRole('button', { name: 'Message actions' }).tap();
+  await pg.waitForSelector('.menu');
+  assert.equal(await pg.getByRole('menuitem', { name: 'Edit' }).count(), 1);
+  assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await pg.context().close();
+});
+
+test('context notes: edit and remove my own note', async () => {
+  const w = env.server.world;
+  const k = [...w.notes.keys()].find((x) => !w.notes.get(x).some((n) => n.bridging));
+  const [key, id] = k.split('/');
+  const pg = await page({ route: `post/${key}/${id}` });
+  await pg.getByRole('button', { name: 'Add note' }).click();
+  await pg.fill('#note-ta', 'The pause guard is in the audit.');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForSelector('.notes .cxn .ph .act');
+  const mine = () => w.notes.get(k).find((n) => n.key === w.me.key);
+  mine().helpful = 3; // ratings it collected
+  await pg.getByRole('button', { name: 'Note actions' }).click();
+  await pg.getByRole('menuitem', { name: 'Edit note' }).click();
+  assert.equal(await pg.inputValue('#note-ta'), 'The pause guard is in the audit.');
+  assert.ok(await pg.locator('dialog[open] button.primary').isDisabled());
+  await pg.fill('#note-ta', 'The pause guard is in the audit, section 4.2.');
+  await pg.locator('dialog[open] button.primary').click();
+  await toastIs(pg, 'Note updated');
+  assert.equal(mine().untrustedText, 'The pause guard is in the audit, section 4.2.');
+  assert.ok(mine().editedAt);
+  await pg.waitForFunction(() => [...document.querySelectorAll('.notes .cxn')].some((c) => c.textContent.includes('section 4.2') && c.querySelector('.edited') && /0 helpful/.test(c.textContent)));
+  await pg.getByRole('button', { name: 'Note actions' }).click();
+  await pg.getByRole('menuitem', { name: 'Remove note' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Remove' }).click();
+  await toastIs(pg, 'Note removed');
+  assert.equal(mine().deleted, true);
+  await pg.waitForFunction(() => ![...document.querySelectorAll('.notes .cxn')].some((c) => c.textContent.includes('section 4.2')));
+  await pg.waitForSelector('.notes-h button');
+  assert.equal(await pg.getByRole('button', { name: 'Add note' }).count(), 1);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
+test('post edit is offered for an hour', async () => {
+  const w = env.server.world;
+  const p = w.posts.find((x) => x.own && x.kind === 'post' && !x.poll && !x.community && !x.deleted);
+  p.at = new Date(Date.now() - 45 * 60e3).toISOString();
+  const pg = await page({ route: `post/${p.key}/${encodeURIComponent(p.id)}` });
+  await pg.locator('.post.detail').getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Edit' }).click();
+  await pg.locator('dialog[open] textarea').fill('Edited after 45 minutes');
+  await pg.locator('dialog[open] button.primary').click();
+  await toastIs(pg, 'Edit sent');
+  assert.equal(p.untrustedText, 'Edited after 45 minutes');
+  p.at = new Date(Date.now() - 61 * 60e3).toISOString();
+  env.server.change('feed');
+  await settle(pg);
+  await pg.locator('.post.detail').getByRole('button', { name: 'More' }).click();
+  assert.equal(await pg.getByRole('menuitem', { name: 'Edit' }).count(), 0);
+  await pg.keyboard.press('Escape');
+  await pg.context().close();
+});
+
+test('community founder closes, reopens and deletes; closed communities take no posts or replies', async () => {
+  const w = env.server.world;
+  const c = w.communities.find((x) => x.key === w.me.key);
+  const pg = await page({ route: 'communities/' + c.id });
+  await pg.waitForSelector('main .composer');
+  const edit = async () => { await pg.locator('.chead').getByRole('button', { name: 'Edit' }).click(); await pg.waitForSelector('dialog[open]'); };
+  await edit();
+  await pg.locator('dialog[open]').getByRole('switch', { name: 'Closed' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Save' }).click();
+  await toastIs(pg, 'Community closed');
+  assert.equal(c.closed, true);
+  await pg.waitForSelector('.chead .badge.closed');
+  await pg.waitForSelector('main .closed-bar');
+  assert.equal(await pg.locator('main .composer').count(), 0);
+  // Replies are off on its posts, in the feed and in the thread.
+  const reply = pg.locator('.post').first().getByRole('button', { name: /^Reply/ });
+  assert.equal(await reply.getAttribute('aria-disabled'), 'true');
+  await reply.click({ force: true });
+  await toastIs(pg, 'Replies are off because this community is closed');
+  assert.equal(await pg.locator('dialog[open]').count(), 0);
+  const href = await pg.locator('.post a.tm').first().getAttribute('href');
+  await go(pg, href.slice(2));
+  await pg.waitForSelector('.replybox .closed-bar');
+  assert.equal(await pg.locator('.replybox .composer').count(), 0);
+  await go(pg, 'communities');
+  assert.equal(await pg.locator('.rowlink').filter({ hasText: c.untrustedName }).locator('.badge.closed').count(), 1);
+  // Reopen.
+  await go(pg, 'communities/' + c.id);
+  await edit();
+  await pg.locator('dialog[open]').getByRole('switch', { name: 'Closed' }).click();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Save' }).click();
+  await toastIs(pg, 'Community reopened');
+  assert.equal(c.closed, false);
+  await pg.waitForSelector('main .composer');
+  assert.equal(await pg.locator('.chead .badge.closed').count(), 0);
+  // Delete a community of mine: confirm, then the list.
+  await go(pg, 'communities');
+  await pg.getByRole('button', { name: 'Create' }).click();
+  await pg.locator('dialog[open] .field input').fill('Scratch space');
+  await pg.locator('dialog[open] button.primary').click();
+  await pg.waitForFunction(() => document.querySelector('.chead h1')?.textContent.includes('Scratch space'));
+  const made = w.communities.find((x) => x.untrustedName === 'Scratch space');
+  await edit();
+  await pg.locator('dialog[open]').getByRole('button', { name: 'Delete' }).click();
+  await pg.locator('dialog[open][aria-label="Delete community?"]').getByRole('button', { name: 'Delete' }).click();
+  await toastIs(pg, 'Community deleted');
+  assert.equal(made.deleted, true);
+  await pg.waitForFunction(() => location.hash === '#/communities');
+  assert.equal(await pg.locator('.rowlink').filter({ hasText: 'Scratch space' }).count(), 0);
+  // Someone else's closed community: readable, no composer, no Edit.
+  const beta = w.communities.find((x) => x.closed && x.key !== w.me.key);
+  await go(pg, 'communities/' + beta.id);
+  await pg.waitForSelector('main .closed-bar');
+  assert.ok(await pg.locator('main .post').count() > 0);
+  assert.equal(await pg.locator('main .composer').count(), 0);
+  assert.equal(await pg.locator('.chead').getByRole('button', { name: 'Edit' }).count(), 0);
+  // The deleted community's feed may answer 404 (not_found) once while the view closes, as on a real node.
+  assert.deepEqual(pg.errors.filter((e) => !/status of 404/.test(e)), []);
+  await pg.context().close();
+});
