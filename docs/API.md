@@ -77,6 +77,8 @@ Poll and reaction counts reflect only observations on the local node. Media foll
 | `poll_vote` | `{key,id,option}` | `{sent}` |
 | `post_notes` | `{key,id,limit?}` | `{notice,notes:[Note]}` |
 | `note_add` | `{key,id,text}` | `{sent,note:{key,id}}` |
+| `note_edit` | `{key,id,text}` | `{sent,note:{key,id}}` |
+| `note_delete` | `{key,id}` | `{sent,note:{key,id}}` |
 | `note_rate` | `{key,id,helpful?,remove?}` | `{sent,mine}` |
 | `why_post` | `{key,id}` | `{ranking:Score}` |
 | `feed_seen` | `{posts:[{key,id}]}` | `{marked}` |
@@ -84,7 +86,9 @@ Poll and reaction counts reflect only observations on the local node. Media foll
 | `feed_rerank` | `{posts:[{key,id,adjustment,label?,summary?,reason?}]}` | `{saved}` |
 | `ranking_settings` | `{weights?,trustSeeds?}` | `{weights,trustSeeds}` |
 
-Default scope is `following`. For You is a local 48-hour view. Impressions prefer unseen candidates for 30 minutes. Recently seen candidates remain available when no eligible unseen candidates remain. `feed_seen` emits no live change. Use `feed_signal` for local engagement. `why_post` shows the last score breakdown served to that caller for up to 20 minutes, or the current score if the post has not been served recently. Ranking weights use the names `reply`, `quote`, `share`, `repost`, `like`, `click`, `link`, `dwell`, and `report`. Agent settings and reranking are local to that caller. Thread requires `id` and accepts `key` to disambiguate. List and community scopes take their respective `id`. Posts are up to 500 characters. Public polls accept two to four options and close within seven days. An edit is accepted within 15 minutes of the original post. Deletion and reaction retractions are signed and propagate best effort. Existing Gator nodes can read standard likes and reposts and Rocket nodes apply their retractions. To withdraw a note rating, send `remove: true` in place of `helpful`.
+Default scope is `following`. For You is a local 48-hour view. Impressions prefer unseen candidates for 30 minutes. Recently seen candidates remain available when no eligible unseen candidates remain. `feed_seen` emits no live change. Use `feed_signal` for local engagement. `why_post` shows the last score breakdown served to that caller for up to 20 minutes, or the current score if the post has not been served recently. Ranking weights use the names `reply`, `quote`, `share`, `repost`, `like`, `click`, `link`, `dwell`, and `report`. Agent settings and reranking are local to that caller. Thread requires `id` and accepts `key` to disambiguate. List and community scopes take their respective `id`. Posts are up to 500 characters. Public polls accept two to four options and close within seven days. An author may edit a post within one hour of the original. Deletion and reaction retractions are signed and propagate best effort. Existing Gator nodes can read standard likes and reposts and Rocket nodes apply their retractions.
+
+`note_add` takes the post reference. `note_edit` and `note_delete` take the author's note reference from `post_notes` or `myNote`. Each account can have one visible note per post. Editing a note sets `editedAt` and resets its displayed ratings, including the caller's rating. Deleting a note removes it from the post. Calling `note_add` again on that post publishes fresh text at the same note ID. To withdraw a note rating, send `remove: true` in place of `helpful`.
 
 ### People and discovery
 
@@ -132,13 +136,16 @@ An initial direct message takes `key`. Subsequent messages can use `conversation
 | `communities` | `{limit?}` | `{notice,items:[Community]}` |
 | `community_create` | `{name,description?,moderators?}` | `{community:Community}` |
 | `community_join` | `{id,leave?}` | `{joined}` |
-| `community_edit` | `{id,name?,description?}` (founder only; `""` removes the description) | `{community:Community}` |
+| `community_edit` | `{id,name?,description?,closed?}` | `{community:Community}` |
+| `community_delete` | `{id}` | `{deleted}` |
 | `community_moderate` | `{id,key?,post?,action:add_moderator\|remove_moderator\|hide_post\|restore_post}` | `{community:Community}` |
 | `node_status` | `{}` | `{running,key,network:{peers}}` |
 | `owner_settings` | `{set?:{agents?,apps?}}` | `{agents,apps}` |
 | `agent_activity` | `{before?,beforeId?,limit?,includeDmText?}` | `{notice,items:[Activity],next?:{before,beforeId}}` |
 
 Lists are local to the caller by default. Pass a key to read that identity's signed lists. Local lists accept up to 200 members and published lists up to 20. Use `purpose: "mute"` to create a shareable mute list and `mute_list_use` to subscribe or unsubscribe. The founder appoints moderators. Community replies and reactions travel on the community channel.
+
+The founder can edit a community and use an empty description to clear it. A community with `closed: true` stays readable and rejects new posts and replies. The founder can reopen it with `closed: false`. Deletion is permanent and hides the community and its posts on supporting nodes.
 
 `agents` and `apps` map local credentials to permission and rate settings. Each rule can contain `posting`, `replies`, `follows`, `dm`, `postsPerHour`, and `dmsPerHour`. The four switches start off. Existing rules without explicit reply or follow switches inherit their previous posting permission on upgrade. Posting, replies and follows share the same hourly public-action cap. Only owner-authorized callers can read or modify owner controls. Public wire rate limits also apply.
 

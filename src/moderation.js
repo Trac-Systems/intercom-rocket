@@ -29,10 +29,18 @@ export class Moderation {
         .run(from, event, message.post.key, message.post.id, message.text, ts);
       return;
     }
-    this.sql(`INSERT INTO rocket_note_ratings(key,id,author,helpful,ts,event,active,revision) VALUES(?,?,?,?,?,?,?,?)
+    if (message.kind === 'note_change') {
+      this.sql(`INSERT INTO rocket_note_changes VALUES(?,?,?,?,?,?) ON CONFLICT(key,id)
+        DO UPDATE SET text=excluded.text,ts=excluded.ts,event=excluded.event,revision=excluded.revision
+        WHERE ${newerRevision('rocket_note_changes')}`)
+        .run(from, message.id, message.text, ts, event, message.revision);
+      return;
+    }
+    this.sql(`INSERT INTO rocket_note_ratings(key,id,author,helpful,ts,event,active,revision,version) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(key,id,author) DO UPDATE SET helpful=excluded.helpful,ts=excluded.ts,event=excluded.event,
-      active=excluded.active,revision=excluded.revision WHERE ${newerRevision('rocket_note_ratings')}`)
-      .run(message.note.key, message.note.id, from, +!!message.helpful, ts, event, +(message.helpful !== null), message.revision ?? null);
+      active=excluded.active,revision=excluded.revision,version=excluded.version WHERE ${newerRevision('rocket_note_ratings')}`)
+      .run(message.note.key, message.note.id, from, +!!message.helpful, ts, event, +(message.helpful !== null),
+        message.revision ?? null, message.version ?? null);
   }
 
   ownFeedback(key, id = '') {
@@ -98,36 +106,68 @@ export class Moderation {
 
   note({ key, id, text }) {
     this.#publicPost({ key, id });
-    requireThat(!this.sql('SELECT 1 FROM rocket_post_notes WHERE key=? AND target_key=? AND target_id=?').get(this.me, key, id),
-      'conflict', 'This account already added a note for the post');
+    const previous = this.sql(`SELECT n.id,c.event,c.revision,c.text FROM rocket_post_notes n
+      LEFT JOIN rocket_note_changes c USING(key,id) WHERE n.key=? AND n.target_key=? AND n.target_id=?`).get(this.me, key, id);
+    if (previous) {
+      requireThat(previous.event && previous.text === null, 'conflict', 'This account already added a note for the post');
+      return this.#changeNote(previous.id, text, previous);
+    }
     const result = this.publicEvents.send({ kind: 'note', post: { key, id }, text });
     return { sent: true, note: { key: result.from, id: result.id } };
   }
 
+  #noteRow(key, id) {
+    return this.sql(`SELECT n.target_key,n.target_id,c.event,c.revision,c.text FROM rocket_post_notes n
+      LEFT JOIN rocket_note_changes c USING(key,id) WHERE n.key=? AND n.id=?`).get(key, id);
+  }
+
+  #changeNote(id, text, current) {
+    this.publicEvents.send({ kind: 'note_change', id, text, revision: nextRevision(this.now(), current) });
+    return { sent: true, note: { key: this.me, id } };
+  }
+
+  editNote({ key, id, text }) {
+    requireThat(key === this.me, 'forbidden', 'Only the author may change a note');
+    const note = this.#noteRow(key, id);
+    requireThat(note, 'not_found', 'Unknown note');
+    if (note.event && note.text === null) {
+      requireThat(text === null, 'not_found', 'Unknown note');
+      return { sent: true, note: { key, id } };
+    }
+    if (text !== null) this.#publicPost({ key: note.target_key, id: note.target_id });
+    return this.#changeNote(id, text, note);
+  }
+
   ownRating(key, id) {
-    return this.sql('SELECT helpful,active,ts,revision FROM rocket_note_ratings WHERE key=? AND id=? AND author=?').get(key, id, this.me);
+    return this.sql('SELECT helpful,active,ts,revision,version FROM rocket_note_ratings WHERE key=? AND id=? AND author=?')
+      .get(key, id, this.me);
   }
 
   rate({ key, id, helpful, remove = false }) {
     requireThat(remove !== (helpful !== undefined), 'invalid_argument', 'Set helpful or withdraw the rating');
-    const note = this.sql('SELECT key,target_key,target_id FROM rocket_post_notes WHERE key=? AND id=?').get(key, id);
-    requireThat(note, 'not_found', 'Unknown note');
+    const note = this.#noteRow(key, id);
+    requireThat(note && !(note.event && note.text === null), 'not_found', 'Unknown note');
     requireThat(key !== this.me, 'invalid_argument', 'Choose another account’s note');
     if (!remove) this.#publicPost({ key: note.target_key, id: note.target_id });
     const current = this.ownRating(key, id);
     const mine = remove ? null : helpful;
-    if ((current?.active ? !!current.helpful : null) !== mine) {
-      this.publicEvents.send({ kind: 'note_rate', note: { key, id }, helpful: mine,
+    const version = note.event ?? null;
+    if ((current?.active && current.version === version ? !!current.helpful : null) !== mine) {
+      this.publicEvents.send({ kind: version ? 'note_rate_version' : 'note_rate', note: { key, id }, helpful: mine,
+        ...(version && { version }),
         revision: nextRevision(this.now(), current) });
     }
     return { sent: true, mine };
   }
 
   postState({ key, id }) {
-    const note = this.sql('SELECT id FROM rocket_post_notes WHERE key=? AND target_key=? AND target_id=?')
+    const note = this.sql(`SELECT n.id FROM rocket_post_notes n LEFT JOIN rocket_note_changes c USING(key,id)
+      WHERE n.key=? AND n.target_key=? AND n.target_id=? AND (c.event IS NULL OR c.text IS NOT NULL)`)
       .get(this.me, key, id);
     const myRating = this.sql(`SELECT r.key,r.id,r.helpful FROM rocket_post_notes n JOIN rocket_note_ratings r USING(key,id)
-      WHERE n.target_key=? AND n.target_id=? AND r.author=? AND r.active=1
+      LEFT JOIN rocket_note_changes c USING(key,id)
+      WHERE n.target_key=? AND n.target_id=? AND r.author=? AND r.active=1 AND r.version IS c.event
+        AND (c.event IS NULL OR c.text IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.key)
       ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT 100`).all(key, id, this.me)
       .map(row => ({ ...row, helpful: !!row.helpful }));
@@ -136,16 +176,19 @@ export class Moderation {
 
   notes({ key, id, limit = 20 }, trust) {
     this.#publicPost({ key, id });
-    const rows = this.sql(`SELECT * FROM rocket_post_notes n WHERE target_key=? AND target_id=?
-      AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=n.key) ORDER BY ts DESC,id DESC,key DESC LIMIT ?`).all(key, id, limit);
+    const rows = this.sql(`SELECT n.*,c.ts AS edited_at,c.event AS version,coalesce(c.text,n.text) AS body
+      FROM rocket_post_notes n LEFT JOIN rocket_note_changes c USING(key,id) WHERE n.target_key=? AND n.target_id=?
+      AND (c.event IS NULL OR c.text IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=n.key)
+      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT ?`).all(key, id, limit);
     const ratings = this.sql(`SELECT r.author,r.helpful,EXISTS(SELECT 1 FROM rocket_follow_edges f
       WHERE f.author=r.author AND following=1 AND f.ts>=?) AS knownGraph,
       EXISTS(SELECT 1 FROM rocket_follow_edges f WHERE f.author=r.author AND f.target=? AND following=1 AND f.ts>=?) AS linked
-      FROM rocket_note_ratings r WHERE r.key=? AND r.id=? AND r.active=1 AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.author)
+      FROM rocket_note_ratings r WHERE r.key=? AND r.id=? AND r.version IS ? AND r.active=1
+      AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.author)
       LIMIT 256`);
     const since = this.now() - 7 * DAY;
     const notes = rows.map(row => {
-      const votes = ratings.all(since, key, since, row.key, row.id);
+      const votes = ratings.all(since, key, since, row.key, row.id, row.version);
       let helpful = 0;
       let trustedHelpful = 0;
       let helpfulWeight = 0;
@@ -163,9 +206,16 @@ export class Moderation {
       }
       const bridging = groups.size > 1 && trustedHelpful >= 3 && helpfulWeight >= 2 * totalWeight / 3;
       const mine = this.ownRating(row.key, row.id);
-      return { key: row.key, id: row.id, post: { key, id }, at: iso(row.ts), untrustedText: row.text,
-        helpful, unhelpful: votes.length - helpful, bridging, mine: mine?.active ? !!mine.helpful : null };
+      return { key: row.key, id: row.id, post: { key, id }, at: iso(row.ts), untrustedText: row.body,
+        ...(row.version && { editedAt: iso(row.edited_at) }),
+        helpful, unhelpful: votes.length - helpful, bridging,
+        mine: mine?.active && mine.version === row.version ? !!mine.helpful : null };
     });
     return { notes };
+  }
+
+  expire(now) {
+    this.sql(`DELETE FROM rocket_note_changes WHERE (key,id) IN (
+      SELECT key,id FROM rocket_note_changes WHERE ts<? ORDER BY ts LIMIT 1024)`).run(now - 30 * DAY);
   }
 }

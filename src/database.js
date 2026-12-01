@@ -284,6 +284,30 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_agent_activity_order ON rocket_agent_activity(ts DESC,sequence DESC);
     `);
   },
+}, {
+  id: 'rocket-005',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_note_changes (
+        key TEXT NOT NULL,id TEXT NOT NULL,text TEXT,ts INTEGER NOT NULL,event TEXT NOT NULL,revision INTEGER NOT NULL,
+        PRIMARY KEY(key,id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_note_changes_time ON rocket_note_changes(ts);
+      ALTER TABLE rocket_note_ratings ADD COLUMN version TEXT;
+
+      CREATE TABLE rocket_community_state (
+        id TEXT PRIMARY KEY,key TEXT NOT NULL,closed INTEGER NOT NULL,deleted INTEGER NOT NULL,
+        ts INTEGER NOT NULL,event TEXT NOT NULL,revision INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_community_state_event ON rocket_community_state(key,event);
+      CREATE TABLE rocket_community_transitions (
+        key TEXT NOT NULL,event TEXT NOT NULL,id TEXT NOT NULL,ts INTEGER NOT NULL,revision INTEGER NOT NULL,
+        closed INTEGER NOT NULL,PRIMARY KEY(key,event),
+        FOREIGN KEY(key,event) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_community_transition_time ON rocket_community_transitions(id,ts DESC,revision DESC,event DESC);
+    `);
+  },
 }];
 
 export function queries(db) {

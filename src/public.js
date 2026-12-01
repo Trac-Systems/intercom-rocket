@@ -9,9 +9,11 @@ const kinds = {
   edit: ['id', 'text', 'originalAt'], delete: ['id'], pin: ['id'], poll: ['post', 'options', 'closesAt'],
   vote: ['post', 'option'], list: ['id', 'name', 'members', 'remove', 'purpose'],
   community: ['id', 'nonce', 'name', 'description', 'moderators'],
+  community_state: ['id', 'nonce', 'closed', 'deleted', 'revision'],
   community_post: ['text', 'quote', 'parent', 'authorKind'], community_moderation: ['post', 'hidden'],
   community_reaction: ['post', 'reaction', 'active', 'revision'], follow_state: ['key', 'following', 'source'],
   feedback: ['key', 'id', 'active', 'revision'], note: ['post', 'text'], note_rate: ['note', 'helpful', 'revision'],
+  note_change: ['id', 'text', 'revision'], note_rate_version: ['note', 'helpful', 'version', 'revision'],
   unlike: ['post', 'event', 'through'],
 };
 const cap = 30 * DAY;
@@ -37,6 +39,8 @@ function valid(m, event) {
       m.remove === undefined && short(m.name, 80) && keys(m.members, 20));
     case 'community': return id(m.nonce) && m.id === communityId(event.from, m.nonce) &&
       short(m.name, 80) && (m.description === undefined || short(m.description, 160)) && keys(m.moderators, 12);
+    case 'community_state': return id(m.nonce) && m.id === communityId(event.from, m.nonce) && time(m.revision) &&
+      typeof m.closed === 'boolean' && (m.deleted === undefined || m.deleted === true && m.closed);
     case 'community_post': return isText(m.text) && (m.authorKind === undefined || authorKind(m.authorKind)) &&
       (m.quote === undefined || isRef(m.quote)) &&
       (m.parent === undefined || isRef(m.parent)) && !(m.parent && m.quote);
@@ -48,6 +52,10 @@ function valid(m, event) {
     case 'feedback': return /^[a-f0-9]{64}$/u.test(m.key) && typeof m.active === 'boolean' &&
       m.key !== event.from && (m.id === undefined || id(m.id));
     case 'note': return isRef(m.post) && isText(m.text);
+    case 'note_change': return id(m.id) && time(m.revision) && (m.text === null || isText(m.text));
+    case 'note_rate_version':
+      if (!id(m.version)) return false;
+      // Same authorship and rating bounds as the unversioned rating.
     case 'note_rate': return isRef(m.note) && m.note.key !== event.from && (typeof m.helpful === 'boolean' || m.helpful === null);
     case 'unlike': return isRef(m.post) && (m.event === null || id(m.event)) && time(m.through) && m.through <= event.ts + 300_000;
   }
@@ -56,11 +64,16 @@ function valid(m, event) {
 const newer = (table, incoming = 'excluded') =>
   '(' + incoming + '.ts,' + incoming + '.event)>(' + table + '.ts,' + table + '.event)';
 
+const closedAt = (community, ts) => `coalesce(
+  (SELECT closed FROM rocket_community_state WHERE id=${community} AND ts<=${ts} AND (ts<${ts} OR closed=0)),
+  (SELECT closed FROM rocket_community_transitions WHERE id=${community} AND ts<=${ts} AND (ts<${ts} OR closed=0)
+    ORDER BY ts DESC,revision DESC,event DESC LIMIT 1),0)`;
+
 export class PublicEvents {
   #subscriptions = Promise.resolve();
 
-  constructor({ social, sql, now, blocked, notify, changed, rowLimit, byteLimit }) {
-    Object.assign(this, { social, sql, now, blocked, notify, changed, rowLimit, byteLimit });
+  constructor({ social, sql, now, blocked, notify, changed, rowLimit, byteLimit, onCommit, log }) {
+    Object.assign(this, { social, sql, now, blocked, notify, changed, rowLimit, byteLimit, onCommit, log });
     this.me = social.publicKey;
   }
 
@@ -72,6 +85,8 @@ export class PublicEvents {
     if (onlyCommunity && !isCommunity || isCommunity && !onlyCommunity && !['edit', 'delete'].includes(m.kind)) return;
     const community = isCommunity && this.communityRow(channel.slice(COMMUNITY.length));
     if (isCommunity && (!community || !community.joined)) return;
+    if (m.kind === 'community_post' &&
+      this.sql(`SELECT ${closedAt('?1', '?2')} AS closed`).get(community.id, ts).closed) return;
     if (m.kind === 'community_moderation' && community.key !== from && !JSON.parse(community.moderators).includes(from)) return;
     if (m.kind === 'edit') {
       const originalAt = this.originalTime({ key: from, id: m.id });
@@ -139,6 +154,22 @@ export class PublicEvents {
           .run(m.id, from, m.name, m.description ?? null, JSON.stringify(m.moderators), ts, event);
         this.changed('communities');
         return;
+      case 'community_state': {
+        this.sql('INSERT INTO rocket_community_transitions VALUES(?,?,?,?,?,?)')
+          .run(from, event, m.id, ts, m.revision, +m.closed);
+        const state = this.sql(`INSERT INTO rocket_community_state VALUES(?,?,?,?,?,?,?) ON CONFLICT(id)
+          DO UPDATE SET closed=excluded.closed,deleted=excluded.deleted,ts=excluded.ts,event=excluded.event,revision=excluded.revision
+          WHERE (excluded.deleted,excluded.revision,excluded.ts,excluded.event)>
+            (rocket_community_state.deleted,rocket_community_state.revision,rocket_community_state.ts,rocket_community_state.event)`)
+          .run(m.id, from, +m.closed, +!!m.deleted, ts, event, m.revision);
+        if (m.deleted && state.changes && this.sql('UPDATE rocket_communities SET joined=0 WHERE id=? AND joined=1').run(m.id).changes) {
+          this.onCommit(() => {
+            this.#subscription(() => this.network.leave(COMMUNITY + m.id)).catch(this.log);
+          });
+        }
+        this.changed('communities', 'feed');
+        return;
+      }
       case 'community_post':
         this.sql('INSERT INTO rocket_extra_posts VALUES(?,?,?,?,?,?,?)')
           .run(from, event, channel, m.text, ts, m.parent?.key ?? null, m.parent?.id ?? null);
@@ -159,7 +190,9 @@ export class PublicEvents {
         break;
       case 'feedback':
       case 'note':
+      case 'note_change':
       case 'note_rate':
+      case 'note_rate_version':
         this.moderation.receive(envelope);
         break;
       case 'community_moderation':
@@ -246,12 +279,15 @@ export class PublicEvents {
       AND NOT EXISTS(SELECT 1 FROM rocket_tombstones t WHERE t.key=p.key AND t.id=p.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_community_moderation m WHERE m.community=substr(p.channel,7)
         AND m.key=p.key AND m.id=p.id AND m.hidden=1)
+      AND ${closedAt('substr(p.channel,7)', 'p.ts')}=0
       ORDER BY p.ts DESC,p.id DESC,p.key DESC LIMIT ?`).all(channel, before, limit).map(row => this.extra(row));
   }
 
   extraByRef({ key, id }) {
     const row = this.sql(`SELECT p.*,e.envelope FROM rocket_extra_posts p JOIN rocket_extensions e USING(key,id)
       WHERE p.key=? AND p.id=? AND EXISTS(SELECT 1 FROM rocket_communities c WHERE c.id=substr(p.channel,7) AND c.joined=1)
+      AND NOT EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.id=substr(p.channel,7) AND c.deleted=1)
+      AND ${closedAt('substr(p.channel,7)', 'p.ts')}=0
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
       AND NOT EXISTS(SELECT 1 FROM rocket_tombstones t WHERE t.key=p.key AND t.id=p.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_community_moderation m WHERE m.community=substr(p.channel,7)
@@ -322,7 +358,9 @@ export class PublicEvents {
   }
 
   publish({ text, community, quote, parent, authorKind }) {
-    requireThat(this.communityRow(community)?.joined, 'forbidden', 'Join the community before posting');
+    const row = this.communityRow(community);
+    requireThat(row?.joined, 'forbidden', 'Join the community before posting');
+    requireThat(!row.closed, 'forbidden', 'The community is closed to new posts');
     const channel = COMMUNITY + community;
     const recent = this.sql('SELECT text FROM rocket_extra_posts WHERE key=? AND channel=? AND ts>?')
       .all(this.me, channel, this.now() - this.social.limits.nearDuplicateMs);
@@ -402,17 +440,21 @@ export class PublicEvents {
     return { list: this.listView(this.localListRow(caller, id)) };
   }
 
-  communityRow(id) { return this.sql('SELECT * FROM rocket_communities WHERE id=?').get(id); }
+  communityRow(id) {
+    return this.sql(`SELECT c.*,s.closed FROM rocket_communities c LEFT JOIN rocket_community_state s USING(id)
+      WHERE c.id=? AND s.deleted IS NOT 1`).get(id);
+  }
 
   communityView(row) {
     return { id: row.id, key: row.key, untrustedName: row.name,
       ...(row.description && { untrustedDescription: row.description }),
-      moderators: JSON.parse(row.moderators), joined: !!row.joined };
+      moderators: JSON.parse(row.moderators), joined: !!row.joined, closed: !!row.closed };
   }
 
   communities({ limit = 20 }) {
-    return { items: this.sql(`SELECT * FROM rocket_communities c WHERE NOT EXISTS(
-      SELECT 1 FROM social_hidden h WHERE h.key=c.key) ORDER BY ts DESC,id DESC LIMIT ?`).all(limit)
+    return { items: this.sql(`SELECT c.*,s.closed FROM rocket_communities c LEFT JOIN rocket_community_state s USING(id)
+      WHERE s.deleted IS NOT 1 AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=c.key)
+      ORDER BY c.ts DESC,c.id DESC LIMIT ?`).all(limit)
       .map(row => this.communityView(row)) };
   }
 
@@ -451,6 +493,10 @@ export class PublicEvents {
     else {
       this.#subscriptionRoom();
       requireThat(await this.network.join(channel), 'rate_limited', 'The network did not admit the subscription');
+      if (!this.communityRow(id)) {
+        await this.network.leave(channel);
+        requireThat(false, 'not_found', 'Unknown community');
+      }
     }
     this.sql('UPDATE rocket_communities SET joined=? WHERE id=?').run(+!leave, id);
     if (!leave) this.network.requestCommunity(channel);
@@ -458,17 +504,39 @@ export class PublicEvents {
     return { joined: !leave };
   }
 
-  editCommunity({ id, name, description }) {
+  #communityMessage(row) {
+    return JSON.parse(this.sql('SELECT envelope FROM rocket_extensions WHERE key=? AND id=?')
+      .get(row.key, row.event).envelope).message;
+  }
+
+  #setCommunityState(row, closed, deleted) {
+    const { nonce } = this.#communityMessage(row);
+    const current = this.sql('SELECT ts,revision FROM rocket_community_state WHERE id=?').get(row.id);
+    this.send({ kind: 'community_state', id: row.id, nonce, closed, ...(deleted && { deleted: true }),
+      revision: nextRevision(this.now(), current) });
+  }
+
+  editCommunity({ id, name, description, closed }) {
     const row = this.communityRow(id);
     requireThat(row, 'not_found', 'Unknown community');
     requireThat(row.key === this.me, 'forbidden', 'Only the founder can edit the community');
-    requireThat(name !== undefined || description !== undefined, 'invalid_argument', 'Give a new name or description');
-    // Every Rocket release applies a newer community message from the founder over the older one (same id).
-    const { description: oldDescription, ...old } = JSON.parse(this.sql('SELECT envelope FROM rocket_extensions WHERE key=? AND id=?')
-      .get(row.key, row.event).envelope).message;
-    const text = description === undefined ? oldDescription : description.trim();
-    this.send({ ...old, name: name?.trim() || old.name, ...(text && { description: text }) });
+    requireThat(name !== undefined || description !== undefined || closed !== undefined, 'invalid_argument', 'Give a community change');
+    if (name !== undefined || description !== undefined) {
+      const { description: oldDescription, ...old } = this.#communityMessage(row);
+      const text = description === undefined ? oldDescription : description.trim();
+      this.send({ ...old, name: name?.trim() || old.name, ...(text && { description: text }) });
+    }
+    if (closed !== undefined && closed !== !!row.closed) this.#setCommunityState(row, closed);
     return { community: this.communityView(this.communityRow(id)) };
+  }
+
+  deleteCommunity({ id }) {
+    const state = this.sql('SELECT key,deleted FROM rocket_community_state WHERE id=?').get(id);
+    const row = this.communityRow(id);
+    requireThat(row || state?.deleted, 'not_found', 'Unknown community');
+    requireThat((row ?? state).key === this.me, 'forbidden', 'Only the founder can delete the community');
+    if (!state?.deleted) this.#setCommunityState(row, true, true);
+    return { deleted: true };
   }
 
   moderate({ id, key, post, action }) {
@@ -478,7 +546,7 @@ export class PublicEvents {
     if (action.endsWith('moderator')) {
       requireThat(row.key === this.me, 'forbidden', 'Only the founder can appoint moderators');
       requireThat(key && key !== this.me, 'invalid_argument', 'Choose a moderator key');
-      const old = JSON.parse(this.sql('SELECT envelope FROM rocket_extensions WHERE key=? AND id=?').get(row.key, row.event).envelope).message;
+      const old = this.#communityMessage(row);
       const updated = action === 'add_moderator' ? [...new Set([...moderators, key])] : moderators.filter(value => value !== key);
       this.send({ ...old, moderators: updated });
     } else {
@@ -496,6 +564,7 @@ export class PublicEvents {
     this.sql(`DELETE FROM rocket_extensions WHERE rowid IN (
       SELECT e.rowid FROM rocket_extensions e WHERE e.receipt_window IS NULL AND e.ts<?
       AND NOT EXISTS(SELECT 1 FROM rocket_communities c WHERE c.key=e.key AND c.event=e.id)
+      AND NOT EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.key=e.key AND c.event=e.id)
       AND NOT EXISTS(SELECT 1 FROM rocket_lists l WHERE l.key=e.key AND l.event=e.id)
       LIMIT 1024)`).run(now - cap);
   }

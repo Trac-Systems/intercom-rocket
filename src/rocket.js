@@ -55,6 +55,7 @@ class RocketService extends EventEmitter {
     const notify = value => this.notify(value);
     const { laneRows: rowLimit, laneBytes: byteLimit } = { ...LANE_LIMITS[store.profile], ...limits };
     this.publicEvents = new PublicEvents({ social, sql: this.sql, now: this.now, blocked, notify, changed: this.changed,
+      onCommit: store.onCommit, log,
       rowLimit, byteLimit });
     this.moderation = new Moderation({ sql: this.sql, me: this.me, social, publicEvents: this.publicEvents,
       now: this.now, post: ref => this.getPost(ref), changed: this.changed });
@@ -76,7 +77,8 @@ class RocketService extends EventEmitter {
         return this.sql(`SELECT e.key,e.id,e.channel,e.ts,e.envelope FROM rocket_extensions e
           WHERE e.key=? AND (e.ts,e.id)<(?,?) AND (e.ts>=?
             OR EXISTS(SELECT 1 FROM rocket_lists l WHERE l.key=e.key AND l.event=e.id)
-            OR EXISTS(SELECT 1 FROM rocket_communities c WHERE c.key=e.key AND c.event=e.id))
+            OR EXISTS(SELECT 1 FROM rocket_communities c WHERE c.key=e.key AND c.event=e.id)
+            OR EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.key=e.key AND c.event=e.id))
           ORDER BY e.ts DESC,e.id DESC LIMIT 8`)
           .all(this.me, cursor?.ts ?? Number.MAX_SAFE_INTEGER, cursor?.id ?? '', this.now() - DAY);
       },
@@ -617,6 +619,8 @@ class RocketService extends EventEmitter {
       mute_list_use: (args, caller) => moderation.listSubscriptions(this.callerId(caller), args),
       post_notes: (args, caller) => data(moderation.notes(args, this.ranking.trust(this.callerId(caller)))),
       note_add: args => moderation.note(args),
+      note_edit: args => moderation.editNote(args),
+      note_delete: args => moderation.editNote({ ...args, text: null }),
       note_rate: args => moderation.rate(args),
       search: (args, caller) => this.search(this.callerId(caller), args),
       trending: (args, caller) => this.trending(this.callerId(caller), args),
@@ -641,6 +645,7 @@ class RocketService extends EventEmitter {
       community_join: args => local.joinCommunity(args),
       community_moderate: args => local.moderate(args),
       community_edit: args => local.editCommunity(args),
+      community_delete: args => local.deleteCommunity(args),
       node_status: () => this.status(),
       owner_settings: (args, caller) => this.ownerSettings(args, caller),
       agent_activity: (args, caller) => this.agentActivity.read(args, caller),
@@ -663,6 +668,7 @@ class RocketService extends EventEmitter {
       }
       this.sql('DELETE FROM rocket_usage WHERE hour<?').run(Math.floor(now / HOUR) - 24);
       this.publicEvents.expire(now);
+      this.moderation.expire(now);
       this.direct.expire(now);
       this.agentActivity.expire(now);
       this.store.writer.exec('INSERT INTO rocket_search(rocket_search,rank) VALUES(\'merge\',16)');
