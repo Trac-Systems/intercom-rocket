@@ -75,3 +75,12 @@ test('first URL in composer text', () => {
   assert.equal(firstUrl('no link here'), null);
   assert.equal(firstUrl('javascript:alert(1) http://x.y/z.'), 'http://x.y/z');
 });
+
+test('profileOf: counts and followsYou beside the profile (the node), or inside it (older shape)', async () => {
+  const { profileOf } = await import('../lib/accounts.js');
+  assert.deepEqual(profileOf({ profile: { key: 'a' }, you: 'me', counts: { followers: 3, following: 1, observed: true }, followsYou: true }),
+    { key: 'a', counts: { followers: 3, following: 1, observed: true }, followsYou: true });
+  assert.deepEqual(profileOf({ profile: { key: 'a', counts: { followers: 1, following: 2 }, followsYou: false } }), { key: 'a', counts: { followers: 1, following: 2 }, followsYou: false });
+  assert.deepEqual(profileOf({ profile: { key: 'me' }, counts: { followers: 0, following: 4 } }), { key: 'me', counts: { followers: 0, following: 4 } });
+  assert.equal(profileOf(null), undefined);
+});
