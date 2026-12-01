@@ -84,6 +84,8 @@ export const definitions = {
     shape({ conversation: key, id }, ['conversation', 'id']), 'dm'],
   dm_group_create: ['Create a private group conversation with two to five recipients.',
     shape({ members: array(key, 5, 2), title: string(80) }, ['members']), 'dm'],
+  dm_group_update: ['Rename a group you created or change its membership.',
+    shape({ id: key, title: string(80), add: array(key, 5), remove: array(key, 5) }, ['id']), 'dm'],
   dm_request: ['Accept or decline a direct message request.', shape({ conversation: key, accept: bool }, ['conversation'])],
   dm_read: ['Mark conversation messages as read on this node.', shape({ conversation: key }, ['conversation'])],
   lists: ['Read local lists or signed lists from a public key.', shape({ key, limit })],

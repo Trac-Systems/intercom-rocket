@@ -1,5 +1,7 @@
 import sodium from 'sodium-native';
 import { randomUUID } from 'node:crypto';
+import { GROUP_MESSAGE, GROUP_REMOVED, GROUP_STATE, groupId, groupRevision, joinedAt, signGroup,
+  validGroupRoom, verifyGroup } from './direct-group.js';
 import { DAY, digest, fields, id, iso, keys, nextRevision, requireThat, revisionValid, short, time } from './shared.js';
 
 const CONVERSATION = /^[a-f0-9]{64}$/u;
@@ -13,6 +15,8 @@ const DM = 'dm';
 const EDIT = 'dm_edit';
 const DELETE = 'dm_delete';
 const ROUTE = ['kind', 'sender', 'recipient', 'conversation', 'id'];
+const packetFits = value => Buffer.byteLength(JSON.stringify(value)) <= MAX_PLAIN;
+const validText = ({ text, payload }) => (text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined);
 
 function curvePublic(hex) {
   const publicKey = Buffer.alloc(sodium.crypto_box_PUBLICKEYBYTES);
@@ -58,6 +62,8 @@ function conversationId({ members, group }) {
   return digest(JSON.stringify(['rocket-dm-v1', members, group ?? null]));
 }
 
+const roomId = room => room.creator ? groupId(room) : conversationId(room);
+
 function validShape(value, from, to) {
   if (!fields(value, ['members', 'group', 'title']) || !keys(value.members, 6) ||
     value.members.length < 2 || !value.members.includes(from) || !value.members.includes(to) ||
@@ -80,14 +86,32 @@ function validMessage(value, from, me, now) {
   if (value.kind === EDIT || value.kind === DELETE) {
     return fields(value, [...ROUTE, 'target', 'originalAt', 'at', 'revision', 'text']) && validChange(value, now);
   }
+  if (value.kind === GROUP_STATE) {
+    return fields(value, [...ROUTE, 'room']) && validGroupRoom(value.room, from, me) && groupId(value.room) === value.conversation;
+  }
+  if (value.kind === GROUP_REMOVED) {
+    return fields(value, [...ROUTE, 'group', 'revision']) && id(value.group) && groupRevision(value.revision) &&
+      groupId({ creator: from, group: value.group }) === value.conversation;
+  }
+  if (value.kind === GROUP_MESSAGE) {
+    const common = [...ROUTE, 'action', 'author', 'epoch', 'roster', 'at', 'signature', 'joined', 'text'];
+    if (!groupRevision(value.epoch) || !groupRevision(value.roster) || value.epoch > value.roster ||
+      value.joined !== undefined && (!groupRevision(value.joined) || value.joined > value.roster)) return false;
+    if (value.action === DM) {
+      return fields(value, [...common, 'payload']) && time(value.at) &&
+        value.at >= now - MAX_AGE && value.at <= now + 5 * 60_000 && validText(value);
+    }
+    return (value.action === EDIT || value.action === DELETE) &&
+      fields(value, [...common, 'target', 'originalAt', 'revision']) && validChange({ ...value, kind: value.action }, now);
+  }
   return value.kind === DM && fields(value, [...ROUTE, 'at', 'text', 'payload', 'room']) &&
-    time(value.at) && value.at <= now + 5 * 60_000 &&
-    (value.text === undefined || short(value.text, 1000)) && (value.text !== undefined || value.payload !== undefined) &&
+    time(value.at) && value.at <= now + 5 * 60_000 && validText(value) &&
     validShape(value.room, from, me) && conversationId(value.room) === value.conversation;
 }
 
 export class DirectMessages {
   #secretKey;
+  #sign;
   #publicKey;
   #acks = new Map();
   #running;
@@ -109,6 +133,7 @@ export class DirectMessages {
     this.#publicKey = curvePublic(me);
     this.#secretKey = Buffer.alloc(sodium.crypto_box_SECRETKEYBYTES);
     sodium.crypto_sign_ed25519_sk_to_curve25519(this.#secretKey, wallet.secretKey);
+    this.#sign = wallet.sign.bind(wallet);
   }
 
   start() {
@@ -136,6 +161,7 @@ export class DirectMessages {
 
   #view(row, room = this.#room(row)) {
     return { id: row.id, members: room.members, ...(room.title && { untrustedTitle: room.title }),
+      ...(room.group && { group: true, ...(room.creator && { creator: room.creator, active: !room.removed }) }),
       request: !!row.request, unread: row.unread, lastAt: iso(row.last_at) };
   }
 
@@ -147,7 +173,7 @@ export class DirectMessages {
   }
 
   #create(room, request) {
-    const conversation = conversationId(room);
+    const conversation = roomId(room);
     requireThat(!this.sql('SELECT 1 FROM rocket_dm_conversations LIMIT 1 OFFSET 999').get(),
       'rate_limited', 'Conversation storage is full');
     this.sql('INSERT INTO rocket_dm_conversations(id,members,request,last_at) VALUES(?,?,?,?)')
@@ -160,7 +186,7 @@ export class DirectMessages {
       .all(+requests);
     const conversations = rows.flatMap(row => {
       const room = this.#room(row);
-      return this.#allowed(room) ? [this.#view(row, room)] : [];
+      return this.#allowed(room) && room.members.length ? [this.#view(row, room)] : [];
     });
     return { conversations: conversations.slice(0, limit), unread: conversations.reduce((sum, row) => sum + row.unread, 0) };
   }
@@ -168,7 +194,8 @@ export class DirectMessages {
   messages({ conversation, before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
     this.#get(conversation);
     const messages = this.sql(`SELECT m.*,EXISTS(SELECT 1 FROM rocket_dm_outbox o
-      WHERE o.conversation=m.conversation AND o.id=m.id) AS queued FROM rocket_dm_messages m
+      WHERE o.conversation=m.conversation AND o.id=m.id) OR EXISTS(SELECT 1 FROM rocket_dm_dispatch d
+      WHERE d.conversation=m.conversation AND d.id=m.id AND d.kind='group_message') AS queued FROM rocket_dm_messages m
       WHERE m.conversation=? AND m.ts<? ORDER BY m.ts DESC,m.id DESC LIMIT ?`).all(conversation, before, limit);
     return { messages: messages.flatMap(row => {
       const m = opened(row.ciphertext, this.#publicKey, this.#secretKey);
@@ -185,21 +212,67 @@ export class DirectMessages {
 
   activityDetails(conversation, id, includeText) {
     const row = this.#row(conversation);
-    const recipients = row && this.#room(row)?.members.filter(member => member !== this.me);
-    const message = includeText && this.sql('SELECT ciphertext FROM rocket_dm_messages WHERE conversation=? AND id=? AND key=?')
-      .get(conversation, id, this.me);
-    const text = message && opened(message.ciphertext, this.#publicKey, this.#secretKey)?.text;
+    const message = this.#message(conversation, id);
+    const recipients = message?.audience ? this.#audience(message).map(([member]) => member) :
+      row && this.#room(row)?.members.filter(member => member !== this.me);
+    const text = includeText && message?.key === this.me && opened(message.ciphertext, this.#publicKey, this.#secretKey)?.text;
     return { ...(recipients && { recipients }), ...(typeof text === 'string' && { untrustedText: text }) };
   }
 
   group({ members, title }) {
     requireThat(keys(members, 5) && members.length >= 2 && !members.includes(this.me),
       'invalid_argument', 'A group needs two to five distinct recipients');
-    const room = shape([...members, this.me], randomUUID(), title);
+    requireThat(title === undefined || short(title, 80), 'invalid_argument', 'Invalid group title');
+    const room = { ...shape([...members, this.me], randomUUID(), title), creator: this.me, revision: 1, joined: [1, ...members.map(() => 1)] };
     requireThat(this.#allowed(room), 'forbidden', 'A group member is blocked');
-    const row = this.transaction(() => this.#create(room, false));
+    const row = this.transaction(() => {
+      const row = this.#create(room, false);
+      this.#publishRoster(row.id, room, members, []);
+      return row;
+    });
     this.changed('dm');
+    this.kick();
     return { conversation: this.#view(row, room) };
+  }
+
+  updateGroup({ id, title, add = [], remove = [] }) {
+    const row = this.#row(id);
+    const room = row && this.#room(row);
+    requireThat(room && !row.rejected, 'not_found', 'Unknown conversation');
+    requireThat(room.group, 'invalid_argument', 'Choose a group conversation');
+    requireThat(room.creator, 'conflict', 'This legacy group has no verifiable creator');
+    requireThat(room.creator === this.me, 'forbidden', 'Only the creator may update the group');
+    requireThat(title === undefined || short(title, 80), 'invalid_argument', 'Invalid group title');
+    requireThat(keys(add, 5) && keys(remove, 5) && !add.includes(this.me) && !remove.includes(this.me) &&
+      add.every(member => !remove.includes(member)), 'invalid_argument', 'Choose distinct members to add or remove');
+    const removed = remove.filter(member => room.members.includes(member));
+    const members = [...new Set([...room.members, ...add])].filter(member => !removed.includes(member)).sort();
+    requireThat(members.length <= 6, 'invalid_argument', 'A group can have at most six members');
+    const revision = room.revision + 1;
+    const updated = { ...room, members, revision, joined: members.map(member => joinedAt(room, member) ?? revision),
+      ...(title !== undefined && { title }) };
+    requireThat(this.#allowed(updated), 'forbidden', 'A group member is blocked');
+    if (members.join() === room.members.join() && updated.title === room.title) return { conversation: this.#view(row, room) };
+    this.transaction(() => {
+      this.sql('UPDATE rocket_dm_conversations SET members=? WHERE id=?').run(sealed(updated, this.me), id);
+      this.#publishRoster(id, updated, members.filter(member => member !== this.me), removed);
+    });
+    this.changed('dm');
+    this.kick();
+    return { conversation: this.#view(row, updated) };
+  }
+
+  #publishRoster(conversation, room, active, removed) {
+    const cancelState = this.sql(`DELETE FROM rocket_dm_dispatch WHERE conversation=? AND recipient=?
+      AND kind IN ('group_state','group_removed')`);
+    const cancelMessages = this.sql(`DELETE FROM rocket_dm_dispatch WHERE conversation=? AND recipient=?
+      AND kind IN ('group_message','dm_edit')`);
+    for (const recipient of [...active, ...removed]) cancelState.run(conversation, recipient);
+    for (const recipient of removed) cancelMessages.run(conversation, recipient);
+    requireThat(this.#canQueue(active.length + removed.length), 'rate_limited', 'Direct message outbox is full');
+    for (const recipient of active) this.#dispatch({ kind: GROUP_STATE, conversation, id: randomUUID(), room }, recipient);
+    for (const recipient of removed) this.#dispatch({ kind: GROUP_REMOVED, conversation, id: randomUUID(),
+      group: room.group, revision: room.revision }, recipient);
   }
 
   #canQueue(n) {
@@ -211,9 +284,9 @@ export class DirectMessages {
     return !this.sql('SELECT 1 FROM rocket_dm_messages LIMIT 1 OFFSET ?').get(MAX_MESSAGES - 1);
   }
 
-  #insertMessage({ conversation, id, author, at, ciphertext, read = false }) {
-    this.sql('INSERT INTO rocket_dm_messages(conversation,id,key,ts,ciphertext,read,sent_at) VALUES(?,?,?,?,?,?,?)')
-      .run(conversation, id, author, Math.min(at, this.now()), ciphertext, +read, at);
+  #insertMessage({ conversation, id, author, at, ciphertext, read = false, audience = null }) {
+    this.sql('INSERT INTO rocket_dm_messages(conversation,id,key,ts,ciphertext,read,sent_at,audience) VALUES(?,?,?,?,?,?,?,?)')
+      .run(conversation, id, author, Math.min(at, this.now()), ciphertext, +read, at, audience && sealed(audience, this.me));
   }
 
   #message(conversation, id) {
@@ -222,18 +295,83 @@ export class DirectMessages {
 
   #dispatch(value, recipient) {
     const now = this.now();
+    const kind = value.kind === GROUP_MESSAGE && value.action !== DM ? value.action : value.kind;
     this.sql('INSERT INTO rocket_dm_dispatch(conversation,id,recipient,ciphertext,kind,target,due,expires) VALUES(?,?,?,?,?,?,?,?)')
       .run(value.conversation, value.id, recipient, sealed({ ...value, sender: this.me, recipient }, recipient),
-        value.kind, value.target ?? null, now, now + MAX_AGE);
+        kind, value.target ?? null, now, now + MAX_AGE);
+  }
+
+  #audience(row) {
+    return row.audience ? opened(row.audience, this.#publicKey, this.#secretKey) ?? [] : [];
+  }
+
+  #groupAudience(room, author, revision) {
+    return room.members.flatMap((member, index) => member !== this.me && member !== author && room.joined[index] <= revision ?
+      [[member, room.joined[index]]] : []);
+  }
+
+  #signedGroup(room, value) {
+    const epoch = joinedAt(room, this.me);
+    requireThat(epoch, 'forbidden', 'You are no longer in this group');
+    const signed = { ...value, kind: GROUP_MESSAGE, action: value.kind, author: this.me, epoch, roster: room.revision };
+    signed.signature = signGroup(signed, this.#sign);
+    // Reserve room for the forwarding coordinator to add a recipient membership epoch.
+    requireThat(packetFits({ ...signed, sender: this.me, recipient: this.me, joined: Number.MAX_SAFE_INTEGER }),
+      'too_large', 'Direct message exceeds the encrypted payload limit');
+    return signed;
+  }
+
+  #fanOut(value, recipients) {
+    for (const [recipient, joined] of recipients) this.#dispatch({ ...value, joined }, recipient);
+  }
+
+  #sendGroup(room, body, onQueued) {
+    const conversation = groupId(room);
+    requireThat(!room.removed, 'forbidden', 'You are no longer in this group');
+    const row = this.#row(conversation);
+    requireThat(!row.request && !row.rejected, 'forbidden', 'Accept the conversation before sending');
+    const value = this.#signedGroup(room, { kind: DM, conversation, id: randomUUID(), at: this.now(), ...body });
+    const audience = this.#groupAudience(room, this.me, room.revision);
+    const creator = room.creator === this.me;
+    this.transaction(() => {
+      requireThat(this.#canQueue(creator ? audience.length : 1), 'rate_limited', 'Direct message outbox is full');
+      requireThat(this.#messageRoom(), 'rate_limited', 'Direct message storage is full');
+      this.#insertMessage({ ...value, ciphertext: sealed(body, this.me), read: true, audience });
+      this.sql('UPDATE rocket_dm_conversations SET last_at=? WHERE id=?').run(value.at, conversation);
+      // Only the creator addresses recipients. A member with a stale roster cannot encrypt to a removed peer.
+      if (creator) this.#fanOut(value, audience);
+      else this.#dispatch(value, room.creator);
+      onQueued?.({ conversation, id: value.id });
+    });
+    this.changed('dm');
+    this.kick();
+    return { conversation, id: value.id, delivery: creator && !audience.length ? 'delivered' : 'queued' };
+  }
+
+  #groupChangeAudience(room, row, kind) {
+    const audience = this.#audience(row);
+    return kind === DELETE ? audience : audience.filter(([key, joined]) => joinedAt(room, key) === joined);
+  }
+
+  #queueGroupChange(room, row, value) {
+    const signed = this.#signedGroup(room, value);
+    if (room.creator !== this.me) {
+      requireThat(this.#canQueue(1), 'rate_limited', 'Direct message outbox is full');
+      this.#dispatch(signed, room.creator);
+      return;
+    }
+    const recipients = this.#groupChangeAudience(room, row, value.kind);
+    requireThat(this.#canQueue(recipients.length), 'rate_limited', 'Direct message outbox is full');
+    this.#fanOut(signed, recipients);
   }
 
   send({ conversation, key: to, text, payload }, onQueued) {
     requireThat(Boolean(conversation) !== Boolean(to), 'invalid_argument', 'Give one conversation or recipient key');
-    requireThat((text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined),
-      'invalid_argument', 'A direct message needs text or a JSON payload');
+    requireThat(validText({ text, payload }), 'invalid_argument', 'A direct message needs text or a JSON payload');
     const room = to ? shape([to, this.me]) : this.#get(conversation).room;
     requireThat(!to || to !== this.me, 'invalid_argument', 'Choose a different recipient');
     requireThat(this.#allowed(room), 'forbidden', 'A recipient is blocked');
+    if (room.creator) return this.#sendGroup(room, { text, payload }, onQueued);
     const roomId = conversationId(room);
     const messageId = randomUUID();
     const now = this.now();
@@ -277,9 +415,14 @@ export class DirectMessages {
     const value = { kind: deleted ? DELETE : EDIT, conversation, id: randomUUID(), target, at: Math.max(at, originalAt),
       originalAt, revision: nextRevision(Math.max(at, originalAt), { revision: row.edit_revision }),
       ...(!deleted && { text }) };
-    const recipients = room.members.filter(member => member !== this.me);
     this.transaction(() => {
       if (deleted) this.#dropQueuedEdits(conversation, target);
+      if (room.creator) {
+        this.#queueGroupChange(room, row, value);
+        requireThat(this.#applyChange(value, row, this.me), 'too_large', 'Edited text and payload exceed the encrypted limit');
+        return;
+      }
+      const recipients = room.members.filter(member => member !== this.me);
       requireThat(this.#canQueue(recipients.length), 'rate_limited', 'Direct message outbox is full');
       requireThat(this.#applyChange(value, row, this.me), 'too_large', 'Edited text and payload exceed the encrypted limit');
       for (const recipient of recipients) this.#dispatch(value, recipient);
@@ -293,7 +436,7 @@ export class DirectMessages {
     this.sql("DELETE FROM rocket_dm_dispatch WHERE conversation=? AND target=? AND kind='dm_edit'").run(conversation, target);
   }
 
-  #applyChange(value, row, author) {
+  #applyChange(value, row, author, beforeWrite = () => true) {
     if (row.key !== author) return false;
     const original = opened(row.ciphertext, this.#publicKey, this.#secretKey);
     if (!original || (row.sent_at ?? original.at ?? row.ts) !== value.originalAt) return false;
@@ -301,7 +444,7 @@ export class DirectMessages {
         value.revision === row.edit_revision && value.id <= row.edit_event)) return true;
     const deleted = value.kind === DELETE;
     const body = deleted ? {} : { text: value.text, payload: original.payload };
-    if (Buffer.byteLength(JSON.stringify(body)) > MAX_PLAIN) return false;
+    if (!packetFits(body) || !beforeWrite()) return false;
     const ciphertext = sealed(body, this.me);
     this.sql(`UPDATE rocket_dm_messages SET ciphertext=?,sent_at=?,edited_at=?,edit_revision=?,edit_event=?,deleted=?
       WHERE conversation=? AND id=?`).run(ciphertext, value.originalAt, deleted ? null : value.at,
@@ -335,10 +478,95 @@ export class DirectMessages {
     const { conversation, target, sender } = value;
     const row = this.#row(conversation);
     const room = row && this.#room(row);
-    if (row ? row.rejected || !this.#allowed(room) || !room.members.includes(sender) :
+    if (row ? row.rejected || room?.creator || !this.#allowed(room) || !room.members.includes(sender) :
       conversationId(shape([sender, this.me])) !== conversation) return false;
     const original = this.#message(conversation, target);
     return original ? this.#applyChange(value, original, sender) : this.#pendingChange(value, sender, box);
+  }
+
+  #receiveRoster(value) {
+    const { conversation, sender, kind } = value;
+    const row = this.#row(conversation);
+    const previous = row && this.#room(row);
+    const revision = kind === GROUP_STATE ? value.room.revision : value.revision;
+    if (previous && (previous.creator !== sender || previous.revision >= revision)) return previous.creator === sender;
+    const room = kind === GROUP_STATE ? value.room : {
+      creator: sender, group: value.group, members: [], joined: [], ...previous, revision, removed: true,
+    };
+    if (!row) {
+      if (kind === GROUP_STATE && !this.followed(sender) && !this.#requestRoom()) return false;
+      this.#create(room, kind === GROUP_STATE && !this.followed(sender));
+    } else {
+      // An out-of-order removal can create a hidden record before the initial invitation.
+      const request = previous.members.length ? row.request : !this.followed(sender);
+      this.sql('UPDATE rocket_dm_conversations SET members=?,request=? WHERE id=?')
+        .run(sealed(room, this.me), +request, conversation);
+    }
+    return true;
+  }
+
+  #receiveGroup(value) {
+    const { conversation, author, sender, action, joined } = value;
+    const row = this.#row(conversation);
+    const room = row && this.#room(row);
+    if (!room?.creator || row.rejected) return false;
+    const coordinator = room.creator === this.me;
+    if (coordinator ? sender !== author || joined !== undefined : sender !== room.creator || joined === undefined) return false;
+    if (!verifyGroup(value) || this.blocked(author)) return false;
+    if (action !== DM) return this.#receiveGroupChange(value, room, coordinator);
+    if (!this.#allowed(room)) return false;
+    const prior = this.#message(conversation, value.id);
+    if (prior) return prior.key === author && prior.sent_at === value.at;
+    if (coordinator ? joinedAt(room, author) !== value.epoch || value.roster > room.revision :
+      room.removed || joinedAt(room, this.me) !== joined || room.revision < joined) return false;
+    // An older queued submission never gains access to members added while it was waiting.
+    const audience = coordinator ? this.#groupAudience(room, author, value.roster) : null;
+    if (!this.#canQueue(audience?.length) || !this.#canReceive(row, conversation)) return false;
+    if (audience?.length && !packetFits({ ...value, joined: Number.MAX_SAFE_INTEGER })) return false;
+    const { text, payload } = value;
+    this.#storeIncoming({ ...value, ciphertext: sealed({ text, payload }, this.me), audience });
+    if (audience?.length) this.#fanOut(value, audience);
+    return true;
+  }
+
+  #receiveGroupChange(value, room, coordinator) {
+    const { conversation, target, action, author, joined } = value;
+    const change = { ...value, kind: action };
+    const original = this.#message(conversation, target);
+    if (!coordinator) {
+      if (action === EDIT && (room.removed || joinedAt(room, this.me) !== joined)) return false;
+      if (original) return this.#applyChange(change, original, author);
+      if (room.removed || joinedAt(room, this.me) !== joined) return action === DELETE;
+      return this.#pendingChange(change, author, sealed(change, this.me));
+    }
+    // A submission that precedes its original stays in the sender's outbox. The coordinator needs the original
+    // audience before it can store the change and forward it atomically.
+    if (!original) return false;
+    const recipients = this.#groupChangeAudience(room, original, action);
+    return this.#applyChange(change, original, author, () => {
+      if (action === DELETE) this.#dropQueuedEdits(conversation, target);
+      if (!this.#canQueue(recipients.length)) return false;
+      this.#fanOut(value, recipients);
+      return true;
+    });
+  }
+
+  #requestRoom() {
+    return !this.sql('SELECT 1 FROM rocket_dm_conversations WHERE request=1 LIMIT 1 OFFSET 99').get();
+  }
+
+  #canReceive(row, conversation) {
+    return (!row?.request || !this.sql('SELECT 1 FROM rocket_dm_messages WHERE conversation=? LIMIT 1 OFFSET 19').get(conversation)) &&
+      this.#messageRoom();
+  }
+
+  #storeIncoming(value) {
+    const { conversation, id, author } = value;
+    const now = this.now();
+    this.#insertMessage(value);
+    this.#applyPending(conversation, id, author);
+    this.sql('UPDATE rocket_dm_conversations SET last_at=max(last_at,?),unread=unread+1 WHERE id=?').run(now, conversation);
+    this.notify({ id: 'dm/' + conversation + '/' + id, kind: DM, key: author, ts: now, conversation });
   }
 
   request({ conversation, accept }) {
@@ -349,6 +577,7 @@ export class DirectMessages {
         .run(+!accept, +accept, conversation);
       if (!accept) {
         this.sql('DELETE FROM rocket_dm_messages WHERE conversation=?').run(conversation);
+        this.sql('DELETE FROM rocket_dm_pending_changes WHERE conversation=?').run(conversation);
         this.sql('DELETE FROM rocket_notifications WHERE conversation=?').run(conversation);
       }
     });
@@ -390,21 +619,24 @@ export class DirectMessages {
       }
       return;
     }
+    if (value.kind === GROUP_STATE || value.kind === GROUP_REMOVED || value.kind === GROUP_MESSAGE) {
+      const accepted = value.kind === GROUP_MESSAGE ? this.#receiveGroup(value) : this.#receiveRoster(value);
+      if (accepted) {
+        this.#ack(value);
+        this.changed('dm', ...(value.kind === GROUP_MESSAGE && value.action === DM ? ['notifications'] : []));
+      }
+      return;
+    }
     if (!this.#allowed(room)) return;
     const prior = this.sql('SELECT key FROM rocket_dm_messages WHERE conversation=? AND id=?').get(conversation, messageId);
     if (prior && prior.key !== sender) return;
     if (!prior) {
       const row = this.#row(conversation);
       if (row?.rejected || (row && JSON.stringify(this.#room(row)) !== JSON.stringify(room))) return;
-      if (!row && this.sql('SELECT 1 FROM rocket_dm_conversations WHERE request=1 LIMIT 1 OFFSET 99').get()) return;
-      if (row?.request && this.sql('SELECT 1 FROM rocket_dm_messages WHERE conversation=? LIMIT 1 OFFSET 19').get(conversation)) return;
-      if (!this.#messageRoom()) return;
+      if (!row && !this.#requestRoom() || !this.#canReceive(row, conversation)) return;
       this.transaction(() => {
         if (!row) this.#create(room, !this.followed(sender));
-        this.#insertMessage({ conversation, id: messageId, author: sender, at: value.at, ciphertext: envelope.message.box });
-        this.#applyPending(conversation, messageId, sender);
-        this.sql('UPDATE rocket_dm_conversations SET last_at=max(last_at,?),unread=unread+1 WHERE id=?').run(now, conversation);
-        this.notify({ id: 'dm/' + conversation + '/' + messageId, kind: DM, key: sender, ts: now, conversation });
+        this.#storeIncoming({ ...value, author: sender, ciphertext: envelope.message.box });
       });
       this.changed('dm', 'notifications');
     }
@@ -467,6 +699,8 @@ export class DirectMessages {
       SELECT conversation,target,author FROM rocket_dm_pending_changes WHERE at<? ORDER BY at LIMIT 1024)`).run(now - MAX_AGE);
     this.sql(`DELETE FROM rocket_dm_messages WHERE rowid IN (
       SELECT m.rowid FROM rocket_dm_messages m WHERE m.read=1 AND m.ts<? AND
-      NOT EXISTS(SELECT 1 FROM rocket_dm_outbox o WHERE o.conversation=m.conversation AND o.id=m.id) LIMIT 1024)`).run(now - MAX_AGE);
+      NOT EXISTS(SELECT 1 FROM rocket_dm_outbox o WHERE o.conversation=m.conversation AND o.id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM rocket_dm_dispatch d WHERE d.conversation=m.conversation AND d.id=m.id)
+      LIMIT 1024)`).run(now - MAX_AGE);
   }
 }

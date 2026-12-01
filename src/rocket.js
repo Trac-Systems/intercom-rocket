@@ -636,6 +636,7 @@ class RocketService extends EventEmitter {
           payloadPresent: args.payload !== undefined, untrustedReason: reason }]);
       }),
       dm_group_create: args => direct.group(args),
+      dm_group_update: args => direct.updateGroup(args),
       dm_edit: args => direct.edit(args),
       dm_delete: args => direct.edit({ ...args, text: null }),
       dm_request: args => direct.request(args),

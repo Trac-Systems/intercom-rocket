@@ -124,10 +124,13 @@ Search covers local SQLite FTS5 and directory records. Keyword mutes apply to th
 | `dm_edit` | `{conversation,id,text}` | `{conversation,id,editedAt}` |
 | `dm_delete` | `{conversation,id}` | `{conversation,id,deleted}` |
 | `dm_group_create` | `{members:[key],title?}` | `{conversation:Conversation}` |
+| `dm_group_update` | `{id,title?,add?:[key],remove?:[key]}` | `{conversation:Conversation}` |
 | `dm_request` | `{conversation,accept}` | `{request}` |
 | `dm_read` | `{conversation}` | `{marked}` |
 
-An initial direct message takes `key`. Subsequent messages can use `conversation`. Send text, a JSON structured payload, or both. The signed and encrypted wire packet allows up to 2,300 bytes of plaintext including routing fields. A group accepts two to five other members. Delivery on the sender is `queued` or `delivered`. A relay forwards live connections only. Offline messages wait in the originating node's encrypted outbox. Read state is local.
+An initial direct message takes `key`. Subsequent messages can use `conversation`. Send text, a JSON structured payload, or both. The signed and encrypted wire packet allows up to 2,300 bytes of plaintext including routing fields. Delivery on the sender is `queued` or `delivered`. A relay forwards live connections only. Offline messages wait in an encrypted outbox. Read state is local.
+
+Create a group with two to five other members. Its creator can rename it and add or remove members while keeping the same conversation ID. The creator remains a member and the group can have up to six members total. An added member starts with an empty history. A removed member retains previous messages and sees `active: false`. Use the conversation's `creator` key to identify who can manage it. The creator's node coordinates delivery, and other senders see `delivered` when that node acknowledges their message. Editable groups require supporting Rocket nodes. Older groups keep their existing IDs and message format.
 
 The sender can edit a DM's text within 15 minutes. The structured payload is preserved and `dm_messages` includes `editedAt`. The sender can delete a retained DM at any age. Supporting recipients keep the original message ID and position with `deleted: true` and no text or payload. Changes are encrypted and queued for delivery. Older clients keep displaying the original DM.
 

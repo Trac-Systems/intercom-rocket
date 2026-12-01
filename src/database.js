@@ -334,6 +334,15 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_dm_pending_author ON rocket_dm_pending_changes(author);
     `);
   },
+}, {
+  id: 'rocket-007',
+  up(db) {
+    db.exec(`
+      ALTER TABLE rocket_dm_messages ADD COLUMN audience TEXT;
+      CREATE INDEX rocket_dm_dispatch_recipient ON rocket_dm_dispatch(conversation,recipient,kind);
+      CREATE INDEX rocket_dm_requests ON rocket_dm_conversations(id) WHERE request=1;
+    `);
+  },
 }];
 
 export function queries(db) {
