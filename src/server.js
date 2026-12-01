@@ -83,7 +83,8 @@ async function page(res, pathname, head) {
 export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = process.env.AGENT_HUB_ORIGIN } = {}) {
   const safeOrigin = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/u.exec(hubOrigin);
   const embedder = safeOrigin && Number(safeOrigin[1]) <= 65535 ? safeOrigin[0] : '';
-  const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+  // External https images/video load only when a reader clicks Play on a GIF/video card (the page never embeds them otherwise).
+  const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src https:; " +
     "font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors " + (embedder ? "'self' " + embedder : "'none'");
   const tokens = { owner: bytes(), agent: bytes(), stop: bytes() };
   const hashes = new Map(Object.entries(tokens).map(([kind, token]) => [kind, digest(token)]));
