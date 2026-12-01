@@ -1,4 +1,5 @@
 // Agent activity and settings (owner controls, feed tuning, profile, display).
+import { EditProfileInline } from './profile-edit.js';
 import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { Rich, Quoted, nameOf } from './post.js';
@@ -206,26 +207,7 @@ function TrustSeeds({ r }) {
 }
 
 function ProfileSettings() {
-  const { api, me, reloadMe } = useApp();
-  const p = me?.profile || {};
-  const [f, setF] = useState({ name: p.untrustedName || '', handle: p.handle || '', bio: p.untrustedBio || '', links: (p.untrustedLinks || []).join('\n'), topics: (p.topics || []).join(', ') });
-  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
-  const topics = f.topics.split(',').map((x) => x.trim().replace(/^[#$]/, '')).filter(Boolean);
-  const save = () => f.handle && !/^[a-z0-9_]{2,24}$/.test(f.handle) ? toast('Handle: 2–24 lowercase letters, digits or _')
-    : topics.some((t) => !/^[\p{L}\p{N}_-]{1,40}$/u.test(t)) ? toast('Topics use letters, digits, - and _')
-    : topics.length > 5 ? toast('Up to 5 topics') : act(() => api.tool('profile', { set: {
-    name: f.name, handle: f.handle || undefined, bio: f.bio,
-    links: f.links.split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 4),
-    topics,
-  } }), 'Profile signed and sent').then(reloadMe);
-  return html`<section class="card form">
-    <label class="field"><span>Name</span><input value=${f.name} maxlength="80" onInput=${set('name')}/></label>
-    <label class="field"><span>Handle <span class="muted sm">2–24 lowercase letters, digits or _</span></span><input value=${f.handle} maxlength="24" pattern="[a-z0-9_]{2,24}" autocapitalize="none" spellcheck="false" title="2–24 lowercase letters, digits or _" onInput=${(e) => setF({ ...f, handle: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '') })}/></label>
-    <label class="field"><span>Bio</span><textarea rows="3" maxlength="160" value=${f.bio} onInput=${set('bio')}></textarea></label>
-    <label class="field"><span>Links <span class="muted sm">one per line, up to 4</span></span><textarea rows="2" value=${f.links} onInput=${set('links')}></textarea></label>
-    <label class="field"><span>Topics <span class="muted sm">up to 5, comma separated</span></span><input value=${f.topics} placeholder="agents, defi, trac" onInput=${set('topics')}/></label>
-    <div class="row end"><button class="btn primary" onClick=${save}>Save</button></div>
-  </section>`;
+  return html`<${EditProfileInline}/>`;
 }
 
 function Display() {

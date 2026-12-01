@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Fixture server for the Rocket page: serves page/ and a fake /api/v1 shaped like docs/API.md.
-// Dev and tests only. Usage: node dev/server.mjs [--port 59950] [--live]
+// Dev and tests only. Usage: node dev/server.mjs [--port 59950] [--live] [--banner]  (--banner: node with banner support)
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createWorld } from './fixtures.mjs';
+import { sha256 } from './avatars.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
@@ -16,9 +17,37 @@ const SERVED = new Set(['.html', '.js', '.css', '.svg', '.png', '.webp', '.jpeg'
 
 const E = (status, code, message) => Object.assign(new Error(message), { status, code });
 
+/** PNG, WebP (VP8/VP8L/VP8X) or JPEG: type and size from the header. */
+export function imageInfo(b) {
+  if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) return { type: 'image/png', w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+  if (b.length > 30 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') {
+    const c = b.toString('ascii', 12, 16);
+    if (c === 'VP8 ') return { type: 'image/webp', w: b.readUInt16LE(26) & 0x3fff, h: b.readUInt16LE(28) & 0x3fff };
+    if (c === 'VP8L') { const v = b.readUInt32LE(21); return { type: 'image/webp', w: (v & 0x3fff) + 1, h: ((v >> 14) & 0x3fff) + 1 }; }
+    if (c === 'VP8X') return { type: 'image/webp', w: b.readUIntLE(24, 3) + 1, h: b.readUIntLE(27, 3) + 1 };
+  }
+  if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+    for (let i = 2; i + 9 < b.length;) {
+      if (b[i] !== 0xff) return null;
+      const m = b[i + 1], len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { type: 'image/jpeg', w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
 /** Fixture tool handlers over a world; `change(...areas)` is called after mutations. */
 export function makeTools(w, change) {
   /* ---------- helpers ---------- */
+  function storeImage(map, b64, room, dims, what) {
+    const bytes = Buffer.from(b64, 'base64');
+    if (bytes.toString('base64') !== b64) throw E(400, 'invalid_argument', what + ': not canonical base64');
+    const info = imageInfo(bytes);
+    if (!info || bytes.length > room || (dims && (info.w !== dims[0] || info.h !== dims[1]))) throw E(400, 'invalid_argument', what + ': wrong type, size or dimensions');
+    if (what === 'avatar' && w.avatarRoom != null && bytes.length > w.avatarRoom) throw E(400, 'invalid_argument', 'The avatar does not fit into the signed card; use a smaller image');
+    const h = sha256(bytes); map.set(h, bytes); return h;
+  }
   const ms = (x) => Date.parse(x);
   const lim = (a) => Math.max(1, Math.min(100, a.limit || 20));
   const page = (rows, a, at = (x) => x.at) => rows.filter((x) => !a.before || ms(at(x)) < a.before).slice(0, lim(a));
@@ -164,6 +193,12 @@ export function makeTools(w, change) {
         if (s.handle) w.me.handle = s.handle;
         if (s.links) w.me.untrustedLinks = s.links;
         if (s.topics) w.me.topics = s.topics;
+        // Same rules as packages/social/src/avatar.js (96×96 PNG/WebP ≤ 6 KB); the banner only once the node has it.
+        if (s.avatar !== undefined) w.me.avatar = s.avatar === '' ? undefined : storeImage(w.avatars, s.avatar, 6144, [96, 96], 'avatar');
+        if (s.banner !== undefined) {
+          if (!w.bannerSupport) throw E(400, 'invalid_argument', 'arguments.set has an unknown field banner');
+          w.me.banner = s.banner === '' ? undefined : storeImage(w.banners, s.banner, w.bannerSupport.room, null, 'banner');
+        }
         change('profiles');
         return { sent: true, card: prof(w.me.key), topics: w.me.topics };
       }
@@ -362,19 +397,27 @@ export function makeTools(w, change) {
   return T;
 }
 
-export function startServer({ port = 59950, live = false, now } = {}) {
+export function startServer({ port = 59950, live = false, now, banner = false } = {}) {
   const w = createWorld({ now });
   const tickets = new Set(), sessions = new Set(), streams = new Set();
   let revision = 1;
   const change = (...areas) => { revision++; for (const s of streams) s.write(`id: ${revision}\nevent: change\ndata: ${JSON.stringify({ areas, revision })}\n\n`); };
   const newTicket = () => { const t = randomBytes(16).toString('hex'); tickets.add(t); return t; };
 
+  w.banners = new Map();
+  // Banner support is off like on Rocket 0.1.7; `--banner` or `world.bannerSupport = {room}` turns on the B1 shape.
+  w.bannerSupport = banner ? { room: 64 * 1024 } : null;
   const T = makeTools(w, change);
+  // Only `profile` carries a real schema here (the page reads `set.banner` from it); others accept any object.
+  const schemaOf = (name) => name !== 'profile' ? { type: 'object' } : { type: 'object', properties: { key: { type: 'string' }, handle: { type: 'string' }, set: { type: 'object', properties: {
+    handle: { type: 'string' }, name: { type: 'string' }, bio: { type: 'string' }, links: { type: 'array' }, topics: { type: 'array' },
+    avatar: { type: 'string', maxLength: 8192 },
+    ...(w.bannerSupport && { banner: { type: 'string', maxLength: Math.ceil(w.bannerSupport.room / 3) * 4 } }) } } } };
 
   /* ---------- http ---------- */
   const json = (res, status, body, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(body)); };
   const cookie = (req) => /(?:^|;\s*)rocket_session=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
-  const body = (req) => new Promise((ok, bad) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 256e3) bad(E(413, 'too_large', 'Body too large')); }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { bad(E(400, 'invalid_argument', 'Invalid JSON')); } }); });
+  const body = (req) => new Promise((ok, bad) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 32 * 1024) bad(E(413, 'too_large', 'Request body is too large')); }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { bad(E(400, 'invalid_argument', 'Invalid JSON')); } }); });
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -400,9 +443,11 @@ export function startServer({ port = 59950, live = false, now } = {}) {
         if (!sessions.has(cookie(req))) throw E(401, 'unauthorized', 'Not signed in');
         if (p === '/api/v1/session/end') { sessions.delete(cookie(req)); return json(res, 200, { ok: true, data: {} }, { 'set-cookie': 'rocket_session=; Max-Age=0; Path=/' }); }
         const av = /^\/api\/v1\/avatars\/([0-9a-f]{64})$/.exec(p);
-        if (av) { const png = w.avatars.get(av[1]); if (!png) throw E(404, 'not_found', 'No avatar'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(png); }
+        if (av) { const png = w.avatars.get(av[1]); if (!png) throw E(404, 'not_found', 'No avatar'); res.writeHead(200, { 'content-type': imageInfo(png)?.type || 'image/png', 'cache-control': 'max-age=86400, immutable' }); return res.end(png); }
+        const bn = w.bannerSupport && /^\/api\/v1\/banners\/([0-9a-f]{64})$/.exec(p);
+        if (bn) { const img = w.banners.get(bn[1]); if (!img) throw E(404, 'not_found', 'No banner'); res.writeHead(200, { 'content-type': imageInfo(img)?.type || 'image/webp', 'cache-control': 'max-age=86400, immutable' }); return res.end(img); }
         if (p === '/api/v1/status') return json(res, 200, { ok: true, data: T.node_status() });
-        if (p === '/api/v1/tools' && req.method === 'GET') return json(res, 200, { ok: true, data: { tools: Object.keys(T).map((name) => ({ name, description: '', inputSchema: { type: 'object' } })) } });
+        if (p === '/api/v1/tools' && req.method === 'GET') return json(res, 200, { ok: true, data: { tools: Object.keys(T).map((name) => ({ name, description: '', inputSchema: schemaOf(name) })) } });
         if (p === '/api/v1/events') {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
           // Like src/server.js: every connection starts with a reset carrying the current revision.
@@ -442,6 +487,6 @@ export function startServer({ port = 59950, live = false, now } = {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
-  const s = await startServer({ port: +arg('--port', 59950), live: process.argv.includes('--live') });
+  const s = await startServer({ port: +arg('--port', 59950), live: process.argv.includes('--live'), banner: process.argv.includes('--banner') });
   console.log(`Rocket fixture: http://127.0.0.1:${s.port}/#ticket=${s.newTicket()}`);
 }

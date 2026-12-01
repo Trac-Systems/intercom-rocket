@@ -231,20 +231,20 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
 }
 
 /* ---------- modal dialog (native <dialog>: focus trap + Esc) ---------- */
-export function Modal({ title, onClose, children, cls = '' }) {
+export function Modal({ title, onClose, children, cls = '', icon = 'x', action }) {
   const d = useRef(null);
   useEffect(() => {
     const el = d.current;
     const prev = /** @type {HTMLElement} */ (document.activeElement);
     el.showModal();
     // Child effects ran before showModal moved focus; put it on the main field again.
-    /** @type {HTMLElement|null} */ (el.querySelector('.m-body textarea, .m-body input'))?.focus();
+    /** @type {HTMLElement|null} */ (el.querySelector('.m-body textarea, .m-body input:not([type=file])'))?.focus();
     return () => { if (el.open) el.close(); prev?.focus?.(); };
   }, []);
   return html`<dialog class=${'modal ' + cls} ref=${d} aria-label=${title}
     onCancel=${(e) => { e.preventDefault(); onClose(); }}
     onClick=${(e) => { if (e.target === d.current) onClose(); }}>
-    <div class="m-head"><button class="iconbtn" aria-label="Close" onClick=${onClose}><${Icon} n="x"/></button><h2>${title}</h2></div>
+    <div class="m-head"><button class="iconbtn" aria-label=${icon === 'back' ? 'Back' : 'Close'} onClick=${onClose}><${Icon} n=${icon}/></button><h2>${title}</h2>${action && html`<span class="grow"></span>${action}`}</div>
     <div class="m-body">${children}</div>
   </dialog>`;
 }

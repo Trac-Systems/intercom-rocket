@@ -648,3 +648,74 @@ test('the nav collapses and expands by hand at every desktop width and remembers
   assert.equal(await phone.locator('.navtog').isVisible(), false);
   await phone.context().close();
 });
+
+/** A busy test picture (noise) as PNG bytes, made in the page so no file is needed. */
+const noisePng = (pg, w = 640, h = 480) => pg.evaluate(([w, h]) => {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); const d = g.createImageData(w, h);
+  for (let i = 0; i < d.data.length; i++) d.data[i] = (i % 4 === 3) ? 255 : (Math.random() * 255) | 0;
+  g.putImageData(d, 0, 0); return c.toDataURL('image/png').split(',')[1];
+}, [w, h]).then((b) => Buffer.from(b, 'base64'));
+
+test('Edit profile: crop a picture, save it under the card limit; no banner control without node support', async () => {
+  const w = env.server.world;
+  const before = w.me.avatar;
+  w.bannerSupport = null; w.avatarRoom = 4000;
+  const pg = await page({ route: 'me' });
+  await pg.getByRole('button', { name: 'Edit profile' }).click();
+  await pg.waitForSelector('dialog[open] .pe-av');
+  assert.equal(await pg.getByRole('button', { name: 'Add banner photo' }).count(), 0);
+  await pg.locator('dialog[open] .pe-av input[type=file]').setInputFiles({ name: 'p.png', mimeType: 'image/png', buffer: await noisePng(pg) });
+  await pg.waitForSelector('dialog[open] .crop canvas');
+  await pg.getByLabel('Zoom', { exact: true }).fill('2');
+  await pg.locator('dialog[open] .crop canvas').press('ArrowRight');
+  await pg.getByRole('button', { name: 'Apply' }).click();
+  await pg.waitForSelector('dialog[open] .pe-av img');
+  assert.match(await pg.textContent('.pe-note'), /New picture: (WebP|PNG), [\d.]+ KB/);
+  await pg.getByRole('button', { name: 'Save' }).click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  // The first encoding (≤ 6 KB) did not fit this card (4,000 bytes left): the page shrank it and sent again.
+  assert.notEqual(w.me.avatar, before);
+  const img = w.avatars.get(w.me.avatar);
+  assert.ok(img.length <= 4000, `avatar ${img.length} bytes`);
+  await settle(pg);
+  assert.ok(await pg.locator(`.prof-top img.av[src$="${w.me.avatar}"]`).count());
+  // Remove it again.
+  await pg.getByRole('button', { name: 'Edit profile' }).click();
+  await pg.getByRole('button', { name: 'Remove profile photo' }).click();
+  await pg.getByRole('button', { name: 'Save' }).click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  assert.equal(w.me.avatar, undefined);
+  // Only the refused first tries (400 "does not fit") are logged.
+  assert.deepEqual(pg.errors.filter((e) => !/status of 400/.test(e)), []);
+  w.avatarRoom = null;
+  await pg.context().close();
+});
+
+test('Edit profile: banner appears once the node lists set.banner, crops 3:1 and saves; Settings shows the same editor', async () => {
+  const w = env.server.world;
+  w.bannerSupport = { room: 64 * 1024 };
+  try {
+    const pg = await page({ route: 'me' });
+    await pg.getByRole('button', { name: 'Edit profile' }).click();
+    await pg.locator('dialog[open] .pe-banner input[type=file]').setInputFiles({ name: 'b.png', mimeType: 'image/png', buffer: await pg.screenshot() });
+    await pg.waitForSelector('dialog[open] .crop canvas');
+    const r = await pg.locator('dialog[open] .crop canvas').evaluate((c) => c.width / c.height);
+    assert.equal(r, 3);
+    await pg.getByRole('button', { name: 'Apply' }).click();
+    await pg.getByRole('button', { name: 'Save' }).click();
+    await pg.waitForSelector('dialog[open]', { state: 'detached' });
+    const b = w.banners.get(w.me.banner);
+    assert.ok(b && b.length <= 16896, `banner ${b?.length} bytes`);
+    await settle(pg);
+    assert.ok(await pg.locator(`.banner img[src$="${w.me.banner}"]`).count());
+    await go(pg, 'settings/profile');
+    await pg.waitForSelector('.pe-inline .pe-banner');
+    await pg.getByRole('button', { name: 'Remove banner photo' }).click();
+    await pg.getByRole('button', { name: 'Save' }).click();
+    await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent.includes('signed'));
+    assert.equal(w.me.banner, undefined);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  } finally { w.bannerSupport = null; }
+});

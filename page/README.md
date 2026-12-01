@@ -57,6 +57,13 @@ emits the same shapes and behaviour.
 - Agent activity reads `agent_activity` and pages with `{before, beforeId}` from the last row; message text only with
   the Messages filter's switch (`includeDmText`).
 - Owner rules: `posting`, `replies`, `follows`, `dm` for every agent and app; `postsPerHour` is the shared public-action cap.
+- Edit profile (profile page and Settings → Profile, `views/profile-edit.js`): the picture is cropped and encoded in the
+  browser to a 96×96 WebP (PNG without a WebP encoder) of at most 6 KB and sent as `profile set.avatar`; when the node
+  answers "does not fit" (the rest of the card leaves less room) the page re-encodes smaller and sends again.
+- Banner (`lib/banner.js`): shown and editable only when `GET /tools` lists `set.banner` on `profile`. Cropped 3:1,
+  1500×500 (else 1200×400, 900×300) WebP/JPEG under the schema's size and what fits next to a picture in the 32 KiB
+  request body (`BODY_ROOM`). Shown from `profile.banner` (hash) via `api/v1/banners/<hash>`. `npm run dev -- --banner`
+  turns it on in the fixture.
 - Profile topics: up to 5, `[\p{L}\p{N}_-]{1,40}`. Names up to 80 characters.
 - Handles follow `^[a-z0-9_]{2,24}$`; conversation and community ids are 64-hex keys.
 - Opening a post sends `feed_signal click`, leaving after 2 s or more sends `dwell`.

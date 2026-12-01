@@ -2,6 +2,7 @@
 import { html, useApp, useState, useEffect, useRef, usePaged, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
+import { EditProfileModal } from './profile-edit.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
@@ -122,11 +123,11 @@ export function Profile({ id }) {
   const flip = (op, on, field, msg) => act(() => api.tool(op, on ? { key: p.key } : { key: p.key, [field]: true }), msg);
   return html`<${Head} title=${nameOf(p)} back/>
     <section class="prof">
-      <div class="banner" aria-hidden="true"></div>
+      <${Banner} p=${p}/>
       <div class="prof-top">
         <${Avatar} p=${p} size=${88}/>
         <div class="row gap">
-          ${mine ? html`<a class="btn ghost" href="#/settings">Edit profile</a>` : html`
+          ${mine ? html`<button class="btn ghost" onClick=${() => setAsk('edit')}>Edit profile</button>` : html`
             <a class="iconbtn bordered" href=${'#/messages/new/' + p.key} aria-label="Message" data-tip="Message"><${Icon} n="mail"/></a>
             <${Pop} label="More" cls="iconbtn bordered" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
               <button role="menuitem" onClick=${() => { close(false); flip('mute', !p.muted, 'unmute', p.muted ? 'Unmuted' : 'Muted'); }}><${Icon} n="mute"/>${p.muted ? 'Unmute' : 'Mute'}</button>
@@ -158,10 +159,19 @@ export function Profile({ id }) {
       ${p.pinned && html`<${Pinned} r=${p.pinned}/>`}
       <${Feed} args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
       : html`<${ListsOf} keyHex=${p.key}/>`}
+    ${ask === 'edit' && html`<${EditProfileModal} onClose=${() => setAsk(null)}/>`}
     ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
       onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}
     ${ask === 'report' && html`<${Confirm} title=${'Report ' + at(p.handle, p.key) + '?'} body="Signed and shared as a mute signal. People who trust you see less of this account." action="Report" danger
       onYes=${() => act(() => api.tool('peer_feedback', { key: p.key }), 'Reported').then(fb.reload)} onClose=${() => setAsk(null)}/>`}`;
+}
+
+/** Banner image by hash when the node serves one (lib/banner.js); the gradient otherwise or if it fails to load. */
+function Banner({ p }) {
+  const { api } = useApp();
+  const url = api.bannerUrl?.(p.banner);
+  const [bad, setBad] = useState(false);
+  return html`<div class="banner" aria-hidden="true">${url && !bad && html`<img src=${url} alt="" onError=${() => setBad(true)}/>`}</div>`;
 }
 
 function Pinned({ r }) {

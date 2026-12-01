@@ -80,6 +80,10 @@ export function createApi(opts = {}) {
   }
 
   const avatarUrl = (hash) => (hash && /^[0-9a-f]{64}$/.test(hash) ? base + '/avatars/' + hash : null);
+  /** Profile banner by hash (served once the node has banner support, see lib/banner.js). */
+  const bannerUrl = (hash) => (hash && /^[0-9a-f]{64}$/.test(hash) ? base + '/banners/' + hash : null);
+  /** Tool names and argument schemas (GET /tools). */
+  const tools = () => http('GET', '/tools');
 
-  return { session, endSession, status, tool, events, avatarUrl };
+  return { session, endSession, status, tool, tools, events, avatarUrl, bannerUrl };
 }
