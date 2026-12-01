@@ -64,10 +64,14 @@ function valid(m, event) {
 const newer = (table, incoming = 'excluded') =>
   '(' + incoming + '.ts,' + incoming + '.event)>(' + table + '.ts,' + table + '.event)';
 
-const closedAt = (community, ts) => `coalesce(
-  (SELECT closed FROM rocket_community_state WHERE id=${community} AND ts<=${ts} AND (ts<${ts} OR closed=0)),
-  (SELECT closed FROM rocket_community_transitions WHERE id=${community} AND ts<=${ts} AND (ts<${ts} OR closed=0)
-    ORDER BY ts DESC,revision DESC,event DESC LIMIT 1),0)`;
+function closedAt(community, ts, includeClosingTick = false) {
+  // Keep history already visible in the closing millisecond. New arrivals in that tick follow the closure.
+  const bound = `ts<=${ts}` + (includeClosingTick ? '' : ` AND (ts<${ts} OR closed=0)`);
+  return `coalesce(
+    (SELECT closed FROM rocket_community_state WHERE id=${community} AND ${bound}),
+    (SELECT closed FROM rocket_community_transitions WHERE id=${community} AND ${bound}
+      ORDER BY ts DESC,revision DESC,event DESC LIMIT 1),0)`;
+}
 
 export class PublicEvents {
   #subscriptions = Promise.resolve();
@@ -86,7 +90,7 @@ export class PublicEvents {
     const community = isCommunity && this.communityRow(channel.slice(COMMUNITY.length));
     if (isCommunity && (!community || !community.joined)) return;
     if (m.kind === 'community_post' &&
-      this.sql(`SELECT ${closedAt('?1', '?2')} AS closed`).get(community.id, ts).closed) return;
+      this.sql(`SELECT ${closedAt('?1', '?2', true)} AS closed`).get(community.id, ts).closed) return;
     if (m.kind === 'community_moderation' && community.key !== from && !JSON.parse(community.moderators).includes(from)) return;
     if (m.kind === 'edit') {
       const originalAt = this.originalTime({ key: from, id: m.id });
