@@ -175,7 +175,7 @@ test('signed categorized lists apply only by explicit list and category, support
   const unaffected = (await tool(b, 'feed_post', { text: 'The park opens on Friday' })).post;
   for (const post of [listed, hidden, phrase, unaffected]) await knowsPost(reader, post);
   if (legacy) await knowsPost(legacy, listed);
-  const draft = { category: 'spam-scams', name: 'Local sample filters', accounts: [a.publicKey], posts: [hidden], keywords: ['PROMOTIONAL NEWSLETTER'] };
+  const draft = { category: 'spam-scams', name: 'x'.repeat(53), accounts: [a.publicKey], posts: [hidden], keywords: ['PROMOTIONAL NEWSLETTER'] };
   await fail(publisher, 'filter_list_publish', draft, 'forbidden', AGENT);
   const { list } = await tool(publisher, 'filter_list_publish', draft);
   const message = publisher.store.reader.prepare(`SELECT json_extract(e.envelope,'$.message') AS message FROM rocket_lists l
@@ -183,7 +183,7 @@ test('signed categorized lists apply only by explicit list and category, support
   assert.deepEqual(Object.keys(JSON.parse(message)).sort(), ['id', 'kind', 'members', 'name', 'purpose', 't', 'v']);
   assert.deepEqual(JSON.parse(message).members, [a.publicKey]);
   assert.equal(JSON.parse(message).purpose, 'mute');
-  assert.ok(JSON.parse(message).name.length <= 80);
+  assert.equal(JSON.parse(message).name.length, 80);
   const published = async node => (await tool(node, 'lists', { key: publisher.publicKey })).items.find(row => row.id === list.id);
   assert.deepEqual(await until(async () => {
     const row = await published(reader);
@@ -242,6 +242,7 @@ test('publishing a category uses only active verdicts from public posts and enfo
   });
   await tool(owner, 'filter_verdicts', { verdicts: items.map(row => verdict(row, row.source === 'post' ? 'hide_post' : 'mute_account')) }, AGENT);
   await fail(owner, 'filter_list_publish', { name: 'Another category', category: 'politics', fromVerdicts: true }, 'invalid_argument');
+  await fail(owner, 'filter_list_publish', { name: 'x'.repeat(54), category: 'spam-scams', accounts: [a.publicKey] }, 'invalid_argument');
   await fail(owner, 'filter_list_publish', { name: 'Too many accounts', category: 'spam-scams', accounts: Array(21).fill(b.publicKey) }, 'invalid_argument');
   const { list, truncated } = await tool(owner, 'filter_list_publish', { category: 'spam-scams', name: 'Public decisions', fromVerdicts: true });
   assert.equal(truncated, false);
