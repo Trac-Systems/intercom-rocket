@@ -86,6 +86,8 @@ export const definitions = {
   communities: ['Read known communities and local subscriptions.', shape({ limit })],
   community_create: ['Publish a user-owned community and join it.',
     shape({ name: string(80), description: string(160), moderators: array(key, 12) }, ['name']), 'posting'],
+  community_edit: ['Change the name or description of a community you founded. An empty description removes it.',
+    shape({ id: key, name: string(80), description: string(160, 0) }, ['id']), 'posting'],
   community_join: ['Join or leave a community locally.', shape({ id: key, leave: bool }, ['id'])],
   community_moderate: ['Appoint moderators or change the visibility of a community post.', shape({
     id: key, key, post: ref, action: oneOf('add_moderator', 'remove_moderator', 'hide_post', 'restore_post'),

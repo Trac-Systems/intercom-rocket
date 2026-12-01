@@ -215,6 +215,7 @@ export function makeTools(w, change) {
     },
     communities(a) { return { notice: '', items: w.communities.slice(0, lim(a)) }; },
     community_create(a) { const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true }; w.communities.push(c); change('communities'); return { community: c }; },
+    community_edit(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.name) c.untrustedName = a.name; if (a.description !== undefined) c.untrustedDescription = a.description || undefined; change('communities'); return { community: c }; },
     community_join(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
     community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
     node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },

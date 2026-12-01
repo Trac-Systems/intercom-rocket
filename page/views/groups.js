@@ -122,16 +122,22 @@ function CommunityRow({ c }) {
     <button class=${'btn sm ' + (c.joined ? 'ghost' : 'light')} onClick=${(e) => { e.preventDefault(); act(() => api.tool('community_join', c.joined ? { id: c.id, leave: true } : { id: c.id }), c.joined ? 'Left' : 'Joined'); }}>${c.joined ? 'Joined' : 'Join'}</button></a>`;
 }
 
-function CommunityCreate({ onClose }) {
+// The network accepts names up to 80 and descriptions up to 160 characters.
+function CommunityCreate({ onClose, community }) {
   const { api } = useApp();
-  const [name, setName] = useState(''), [desc, setDesc] = useState('');
-  return html`<${Modal} title="Create community" onClose=${onClose} cls="small">
-    <label class="field"><span>Name</span><input value=${name} maxlength="40" onInput=${(e) => setName(e.target.value)}/></label>
-    <label class="field"><span>Description</span><textarea rows="3" maxlength="200" value=${desc} onInput=${(e) => setDesc(e.target.value)}></textarea></label>
+  const [name, setName] = useState(community?.untrustedName ?? ''), [desc, setDesc] = useState(community?.untrustedDescription ?? '');
+  return html`<${Modal} title=${community ? 'Edit community' : 'Create community'} onClose=${onClose} cls="small">
+    <label class="field"><span>Name</span><input value=${name} maxlength="80" onInput=${(e) => setName(e.target.value)}/></label>
+    <label class="field"><span>Description</span><textarea rows="3" maxlength="160" value=${desc} onInput=${(e) => setDesc(e.target.value)}></textarea></label>
     <div class="row end"><button class="btn primary" disabled=${!name.trim()} onClick=${async () => {
+      if (community) {
+        const r = await act(() => api.tool('community_edit', { id: community.id, name: name.trim(), description: desc.trim() }), 'Community updated');
+        if (r) onClose();
+        return;
+      }
       const r = await act(() => api.tool('community_create', { name, description: desc || undefined }), 'Community created');
       if (r) { onClose(); go('communities/' + enc(r.community.id)); }
-    }}>Create</button></div>
+    }}>${community ? 'Save' : 'Create'}</button></div>
   <//>`;
 }
 
@@ -140,10 +146,14 @@ function CommunityView({ id }) {
   const c = useTool('communities', { limit: 100 }, ['communities']);
   const x = (c.data?.items || []).find((i) => i.id === id);
   const isMod = !!x && x.moderators.includes(me?.key);
+  const [editing, setEditing] = useState(false);
   // Post menus offer "Hide from community" while a community I moderate is open.
   useEffect(() => { setMod(isMod ? id : null); return () => setMod(null); }, [isMod, id]);
   return html`<${Head} title=${x?.untrustedName || 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
-      right=${x && html`<button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button>`}/>
+      right=${x && html`<div class="row">
+        ${x.key === me?.key && html`<button class="btn sm ghost" onClick=${() => setEditing(true)}>Edit</button>`}
+        <button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button></div>`}/>
+    ${editing && x && html`<${CommunityCreate} community=${x} onClose=${() => setEditing(false)}/>`}
     ${x?.untrustedDescription && html`<p class="pad muted">${x.untrustedDescription}</p>`}
     ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : !x ? html`<${Empty} title="Community not found"/>`
       : x.joined ? html`<${Composer} inline community=${id}/><${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: 'Start the conversation.' }}/>`

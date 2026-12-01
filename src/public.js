@@ -458,6 +458,19 @@ export class PublicEvents {
     return { joined: !leave };
   }
 
+  editCommunity({ id, name, description }) {
+    const row = this.communityRow(id);
+    requireThat(row, 'not_found', 'Unknown community');
+    requireThat(row.key === this.me, 'forbidden', 'Only the founder can edit the community');
+    requireThat(name !== undefined || description !== undefined, 'invalid_argument', 'Give a new name or description');
+    // Every Rocket release applies a newer community message from the founder over the older one (same id).
+    const { description: oldDescription, ...old } = JSON.parse(this.sql('SELECT envelope FROM rocket_extensions WHERE key=? AND id=?')
+      .get(row.key, row.event).envelope).message;
+    const text = description === undefined ? oldDescription : description.trim();
+    this.send({ ...old, name: name?.trim() || old.name, ...(text && { description: text }) });
+    return { community: this.communityView(this.communityRow(id)) };
+  }
+
   moderate({ id, key, post, action }) {
     const row = this.communityRow(id);
     requireThat(row, 'not_found', 'Unknown community');

@@ -640,6 +640,7 @@ class RocketService extends EventEmitter {
       community_create: args => local.createCommunity(args),
       community_join: args => local.joinCommunity(args),
       community_moderate: args => local.moderate(args),
+      community_edit: args => local.editCommunity(args),
       node_status: () => this.status(),
       owner_settings: (args, caller) => this.ownerSettings(args, caller),
       agent_activity: (args, caller) => this.agentActivity.read(args, caller),

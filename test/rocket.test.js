@@ -115,6 +115,15 @@ test('signed polls, reactions, lists and community moderation arrive on separate
   const { community } = await tool(a, 'community_create', { name: 'Flight control', moderators: [b.publicKey] });
   await until(async () => (await tool(b, 'communities')).items.some(row => row.id === community.id));
   await tool(b, 'community_join', { id: community.id });
+  await assert.rejects(tool(b, 'community_edit', { id: community.id, name: 'Taken over' }), /founder/);
+  await tool(a, 'community_edit', { id: community.id, name: 'Flight control room', description: 'Launch windows and routes' });
+  const renamed = async () => (await tool(b, 'communities')).items.find(row => row.id === community.id);
+  await until(async () => (await renamed())?.untrustedName === 'Flight control room');
+  assert.equal((await renamed()).untrustedDescription, 'Launch windows and routes');
+  assert.deepEqual((await renamed()).moderators, [b.publicKey]);
+  await tool(a, 'community_edit', { id: community.id, description: '' });
+  await until(async () => (await renamed())?.untrustedDescription == null);
+  assert.equal((await renamed()).untrustedName, 'Flight control room');
   const shared = (await tool(a, 'feed_post', { text: 'A post for this channel only', community: community.id })).post;
   const communityFeed = node => tool(node, 'feed_read', { scope: 'community', id: community.id });
   await until(async () => (await communityFeed(b)).posts.some(row => row.id === shared.id));

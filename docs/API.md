@@ -132,6 +132,7 @@ An initial direct message takes `key`. Subsequent messages can use `conversation
 | `communities` | `{limit?}` | `{notice,items:[Community]}` |
 | `community_create` | `{name,description?,moderators?}` | `{community:Community}` |
 | `community_join` | `{id,leave?}` | `{joined}` |
+| `community_edit` | `{id,name?,description?}` (founder only; `""` removes the description) | `{community:Community}` |
 | `community_moderate` | `{id,key?,post?,action:add_moderator\|remove_moderator\|hide_post\|restore_post}` | `{community:Community}` |
 | `node_status` | `{}` | `{running,key,network:{peers}}` |
 | `owner_settings` | `{set?:{agents?,apps?}}` | `{agents,apps}` |
