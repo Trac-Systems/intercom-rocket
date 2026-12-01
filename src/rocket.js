@@ -86,6 +86,11 @@ class RocketService extends EventEmitter {
       },
       communityReplay: channel => this.sql(`SELECT envelope FROM rocket_extensions WHERE key=? AND channel=? AND ts>=?
         ORDER BY ts DESC,id DESC LIMIT 12`).all(this.me, channel, this.now() - DAY).reverse(),
+      communityPostTime: channel => this.sql(`SELECT ts FROM rocket_extra_posts WHERE channel=?
+        ORDER BY ts DESC LIMIT 1`).get(channel)?.ts,
+      communityPostPage: (channel, since, until, cursor, limit) => this.sql(`SELECT ts,id,envelope FROM rocket_extensions
+        INDEXED BY rocket_extensions_author_channel WHERE key=? AND channel=? AND (ts,id)>(?,?) AND ts<=?
+        ORDER BY ts,id LIMIT ?`).all(this.me, channel, cursor?.ts ?? since, cursor?.id ?? '', until, limit),
     });
     this.network = network;
     this.publicEvents.network = network;

@@ -1,9 +1,11 @@
-import { DAY } from './shared.js';
+import { CATCHUP_AGE, CATCHUP_ANSWER_ROWS, CATCHUP_PAGE_INTERVAL, CATCHUP_PAGE_ROWS, RECONNECT_GAP, catchupSince } from '../packages/social/src/catchup.js';
+import { DAY, fields, time } from './shared.js';
 
 const PUBLIC = 'soc/x';
 const DIRECT = 'soc/d/';
 export const COMMUNITY = 'soc/c/';
 const TRANSIENT = 8;
+const COMMUNITY_ANSWER_INTERVAL = 60_000;
 
 export class RocketNetwork {
   #joined = new Set();
@@ -13,13 +15,23 @@ export class RocketNetwork {
   #replayTimer;
   #replayCursor;
   #communityReplay = new Map();
+  #communityWants = new Map();
+  #communityCatchups = new Map();
+  #communityAnsweredAt = new Map();
+  #communityCatchupTimer;
+  #lastCommunityPage = -Infinity;
+  #offlineAt;
+  #offlineCommunities = new Map();
+  #hasHadPeers = false;
+  #started = false;
   #lastReplay = -Infinity;
   #lastWant = -Infinity;
   #closed = false;
   #rate = new Map();
   #byAuthor = new Map();
 
-  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, log, transaction, batchMs }) {
+  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, communityPostTime,
+    communityPostPage, log, transaction, batchMs }) {
     this.transport = transport;
     this.social = social;
     this.now = now;
@@ -27,6 +39,8 @@ export class RocketNetwork {
     this.replay = replay;
     this.replayIdentity = replayIdentity;
     this.communityReplay = communityReplay;
+    this.communityPostTime = communityPostTime;
+    this.communityPostPage = communityPostPage;
     this.log = log;
     this.transaction = transaction;
     this.inbox = DIRECT + social.publicKey;
@@ -42,7 +56,10 @@ export class RocketNetwork {
       if (!this.#admit(channel, envelope.from, now)) return;
       if ((channel === PUBLIC || channel.startsWith(COMMUNITY)) && envelope.message.t === 'rocket_want' && envelope.message.v === 1) {
         if (channel === PUBLIC) this.#scheduleReplay();
-        else this.#answerCommunity(channel, now);
+        else if (envelope.message.since === undefined) this.#answerCommunity(channel, now);
+        else if (fields(envelope.message, ['t', 'v', 'since']) && time(envelope.message.since)) {
+          this.#scheduleCommunityCatchup(channel, envelope.message.since, now);
+        }
         return;
       }
       const kind = channel === this.inbox ? 'direct' : 'public';
@@ -55,10 +72,29 @@ export class RocketNetwork {
       }
     };
     this.onPeer = count => {
-      if (!count || this.#closed) return;
+      if (!this.#started || this.#closed) return;
+      const now = this.now();
+      if (!count) {
+        if (this.#offlineAt === undefined) {
+          this.#offlineAt = now;
+          if (this.#hasHadPeers) this.#offlineCommunities = this.#communityWatermarks();
+          clearTimeout(this.#communityCatchupTimer);
+          this.#communityCatchupTimer = undefined;
+          this.#communityCatchups.clear();
+        }
+        return;
+      }
+      if (!this.#hasHadPeers || now - this.#offlineAt >= RECONNECT_GAP) {
+        for (const channel of this.#joined) {
+          if (channel.startsWith(COMMUNITY)) this.requestCommunity(channel, this.#offlineCommunities.get(channel));
+        }
+      }
+      this.#hasHadPeers = true;
+      this.#offlineAt = undefined;
+      this.#offlineCommunities.clear();
+      for (const [channel, request] of this.#communityWants) this.#sendCommunityWant(channel, request);
       retry();
       this.#scheduleReplay();
-      const now = this.now();
       if (now - this.#lastWant < 60_000) return;
       this.#lastWant = now;
       setTimeout(() => {
@@ -98,7 +134,10 @@ export class RocketNetwork {
     this.transport.on('message', this.onMessage);
     this.transport.on('peer', this.onPeer);
     this.social.on('network-settings', this.onSettings);
-    await Promise.all([this.join(PUBLIC), this.join(this.inbox), ...communities.map(id => this.join(COMMUNITY + id))]);
+    const channels = communities.map(id => COMMUNITY + id);
+    this.#offlineCommunities = this.#communityWatermarks(channels);
+    await Promise.all([this.join(PUBLIC), this.join(this.inbox), ...channels.map(channel => this.join(channel))]);
+    this.#started = true;
     this.onPeer(this.transport.peerCount());
   }
 
@@ -117,18 +156,43 @@ export class RocketNetwork {
     const replay = this.#communityReplay.get(channel);
     if (replay) clearTimeout(replay.timer);
     this.#communityReplay.delete(channel);
+    clearTimeout(this.#communityWants.get(channel)?.timer);
+    this.#communityWants.delete(channel);
+    this.#offlineCommunities.delete(channel);
+    this.#communityCatchups.delete(channel);
+    this.#communityAnsweredAt.delete(channel);
   }
 
   send(message, channel = PUBLIC) {
     return this.transport.sendEnvelope(channel, { t: 'rocket_event', v: 1, ...message });
   }
 
-  requestCommunity(channel) {
-    for (const delay of [750, 6500]) {
-      setTimeout(() => {
-        if (!this.#closed && this.#joined.has(channel)) this.transport.send(channel, { t: 'rocket_want', v: 1 });
-      }, delay).unref();
+  #communityWatermarks(channels = this.#joined) {
+    const since = new Map();
+    for (const channel of channels) {
+      if (channel.startsWith(COMMUNITY)) since.set(channel, catchupSince(this.now(), this.communityPostTime(channel)));
     }
+    return since;
+  }
+
+  requestCommunity(channel, since = catchupSince(this.now(), this.communityPostTime(channel))) {
+    const pending = this.#communityWants.get(channel);
+    clearTimeout(pending?.timer);
+    const request = { since: Math.min(pending?.since ?? Infinity, since), sent: 0 };
+    this.#communityWants.set(channel, request);
+    if (this.peerCount()) this.#sendCommunityWant(channel, request);
+  }
+
+  #sendCommunityWant(channel, request) {
+    if (request.timer) return;
+    request.timer = setTimeout(() => {
+      request.timer = undefined;
+      if (this.#closed || !this.#joined.has(channel) || !this.peerCount()) return;
+      const since = Math.max(this.now() - CATCHUP_AGE, request.since);
+      this.transport.send(channel, { t: 'rocket_want', v: 1, since });
+      if (++request.sent === 2) this.#communityWants.delete(channel);
+      else this.#sendCommunityWant(channel, request);
+    }, request.sent ? 5750 : 750).unref();
   }
 
   #answerCommunity(channel, now) {
@@ -142,6 +206,59 @@ export class RocketNetwork {
       }
     }, 800 + Math.floor(Math.random() * 800)).unref();
     this.#communityReplay.set(channel, { at: now, timer });
+  }
+
+  #scheduleCommunityCatchup(channel, since, now) {
+    if (since > now) return;
+    const from = Math.max(since, now - CATCHUP_AGE);
+    const pending = this.#communityCatchups.get(channel);
+    if (pending) {
+      if (!pending.cursor) {
+        pending.since = Math.min(pending.since, from);
+        pending.until = now;
+      }
+      return;
+    }
+    if (now - (this.#communityAnsweredAt.get(channel) ?? -Infinity) < COMMUNITY_ANSWER_INTERVAL) return;
+    this.#communityCatchups.set(channel, { since: from, until: now, remaining: CATCHUP_ANSWER_ROWS });
+    this.#queueCommunityPage(800 + Math.floor(Math.random() * 800));
+  }
+
+  #queueCommunityPage(delay = 0) {
+    if (this.#closed || this.#communityCatchupTimer || !this.#communityCatchups.size) return;
+    const wait = this.#lastCommunityPage + CATCHUP_PAGE_INTERVAL - this.now();
+    this.#communityCatchupTimer = setTimeout(() => {
+      this.#communityCatchupTimer = undefined;
+      this.#sendCommunityPage();
+      this.#queueCommunityPage();
+    }, Math.max(delay, wait)).unref();
+  }
+
+  #sendCommunityPage() {
+    const next = this.#communityCatchups.entries().next().value;
+    if (!next || this.#closed) return;
+    if (!this.peerCount()) {
+      this.#communityCatchups.clear();
+      return;
+    }
+    const [channel, answer] = next;
+    this.#communityCatchups.delete(channel);
+    const now = this.now();
+    if (!answer.cursor) this.#communityAnsweredAt.set(channel, now);
+    try {
+      const limit = Math.min(CATCHUP_PAGE_ROWS, answer.remaining);
+      const rows = this.communityPostPage(channel, answer.since, answer.until, answer.cursor, limit);
+      if (rows.length) this.#lastCommunityPage = now;
+      for (const row of rows) this.transport.rebroadcast(JSON.parse(row.envelope));
+      answer.remaining -= rows.length;
+      if (rows.length === limit && answer.remaining) {
+        answer.cursor = rows.at(-1);
+        // Rotate channels so one busy community cannot block another community's first page.
+        this.#communityCatchups.set(channel, answer);
+      }
+    } catch (error) {
+      this.log(error);
+    }
   }
 
   async sendDirect(recipient, box) {
@@ -208,6 +325,7 @@ export class RocketNetwork {
   async close() {
     this.#closed = true;
     clearTimeout(this.#replayTimer);
+    clearTimeout(this.#communityCatchupTimer);
     this.flush('public');
     this.flush('direct');
     this.transport.off('message', this.onMessage);
@@ -215,6 +333,7 @@ export class RocketNetwork {
     this.social.off('network-settings', this.onSettings);
     for (const timer of this.#transient.values()) clearTimeout(timer);
     for (const replay of this.#communityReplay.values()) clearTimeout(replay.timer);
+    for (const request of this.#communityWants.values()) clearTimeout(request.timer);
     await Promise.allSettled([...this.#joined].map(channel => this.leave(channel)));
   }
 }
