@@ -1,7 +1,8 @@
 // Notifications and direct messages.
-import { html, useApp, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
+import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
+import { EmojiButton, useInsert, useDropPaste, FileNote } from './emoji.js';
 import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
 
@@ -44,7 +45,18 @@ export function Notifications() {
   const mine = new Map((own.data?.posts || []).map((p) => [p.id, p.untrustedText]));
   const [tab, setTab] = useState('all');
   const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
-  const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows);
+  // Like X: what this page shows counts as read (the nav badge drops at once, see app.js); rows that came in unread
+  // keep their highlight for this visit. New ones arriving while the page is open are marked too.
+  const sent = useRef(new Set());
+  const fresh = useRef(new Set());
+  useEffect(() => {
+    const ids = n.rows.filter((x) => !x.read && !sent.current.has(x.id)).map((x) => x.id);
+    if (!ids.length) return;
+    for (const id of ids) { sent.current.add(id); fresh.current.add(id); }
+    api.tool('notifications_read', { ids }).catch(() => { for (const id of ids) sent.current.delete(id); });
+  }, [n.rows]);
+  const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows)
+    .map((g) => (g.read && g.items.some((x) => fresh.current.has(x.id)) ? { ...g, read: false } : g));
   const unread = n.data?.unread || 0;
   return html`<${Head} title="Notifications"
       right=${unread > 0 && html`<button class="btn ghost sm" onClick=${() => act(() => api.tool('notifications_read', { all: true }))}>Mark all read</button>`}
@@ -68,8 +80,10 @@ function convTitle(c, profiles, me) {
   return others.map((k) => nameOf({ key: k, ...(profiles.get(k) || {}) })).join(', ') || 'Note to self';
 }
 
-function ConvRow({ c, active }) {
+function ConvRow({ c: c0, active }) {
   const { profiles, me } = useApp();
+  // The open conversation is being read: no unread pill while dm_read is on its way.
+  const c = active && c0.unread ? { ...c0, unread: 0 } : c0;
   const others = c.members.filter((k) => k !== me?.key);
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
@@ -211,6 +225,9 @@ function Conversation({ id, newKey, conv }) {
   const [ask, setAsk] = useState(false);
   const [info, setInfo] = useState(false);
   const end = useRef(null);
+  const dmTa = useRef(null);
+  const insert = useInsert(dmTa, text, setText);
+  const dp = useDropPaste(insert, !!conv?.request);
   const msgs = (m.data?.messages || []).slice().sort((a, b) => ms(a.at) - ms(b.at));
   const others = conv ? conv.members.filter((k) => k !== me?.key) : newKey ? [newKey] : [];
   const p = { key: others[0], ...(profiles.get(others[0]) || {}) };
@@ -224,7 +241,7 @@ function Conversation({ id, newKey, conv }) {
   const tooLong = bytes > 2000;
   const send = async () => {
     const t = text.trim(); if (!t || tooLong) return;
-    setText('');
+    setText(''); dp.clearNote();
     const r = await act(() => api.tool('dm_send', id ? { conversation: id, text: t } : { key: newKey, text: t }));
     if (r === undefined) setText(t);
     else if (!id) go('messages/' + enc(r.conversation));
@@ -250,14 +267,17 @@ function Conversation({ id, newKey, conv }) {
     </div>
     ${gone ? html`<div class="dm-ended" role="note"><${Icon} n="lock"/><span>You’re no longer in this group</span></div>` : html`<form class="dm-compose" onSubmit=${(e) => { e.preventDefault(); send(); }}>
       <label class="sr" for="dm-in">Message</label>
-      <textarea id="dm-in" rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request}
-        onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea>
+      ${!conv?.request && html`<${EmojiButton} onPick=${(e) => insert(e)} cls="iconbtn sm"/>`}
+      <div class=${'dm-box' + (dp.over ? ' dropping' : '')} ...${dp.zone}>
+      <${FileNote} note=${dp.note} onClose=${() => { dp.clearNote(); dmTa.current?.focus(); }}/>
+      <textarea id="dm-in" ref=${dmTa} rows="1" placeholder="Start a message" value=${text} disabled=${conv?.request} onPaste=${dp.onPaste}
+        onInput=${(e) => { setText(e.target.value); if (dp.note) dp.clearNote(); }} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}></textarea></div>
       ${bytes > 1700 && html`<span class=${'left num' + (tooLong ? ' over' : ' warn')} aria-live="polite">${2000 - bytes}</span>`}
       <button class="iconbtn send" aria-label="Send" disabled=${!text.trim() || tooLong}><${Icon} n="send"/></button>
     </form>`}
     ${info && conv && html`<${GroupInfo} conv=${conv} onClose=${() => setInfo(false)}/>`}
     ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
-      onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked')} onClose=${() => setAsk(false)}/>`}
+      onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked').then((r) => { if (r) removed.author(others[0], true); })} onClose=${() => setAsk(false)}/>`}
   </div>`;
 }
 

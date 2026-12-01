@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback, useMemo, useContext, useLayou
 import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
 import { hue, initials, ms, errText } from './format.js';
+import { stableMerge } from './accounts.js';
 
 export const html = htm.bind(h);
 export { errText };
@@ -50,9 +51,10 @@ export function useTool(op, args, areas = []) {
 /**
  * Paged list (feeds, notifications, DMs): `pick(data)` returns rows; `cursor(row)` the `before` value, or an object
  * of cursor arguments (agent activity pages by `{before, beforeId}`).
- * Refresh keeps already loaded pages' length.
+ * Refresh keeps already loaded pages' length. `stable` (ranked feeds): a refresh keeps the order the reader sees and
+ * puts new rows on top (lib/accounts.js stableMerge) instead of re-sorting the list under them.
  */
-export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null) {
+export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null, stable = false) {
   const { api } = useApp();
   const argKey = JSON.stringify(args);
   const [st, setSt] = useState({ rows: [], data: null, error: null, loading: true, done: false });
@@ -65,7 +67,11 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
     const my = ++seq.current;
     const want = Math.min(100, Math.max(LIMIT, ref.current.rows.length));
     api.tool(op, { ...args, limit: want }).then(
-      (data) => { if (my === seq.current) { const rows = pick(data) || []; setSt({ rows, data, error: null, loading: false, done: rows.length < want }); } },
+      (data) => {
+        if (my !== seq.current) return;
+        const rows = pick(data) || [];
+        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey, { full: rows.length >= want }).filter((r) => !gone.has(r)) : rows, data, error: null, loading: false, done: rows.length < want }));
+      },
       (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
     );
   }, [op, argKey]);
@@ -95,6 +101,55 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
   useAreas(areas, onChange);
   const flush = useCallback(() => { setPending(false); first(); }, [first]);
   return { ...st, more, reload: first, pending, flush };
+}
+
+/**
+ * Rows the owner removed on this page (delete, mute, block) leave every list at once, also the ranked feed that keeps
+ * rows a truncated refresh did not return. Unmute and unblock take the author back.
+ */
+export const gone = {
+  authors: new Set(), posts: new Set(),
+  has(r) { const t = r.kind === 'repost' && r.target ? r.target : null; return this.authors.has(r.key) || this.posts.has(r.key + '/' + r.id) || (!!t && (this.authors.has(t.key) || this.posts.has(t.key + '/' + t.id))); },
+  author(key, on) { if (on) this.authors.add(key); else this.authors.delete(key); },
+  post(ref) { this.posts.add(ref.key + '/' + ref.id); },
+};
+
+/**
+ * A list paged by the node's own cursor (`next` in the answer, sent back as `before`): followers and following.
+ * A refresh reloads as many rows as are shown.
+ */
+export function useCursorList(op, args, pick, areas = [], limit = 20) {
+  const { api } = useApp();
+  const argKey = JSON.stringify(args);
+  const [st, setSt] = useState({ rows: [], next: null, error: null, loading: true });
+  const ref = useRef(st); ref.current = st;
+  const seq = useRef(0);
+  const busy = useRef(false);
+  const first = useCallback(() => {
+    if (args === null) return;
+    const my = ++seq.current;
+    api.tool(op, { ...args, limit: Math.min(100, Math.max(limit, ref.current.rows.length)) }).then(
+      (d) => { if (my === seq.current) setSt({ rows: pick(d) || [], next: d.next ?? null, error: null, loading: false }); },
+      (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
+    );
+  }, [op, argKey]);
+  const more = useCallback(() => {
+    const s = ref.current;
+    if (busy.current || s.loading || s.next == null) return;
+    busy.current = true;
+    const my = seq.current;
+    api.tool(op, { ...args, limit, before: s.next }).then(
+      (d) => {
+        busy.current = false;
+        if (my !== seq.current) return;
+        setSt((p) => { const have = new Set(p.rows.map((r) => r.key)); return { ...p, rows: p.rows.concat((pick(d) || []).filter((r) => !have.has(r.key))), next: d.next ?? null }; });
+      },
+      () => { busy.current = false; },
+    );
+  }, [op, argKey]);
+  useEffect(() => { setSt({ rows: [], next: null, error: null, loading: true }); first(); }, [first]);
+  useAreas(areas, first);
+  return { ...st, done: st.next == null, more, reload: first };
 }
 
 const rowKey = (x) => (x.id != null ? (x.key || '') + '/' + x.id + (x.kind === 'repost' ? '/r' : '') : JSON.stringify(x));
@@ -197,7 +252,7 @@ export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, lab
 
 /* ---------- popover / menu ---------- */
 /** A button that opens an anchored popover. `children(close)` renders the content. */
-export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }) {
+export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen, pcls = '', start = false }) {
   const [open, setOpen] = useState(false);
   const b = useRef(null), p = useRef(null);
   const [pos, setPos] = useState({ top: 0, left: 0 });
@@ -205,7 +260,8 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   useLayoutEffect(() => {
     if (!open || !b.current || !p.current) return;
     const r = b.current.getBoundingClientRect(), pr = p.current.getBoundingClientRect();
-    let left = Math.min(Math.max(8, r.right - pr.width), innerWidth - pr.width - 8);
+    // `start`: open from the button's left edge (composer tools, like X); menus line up on the right.
+    let left = Math.min(Math.max(8, start ? r.left - 8 : r.right - pr.width), innerWidth - pr.width - 8);
     let top = r.bottom + 6;
     if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
     setPos({ top, left });
@@ -217,7 +273,8 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
     if (!open) return;
     // Both act only while the popover is on screen: an item that unmounts the menu's owner (inline edit) must get its own keys.
     const down = (e) => { if (p.current && !p.current.contains(e.target) && !b.current?.contains(e.target)) close(false); };
-    const key = (e) => { if (e.key === 'Escape' && p.current) { e.stopPropagation(); close(); } };
+    // preventDefault: inside a modal, Escape closes the popover only, not the dialog under it.
+    const key = (e) => { if (e.key === 'Escape' && p.current) { e.preventDefault(); e.stopPropagation(); close(); } };
     document.addEventListener('pointerdown', down, true);
     document.addEventListener('keydown', key, true);
     return () => { document.removeEventListener('pointerdown', down, true); document.removeEventListener('keydown', key, true); };
@@ -225,7 +282,7 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen }
   return html`<${Fragment}>
     <button type="button" class=${cls} ref=${b} aria-label=${label} data-tip=${tip} aria-haspopup="true" aria-expanded=${open}
       onClick=${(e) => { e.stopPropagation(); setOpen(!open); if (!open) onOpen?.(); }}>${btn}</button>
-    ${open && html`<div class=${'pop' + (wide ? ' wide' : '')} ref=${p} tabindex="-1" role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
+    ${open && html`<div class=${'pop' + (wide ? ' wide' : '') + (pcls ? ' ' + pcls : '')} ref=${p} tabindex="-1" role="dialog" aria-label=${label} style=${`top:${pos.top}px;left:${pos.left}px`}
       onClick=${(e) => e.stopPropagation()}>${children(close)}</div>`}
   <//>`;
 }

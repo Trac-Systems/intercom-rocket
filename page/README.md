@@ -16,7 +16,8 @@ files are `.mjs` so they are never served. Do not serve `node_modules/` or `pack
 (`api/v1/...`), reads `#ticket=` and exchanges it with `POST /api/v1/session`, then uses the cookie for
 `fetch` and `EventSource`. It needs no `allow-popups` or `allow-modals` (AgentHub sandbox:
 `allow-scripts allow-same-origin allow-forms`). `index.html` carries a strict CSP (`script-src 'self'`; inline
-style attributes only).
+style attributes only). Its `img-src`/`media-src` allow `https:` only for GIF/video cards, which load from the
+card's `media.url` after a click; the server's CSP header must allow the same.
 
 ## Develop and test
 
@@ -64,6 +65,15 @@ emits the same shapes and behaviour.
   1500×500 (else 1200×400, 900×300) WebP/JPEG under the schema's size and what fits next to a picture in the 32 KiB
   request body (`BODY_ROOM`). Shown from `profile.banner` (hash) via `api/v1/banners/<hash>`. `npm run dev -- --banner`
   turns it on in the fixture.
+- `profile {key}` sends `counts {followers, following, observed?}` and `followsYou` beside `profile` (`profileOf`
+  in `lib/accounts.js` folds them in). `follows {key, direction}` pages by ascending key: `next` goes back as `before`.
+  `feed_read scope:'profile'` holds no replies; `scope:'replies'` does, paged by `before = Date.parse(last.at)`.
+- Link cards: `link_preview {url}` → `{card}` (may be null), `card: false` on `feed_post`/`reply` drops it; a card can
+  arrive after the post (`feed` change). `card.media {url, type:'gif'|'video'}` (https) shows the still with a badge and
+  plays in place only after a click, never on its own.
+- Composer tools (`views/emoji.js`): emoji picker with data from `lib/emoji-data.js` (built by `dev/emoji-build.mjs`
+  from Unicode's `emoji-test.txt`, loaded on first open), recents in `localStorage`; dropped/pasted links go in at the
+  caret, files get a note (no uploads).
 - Profile topics: up to 5, `[\p{L}\p{N}_-]{1,40}`. Names up to 80 characters.
 - Handles follow `^[a-z0-9_]{2,24}$`; conversation and community ids are 64-hex keys.
 - Opening a post sends `feed_signal click`, leaving after 2 s or more sends `dwell`.

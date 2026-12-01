@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setup, open, go, settle, DESKTOP, PHONE, R } from './lib.mjs';
 
-const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local/rocket/shots' + (process.env.SET === 'edits' ? '/edits' : '');
+const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local/rocket/shots' + (process.env.SET ? '/' + process.env.SET : '');
 mkdirSync(OUT, { recursive: true });
 
 /** Route to a post with notes: the one with a note shown to everyone, or (shown=false) one without. */
@@ -150,8 +150,146 @@ const EDITS = [
   }],
 ];
 
+/* ---------- RKUI3 (SET=rkui3 → shots/rkui3/): follows, badges, tabs, hover card, link cards ---------- */
+const acct = (env, h) => env.server.world.accounts.find((a) => a.handle === h);
+const latest = async (pg) => { await go(pg, ''); await pg.getByRole('tab', { name: 'Latest' }).click(); await settle(pg); };
+/** Hover a post name on screen and wait for the card (desktop only: touch has no hover card). */
+const hoverName = async (pg, sel) => {
+  await pg.evaluate(() => scrollTo(0, 0)); await pg.waitForTimeout(100);
+  await pg.locator(sel).first().hover(); await pg.waitForSelector('.hcard'); await pg.waitForTimeout(150);
+};
+const resetFollow = (env, h, on) => { const w = env.server.world; if (on) w.following.add(acct(env, h).key); else w.following.delete(acct(env, h).key); env.server.change('profiles'); };
+const RKUI3 = [
+  ['profile-counts-follows-you', async (pg) => { await go(pg, 'p/@mara'); }],
+  ['profile-me-counts', 'me'],
+  ['profile-replies', async (pg) => { await go(pg, 'p/@mara'); await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg); }],
+  ['profile-replies-empty', async (pg, env) => { await go(pg, 'p/' + env.server.world.readers[0].key); await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg); }],
+  ['follow-instant-slow-node', async (pg, env) => {
+    const w = env.server.world; resetFollow(env, 'priya', false); await go(pg, 'p/@priya');
+    w.delay.follow = 4000; await pg.locator('.prof-top .fbtn').click(); await pg.waitForTimeout(150);
+  }, { after: (env) => { delete env.server.world.delay.follow; } }],
+  ['follow-hover-unfollow', async (pg, env) => { resetFollow(env, 'priya', true); await go(pg, 'p/@priya'); await pg.locator('.prof-top .fbtn').hover(); }, { desktop: true }],
+  ['follow-failed-rollback', async (pg, env) => {
+    const w = env.server.world; resetFollow(env, 'priya', false); await go(pg, 'p/@priya');
+    w.fail.follow = 'Follow limit reached on this node'; await pg.locator('.prof-top .fbtn').click();
+    await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent);
+  }, { after: (env) => { delete env.server.world.fail.follow; } }],
+  ['followers', async (pg, env) => { await go(pg, 'u/' + acct(env, 'mara').key + '/followers'); }],
+  ['following', async (pg, env) => { await go(pg, 'u/' + acct(env, 'mara').key + '/following'); }],
+  ['followers-paging', async (pg, env) => { await go(pg, 'u/' + acct(env, 'mara').key + '/followers'); await pg.mouse.wheel(0, 2600); await pg.waitForTimeout(400); await settle(pg); }],
+  ['followers-empty', async (pg, env) => { await go(pg, 'u/' + env.server.world.readers[0].key + '/followers'); }],
+  ['following-me', async (pg, env) => { await go(pg, 'u/' + env.server.world.me.key + '/following'); }],
+  ['hover-card-name', async (pg) => { await latest(pg); await hoverName(pg, '.post:nth-child(1) .who, .vrow:nth-child(1) .who'); }, { desktop: true }],
+  ['hover-card-follows-you', async (pg) => { await go(pg, 'p/@mara'); await hoverName(pg, '.vrow .who'); }, { desktop: true }],
+  ['hover-card-mention', async (pg) => { await go(pg, 'p/@relay_scout'); await pg.getByRole('tab', { name: 'Replies' }).click(); await settle(pg); await hoverName(pg, '.post .txt a[data-hc^="@"]'); }, { desktop: true }],
+  ['notifications-opened', async (pg, env) => {
+    const w = env.server.world; w.notifications.forEach((n, i) => { n.read = i >= 5; }); env.server.change('notifications');
+    await go(pg, ''); await pg.waitForFunction(() => document.querySelector('a[href="#/notifications"] .nbadge')); await go(pg, 'notifications');
+  }],
+  ['notifications-badge-before', async (pg, env) => {
+    const w = env.server.world; w.notifications.forEach((n, i) => { n.read = i >= 5; }); env.server.change('notifications');
+    await go(pg, ''); await pg.waitForFunction(() => document.querySelector('.nbadge'));
+  }],
+  ['messages-open-conversation', async (pg, env) => {
+    const w = env.server.world; w.conversations.find((c) => c.id === w.ids.dm('mara')).unread = 2; env.server.change('dm');
+    await go(pg, 'messages/' + w.ids.dm('mara'));
+  }],
+  ['for-you-after-post', async (pg, env) => {
+    const w = env.server.world; w.seen?.clear();
+    // One post of mine on top (each theme and device posts again): earlier shots' posts are deleted.
+    for (const p of w.posts) if (w.posted?.has(p.id)) p.deleted = true;
+    w.posted?.clear(); env.server.change('feed');
+    await go(pg, ''); await pg.getByRole('tab', { name: 'For you' }).click(); await settle(pg);
+    const text = 'Posted from For You: the rows below stay put. #rocket ' + Math.random().toString(36).slice(2, 6);
+    await pg.keyboard.press('n'); await pg.locator('dialog[open] textarea').fill(text);
+    await pg.locator('dialog[open] button.primary').click(); await pg.waitForSelector('dialog[open]', { state: 'detached' });
+    await pg.waitForFunction((t) => document.querySelector('.post .txt')?.textContent.includes(t), text); await settle(pg);
+  }],
+  ['link-card-large', async (pg) => {
+    await go(pg, 'p/@relay_scout'); await pg.waitForFunction(() => document.querySelector('.lcard.big img')?.complete);
+    await pg.evaluate(() => { const c = document.querySelector('.lcard.big').closest('.post'); scrollTo(0, c.getBoundingClientRect().top + scrollY - 60); }); await pg.waitForTimeout(200);
+  }],
+  ['link-card-compact', 'p/@vesper'],
+  ['link-card-warning', async (pg) => { await go(pg, 'p/@vesper'); await pg.locator('.post .lcard').first().click(); await pg.waitForSelector('dialog[open] .out-url'); }],
+  ['composer-link-preview', async (pg) => {
+    await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea');
+    await pg.keyboard.type('Worth a read: https://example.org/local-first-social'); await pg.waitForSelector('dialog[open] .lcard.draft'); await pg.waitForTimeout(300);
+  }],
+  ['composer-link-preview-compact', async (pg) => {
+    await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea');
+    await pg.keyboard.type('Notes on deletes https://vesper.example/notes/gossip-deletes'); await pg.waitForSelector('dialog[open] .lcard.draft');
+  }],
+  ['composer-link-preview-removed', async (pg) => {
+    await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea');
+    await pg.keyboard.type('Worth a read: https://example.org/local-first-social'); await pg.waitForSelector('dialog[open] .lcard.draft');
+    await pg.getByRole('button', { name: 'Remove link preview' }).click();
+  }],
+];
+
+/* ---------- RKUI4 (SET=rkui4 → shots/rkui4/): emoji picker, drop and paste, GIF/video cards ---------- */
+const compose = async (pg, text) => {
+  await go(pg, ''); await pg.keyboard.press('n'); await pg.waitForSelector('dialog[open] textarea');
+  if (text) await pg.locator('dialog[open] textarea').fill(text);
+};
+const picker = async (pg, sel = 'dialog[open] .emoji-b') => { await pg.locator(sel).click(); await pg.waitForSelector('.emoji-pop .ej'); await pg.waitForTimeout(150); };
+const setRecent = (pg, list) => pg.evaluate((l) => localStorage.setItem('rocket.emoji.recent', JSON.stringify(l)), list);
+/** Drag or paste on an element with a DataTransfer built in the page (as in the e2e). */
+const transfer = (pg, sel, kinds, { uri, text, file }) => pg.locator(sel).evaluate((el, [kinds, uri, text, file]) => {
+  for (const kind of kinds) {
+    const dt = new DataTransfer();
+    if (uri) dt.setData('text/uri-list', uri);
+    if (text) dt.setData('text/plain', text);
+    if (file) dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], file.name, { type: file.type }));
+    el.dispatchEvent(kind === 'paste' ? new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }) : new DragEvent(kind, { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }
+}, [kinds, uri, text, file]);
+/** Scroll the first media card into view; `play` fakes the other site with a stand-in picture (never the network). */
+const mediaCard = async (pg, env, who, play) => {
+  if (!pg.faked) {
+    pg.faked = true;
+    const { cardPng } = await import('../dev/avatars.mjs');
+    await pg.route('https://media.gifs.example/**', (r) => r.fulfill({ status: 200, contentType: 'image/gif', body: cardPng('gif-frame') }));
+    await pg.route('https://cdn.clips.example/**', (r) => r.fulfill({ status: 404, body: '' }));
+  }
+  await go(pg, 'p/@' + who);
+  await pg.waitForFunction(() => document.querySelector('.lcard.media .lc-media img')?.complete);
+  await pg.evaluate(() => { const c = document.querySelector('.lcard.media').closest('.post'); scrollTo(0, c.getBoundingClientRect().top + scrollY - 60); }); await pg.waitForTimeout(200);
+  if (play) { await pg.locator('.lcard.media .lc-play').first().click(); await pg.waitForTimeout(500); }
+};
+const RKUI4 = [
+  ['emoji-picker', async (pg) => { await setRecent(pg, []); await compose(pg, 'Launch day for the new page '); await picker(pg); }],
+  ['emoji-recent', async (pg) => { await setRecent(pg, ['🚀', '🎉', '🔥', '👀', '🙏', '❤️', '😂', '✅', '💯', '🤝']); await compose(pg, 'Launch day for the new page 🚀'); await picker(pg); }],
+  ['emoji-search', async (pg) => { await compose(pg, 'Thanks everyone '); await picker(pg); await pg.keyboard.type('heart'); await pg.waitForTimeout(200); }],
+  ['emoji-search-empty', async (pg) => { await compose(pg, 'Thanks everyone '); await picker(pg); await pg.keyboard.type('zzqx'); await pg.waitForTimeout(200); }],
+  ['emoji-keyboard', async (pg) => { await compose(pg, 'Ready '); await picker(pg); await pg.keyboard.press('ArrowDown'); await pg.keyboard.press('ArrowRight'); await pg.keyboard.press('ArrowDown'); await pg.waitForTimeout(150); }],
+  ['emoji-category-flags', async (pg) => { await compose(pg, 'Hello from '); await picker(pg); await pg.locator('.ej-cats [aria-label="Flags"]').click(); await pg.waitForTimeout(300); }],
+  ['emoji-inserted', async (pg) => { await compose(pg, 'Launch day  for the page'); await pg.locator('dialog[open] textarea').evaluate((el) => el.setSelectionRange(11, 11)); await picker(pg); await pg.locator('#emoji-q').fill('rocket'); await pg.keyboard.press('Enter'); await pg.keyboard.press('Escape'); }],
+  ['emoji-reply', async (pg) => {
+    await go(pg, ''); await pg.getByRole('tab', { name: 'Latest' }).click(); await settle(pg);
+    await pg.locator('.post [aria-label^="Reply"]').first().click(); await pg.locator('dialog[open] textarea').fill('Agreed '); await picker(pg);
+  }],
+  ['emoji-dm', async (pg) => { await go(pg, R.dm('mara')); await pg.locator('#dm-in').fill('See you at the meetup '); await picker(pg, '.dm-compose .emoji-b'); }],
+  ['compose-drop-highlight', async (pg) => { await compose(pg, 'Status page: '); await transfer(pg, 'dialog[open] textarea', ['dragenter', 'dragover'], { uri: 'https://relaywatch.example/fra-2' }); }],
+  ['compose-dropped-link', async (pg) => {
+    await compose(pg, 'Status page:'); await transfer(pg, 'dialog[open] textarea', ['dragenter', 'dragover', 'drop'], { uri: 'https://relaywatch.example/fra-2' });
+    await pg.waitForSelector('dialog[open] .lcard.draft'); await pg.waitForTimeout(300);
+  }],
+  ['compose-pasted-link', async (pg) => {
+    await compose(pg, 'Worth reading '); await transfer(pg, 'dialog[open] textarea', ['paste'], { text: 'https://vesper.example/notes/gossip-deletes' });
+    await pg.waitForSelector('dialog[open] .lcard.draft');
+  }],
+  ['compose-image-file-note', async (pg) => { await compose(pg, 'Look at this '); await transfer(pg, 'dialog[open] textarea', ['dragenter', 'drop'], { file: { name: 'photo.png', type: 'image/png' } }); }],
+  ['dm-image-file-note', async (pg) => { await go(pg, R.dm('mara')); await transfer(pg, '#dm-in', ['paste'], { file: { name: 'shot.png', type: 'image/png' } }); }],
+  ['gif-card', (pg, env) => mediaCard(pg, env, 'felix', false)],
+  ['gif-card-playing', (pg, env) => mediaCard(pg, env, 'felix', true)],
+  ['video-card', (pg, env) => mediaCard(pg, env, 'ines', false)],
+  ['video-card-failed', (pg, env) => mediaCard(pg, env, 'ines', true)],
+  ['compose-gif-preview', async (pg) => { await compose(pg, 'Mood https://gifs.example/relay-dance'); await pg.waitForSelector('dialog[open] .lcard.draft.media'); await pg.waitForTimeout(300); }],
+  ['profile-counts-node-shape', 'p/@mara'],
+];
+
 const EDIT_SET = process.env.SET === 'edits';
-const LIST = EDIT_SET ? EDITS : SURFACES;
+const LIST = EDIT_SET ? EDITS : process.env.SET === 'rkui3' ? RKUI3 : process.env.SET === 'rkui4' ? RKUI4 : SURFACES;
 const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
 const env = await setup();
 const problems = [];
@@ -160,25 +298,35 @@ try {
   for (const [dev, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     for (const theme of ['dark', 'light']) {
       const pg = await open(env.browser, env.base, env.server, { theme, device });
-      for (const [name, how] of LIST) {
+      for (const [name, how, opt = {}] of LIST) {
         if (only && !only.test(name)) continue;
+        if (opt.desktop && dev === 'phone') continue;
+        // A toast from the shot before must not show in this one.
+        await pg.waitForFunction(() => !document.querySelector('.toast.on'), null, { timeout: 4000 }).catch(() => {});
         await pg.keyboard.press('Escape').catch(() => {});
+        // An open emoji picker takes the first Escape; the second closes its composer.
+        if (LIST === RKUI4) await pg.keyboard.press('Escape').catch(() => {});
         await pg.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close()));
         if (typeof how === 'string') await go(pg, how); else await how(pg, env);
         await settle(pg);
-        await pg.mouse.move(0, 0);
+        if (!name.includes('hover')) await pg.mouse.move(0, 0);
+        // The Escape above counts as keyboard use: a button focused by a click would show its focus ring.
+        if (LIST === RKUI3 || LIST === RKUI4) await pg.evaluate(() => { if (document.activeElement?.matches('button:not(dialog button)')) document.activeElement.blur(); });
         const over = await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth);
         if (over > 0) problems.push(`${dev}/${theme}/${name}: horizontal overflow ${over}px`);
         const file = join(OUT, `${name}--${dev}--${theme}.png`);
         await pg.screenshot({ path: file });
         files.push(file);
+        opt.after?.(env);
       }
-      for (const e of pg.errors) problems.push(`${dev}/${theme}: console: ${e}`);
+      // RKUI3's failed-follow shot answers 503 on purpose.
+      // RKUI4's failed-video shot answers 404 on purpose.
+      for (const e of pg.errors) if (!(LIST === RKUI3 && /status of 503/.test(e)) && !(LIST === RKUI4 && /status of 404/.test(e))) problems.push(`${dev}/${theme}: console: ${e}`);
       await pg.context().close();
     }
   }
   // AgentHub dashboard tab (sandboxed iframe), desktop, both themes.
-  for (const theme of EDIT_SET ? [] : ['dark', 'light']) {
+  for (const theme of LIST !== SURFACES ? [] : ['dark', 'light']) {
     const ctx = await env.browser.newContext({ ...DESKTOP, colorScheme: theme });
     const pg = await ctx.newPage();
     await pg.goto(env.base + 'dev/hub');

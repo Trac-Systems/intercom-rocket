@@ -14,6 +14,7 @@ import { makeTools } from '../dev/server.mjs';
 
 const SERVER = new URL('../../src/server.js', import.meta.url);
 const skip = !existsSync(SERVER) && 'src/server.js not present';
+const CARDS_SERVED = !skip && /api\\?\/v1\\?\/\(?[a-z|]*cards/.test(readFileSync(SERVER, 'utf8'));
 
 let srv, browser, dataDir, base, world;
 before(async () => {
@@ -27,6 +28,8 @@ before(async () => {
     permit: () => {}, changed: (...a) => service.emit('change', a.flat()),
     status: () => ({ running: true, key: world.me.key, network: { peers: 23 } }),
     avatar: (h) => (world.avatars.get(h) ? { type: 'image/png', bytes: world.avatars.get(h) } : null),
+    // Link-card pictures (RKUI3), for a src/server.js that serves /api/v1/cards/<hash> like banners.
+    card: async (h) => (world.cardImages.get(h) ? { type: 'image/png', bytes: world.cardImages.get(h) } : null),
   });
   service.handlers = makeTools(world, (...areas) => service.emit('change', areas));
   dataDir = mkdtempSync(join(tmpdir(), 'rocket-page-'));
@@ -52,6 +55,8 @@ async function openPage(device = DESKTOP) {
   pg.on('console', (m) => { if (m.type() === 'error' && !/404 \(Not Found\)/.test(m.text())) problems.push('console: ' + m.text()); });
   pg.on('response', async (r) => {
     const u = new URL(r.url());
+    // Until src/server.js serves link-card pictures the page shows the compact card instead (LinkCard onError).
+    if (r.status() === 404 && u.pathname.startsWith('/api/v1/cards/') && !CARDS_SERVED) return;
     if (r.status() >= 400 && u.pathname.startsWith('/api/v1/')) {
       let body = ''; try { body = JSON.stringify((await r.json()).error); } catch { /* */ }
       problems.push(`${r.status()} ${u.pathname} ${body}`);
@@ -87,7 +92,8 @@ test('actions pass the real argument schemas', { skip }, async () => {
   await pg.getByLabel('Choice 2').fill('No');
   await pg.locator('dialog[open] button.primary').click();
   await pg.waitForSelector('dialog[open]', { state: 'detached' });
-  const p = pg.locator('.post').filter({ has: pg.locator('.act.lk[aria-pressed="false"]') }).first();
+  // A ranked post: my poll from above leads For You without a ranking.
+  const p = pg.locator('.post').filter({ has: pg.locator('.act.lk[aria-pressed="false"]') }).filter({ has: pg.locator('.why-b') }).first();
   await p.locator('.act.lk').click();
   await pg.waitForFunction(() => document.querySelector('.post .act.lk[aria-pressed="true"]'));
   await p.locator('.act.lk').click(); // unlike

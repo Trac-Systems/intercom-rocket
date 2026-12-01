@@ -1,6 +1,8 @@
 // Post card, rich text, poll, "why this post", compose.
-import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
+import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, gone, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
+import { firstUrl } from '../lib/accounts.js';
+import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -28,7 +30,7 @@ export function Rich({ text }) {
       const u = safeUrl(s.v);
       return u ? html`<a key=${i} class="lnk" href=${u} target="_blank" rel="noopener noreferrer nofollow" data-tip=${u}>${urlLabel(s.v)}</a>` : s.v;
     }
-    if (s.t === 'mention') return html`<a key=${i} class="lnk" href=${'#/p/@' + enc(s.v.toLowerCase())}>@${s.v}</a>`;
+    if (s.t === 'mention') return html`<a key=${i} class="lnk" href=${'#/p/@' + enc(s.v.toLowerCase())} data-hc=${'@' + s.v.toLowerCase()}>@${s.v}</a>`;
     const q = (s.t === 'tag' ? '#' : '$') + s.v;
     return html`<a key=${i} class="lnk" href=${'#/explore?q=' + enc(q)}>${q}</a>`;
   });
@@ -40,7 +42,7 @@ export const Verified = () => html`<span class="verified" data-tip="Handle prove
 
 function Name({ p }) {
   const by = writtenBy(p);
-  return html`<a class="who" href=${profileHref(p.key)} onClick=${(e) => e.stopPropagation()}>
+  return html`<a class="who" href=${profileHref(p.key)} data-hc=${p.key} onClick=${(e) => e.stopPropagation()}>
     <b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}
     ${by && html`<${AgentBadge} by=${by}/>`}
     ${p.handle && html`<span class="muted hd">@${p.handle}</span>`}</a>`;
@@ -134,7 +136,7 @@ function More({ post }) {
         act(() => api.tool('post_pin', me?.profile?.pinned?.id === post.id ? { remove: true } : { id: post.id }), 'Profile updated'))]);
       list.push(['Delete', 'trash', run(() => setAsk('delete')), true]);
     } else {
-      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted'))]);
+      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted').then((r) => { if (r) gone.author(post.key, true); }))]);
       list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
       if (isPublic(post) && post.myNote == null) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
       list.push(reported ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) { setRep(false); invalidate(['feed']); } }))]
@@ -149,9 +151,9 @@ function More({ post }) {
       html`<button role="menuitem" class=${danger ? 'danger' : ''} onClick=${fn}><${Icon} n=${icon}/>${label}</button>`)}</div>`}
   <//>
   ${ask === 'delete' && html`<${Confirm} title="Delete post?" body="Other nodes may keep copies they already have." action="Delete" danger
-     onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted')} onClose=${() => setAsk(null)}/>`}
+     onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted').then((r) => { if (r) gone.post(ref); })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
-     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked')} onClose=${() => setAsk(null)}/>`}
+     onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked').then((r) => { if (r) gone.author(post.key, true); })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'report' && html`<${Confirm} title="Report post?" body=${isPublic(post) ? 'Your report is signed and shared. People who trust you see this post ranked lower.' : 'Ranks it far down your For You feed.'} action="Report" danger
      onYes=${() => report(api, post).then((r) => { if (r) { setRep(true); invalidate(['feed']); } })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'note' && html`<${NoteCompose} post=${post} onClose=${() => setAsk(null)}/>`}`;
@@ -321,6 +323,98 @@ function Actions({ post, local, setLocal }) {
   </div>`;
 }
 
+/* ---------- link cards ---------- */
+const str = (x, n) => (typeof x === 'string' ? x.slice(0, n) : '');
+const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+
+/**
+ * The preview the node attached to a post (`card: {url, title, description, site, image?}`), drawn like X: a large
+ * picture card when there is a picture, a compact text card otherwise. The link goes through the outgoing-link
+ * warning like any other. `onRemove` (composer) shows the card without a link and with a remove button.
+ */
+export function LinkCard({ card, onRemove }) {
+  const { api } = useApp();
+  const [bad, setBad] = useState(false);
+  const url = safeUrl(card?.url);
+  if (!url) return null;
+  const site = str(card.site, 80) || hostOf(url);
+  const title = str(card.title, 200) || site;
+  const desc = str(card.description, 300);
+  const media = mediaOf(card);
+  if (media) return html`<${MediaCard} card=${card} media=${media} url=${url} site=${site} title=${title} onRemove=${onRemove}/>`;
+  const img = !bad && api.cardUrl?.(card.image);
+  const body = img
+    ? html`<span class="lc-img"><img src=${img} alt="" loading="lazy" onError=${() => setBad(true)}/><span class="lc-title">${title}</span></span>
+        <span class="lc-from muted sm">From ${site}</span>`
+    : html`<span class="lc-tile"><${Icon} n="link"/></span><span class="lc-m"><span class="muted sm clamp">${site}</span><span class="lc-t clamp">${title}</span>${desc && html`<span class="muted sm clamp2">${desc}</span>`}</span>`;
+  const cls = 'lcard ' + (img ? 'big' : 'small');
+  if (onRemove) return html`<div class=${cls + ' draft'}>${body}
+    <button type="button" class="lc-x" aria-label="Remove link preview" data-tip="Remove preview" onClick=${onRemove}><${Icon} n="x"/></button></div>`;
+  return html`<a class=${cls} href=${url} target="_blank" rel="noopener noreferrer nofollow" aria-label=${title + ', ' + site} onClick=${(e) => e.stopPropagation()}>${body}</a>`;
+}
+
+/** A card's playable media (`{url, type:'gif'|'video', width?, height?}`, https only), or null. */
+export function mediaOf(card) {
+  const m = card?.media;
+  if (!m || (m.type !== 'gif' && m.type !== 'video')) return null;
+  let u; try { u = new URL(String(m.url)); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  const w = Number(m.width), h = Number(m.height);
+  // The box keeps the media's shape, within X's limits (no taller than square, no wider than 2:1).
+  const ratio = w > 0 && h > 0 ? Math.min(2, Math.max(1, w / h)) : 16 / 9;
+  return { url: u.href, type: m.type, host: u.hostname, ratio };
+}
+
+/**
+ * A card whose page is a GIF or a video: the node's still picture with a GIF / play badge. Nothing loads from the
+ * other site until a click; then the GIF (`<img>`) or the video (muted, looping, inline) plays in place, and a click
+ * stops it again. Never autoplays.
+ */
+function MediaCard({ card, media, url, site, title, onRemove }) {
+  const { api } = useApp();
+  const [on, setOn] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [noThumb, setNoThumb] = useState(false);
+  const thumb = !noThumb && api.cardUrl?.(card.image);
+  const gif = media.type === 'gif';
+  const what = gif ? 'GIF' : 'video';
+  const play = (e) => { e.preventDefault(); e.stopPropagation(); setFailed(false); setOn(!on); };
+  const fail = () => { setOn(false); setFailed(true); };
+  return html`<div class=${'lcard big media' + (on ? ' playing' : '') + (onRemove ? ' draft' : '')} onClick=${(e) => e.stopPropagation()}>
+    <div class="lc-img lc-media" style=${'aspect-ratio:' + media.ratio.toFixed(3)}>
+      ${on ? (gif ? html`<img class="lc-play-m" src=${media.url} alt=${title} referrerpolicy="no-referrer" onError=${fail}/>`
+          : html`<video class="lc-play-m" src=${media.url} muted loop playsinline autoplay preload="auto" aria-label=${title} onError=${fail}></video>`)
+        : thumb ? html`<img src=${thumb} alt="" loading="lazy" onError=${() => setNoThumb(true)}/>` : html`<span class="lc-blank"><${Icon} n=${gif ? 'image' : 'play'}/></span>`}
+      <button type="button" class="lc-play" aria-pressed=${on} aria-label=${(on ? 'Stop ' : 'Play ') + what + ': ' + title} data-tip=${on ? 'Stop' : null}
+        onClick=${play}>${!on && html`<span class="lc-pbtn"><${Icon} n="play"/></span>`}${!on && gif && html`<span class="lc-badge">GIF</span>`}</button>
+      ${onRemove && html`<button type="button" class="lc-x" aria-label="Remove link preview" data-tip="Remove preview" onClick=${onRemove}><${Icon} n="x"/></button>`}
+    </div>
+    <div class="lc-foot muted sm">
+      ${onRemove ? html`<span>From ${site}</span>` : html`<a class="lc-from" href=${url} target="_blank" rel="noopener noreferrer nofollow" aria-label=${title + ', ' + site}>From ${site}</a>`}
+      <span class="lc-src" data-tip=${'Playing loads it from ' + media.host + ', which then sees your IP address'} tabindex="0">${failed ? 'Couldn’t load from ' + media.host : 'Loads from ' + media.host}</span>
+    </div>
+  </div>`;
+}
+
+// Composer previews: one `link_preview` per URL per page load.
+const PREVIEWS = new Map();
+function useLinkPreview(text, on) {
+  const { api } = useApp();
+  const url = on ? firstUrl(text) : null;
+  const [card, setCard] = useState(null);
+  useEffect(() => {
+    if (!url) return;
+    let alive = true;
+    // Typing a URL changes it on every key: ask once it rests.
+    const t = setTimeout(() => {
+      if (!PREVIEWS.has(url)) PREVIEWS.set(url, api.tool('link_preview', { url }).then((d) => d.card || null, () => { PREVIEWS.delete(url); return null; }));
+      PREVIEWS.get(url).then((c) => { if (alive) setCard(c ? { ...c, url: c.url || url, for: url } : null); });
+    }, 450);
+    return () => { alive = false; clearTimeout(t); };
+  }, [url]);
+  return [url, card && card.for === url ? card : null];
+}
+
 /** Embedded quoted post. A bare {key,id} reference is loaded when the card is on screen. */
 export function Quoted({ q }) {
   const { profiles } = useApp();
@@ -373,7 +467,7 @@ export function Post({ post: p0, detail, line, under }) {
       aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
     ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${nameOf({ ...(profiles.get(repost.key) || {}), ...repost })} reposted</div>`}
     <div class="pbody">
-      <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
+      <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" data-hc=${post.key} onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
       <div class="pmain">
         <div class="ph"><${Name} p=${prof}/>
           ${!detail && html`<span class="muted">·</span><a class="muted tm" href=${postHref(post)} data-tip=${stamp(post.at)} onClick=${(e) => e.stopPropagation()}>${ago(post.at)}</a>`}
@@ -381,6 +475,7 @@ export function Post({ post: p0, detail, line, under }) {
         </div>
         ${post.kind === 'reply' && post.parent && !detail && !line && post.parent.id !== under && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
         ${post.untrustedText && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
+        ${post.card && html`<${LinkCard} card=${post.card}/>`}
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}
         ${!detail && isPublic(post) && html`<${CardNote} post=${post}/>`}
@@ -401,8 +496,14 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
   const [text, setText] = useState(mode === 'edit' ? post.untrustedText || '' : '');
   const [poll, setPoll] = useState(null);
   const [busy, setBusy] = useState(false);
+  // The node attaches a card for the first link; the owner may drop it (sent as `card: false`).
+  const [url, card] = useLinkPreview(text, mode !== 'edit');
+  const [dropped, setDropped] = useState(null);
+  const noCard = !!url && dropped === url;
   const ta = useRef(null);
   useEffect(() => { if (!inline) ta.current?.focus(); }, []);
+  const insert = useInsert(ta, text, setText, fit);
+  const dp = useDropPaste(insert);
   const left = MAX_POST - [...text].length;
   const pollOk = !poll || poll.options.filter((o) => o.trim()).length >= 2;
   const ok = text.trim() && left >= 0 && pollOk && !busy;
@@ -410,17 +511,18 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
     if (!ok) return;
     setBusy(true);
     let r;
-    if (mode === 'reply') r = await act(() => api.tool('reply', { key: post.key, id: post.id, text }), 'Reply sent');
+    if (mode === 'reply') r = await act(() => api.tool('reply', { key: post.key, id: post.id, text, ...(noCard && { card: false }) }), 'Reply sent');
     else if (mode === 'edit') r = await act(() => api.tool('post_edit', { key: post.key, id: post.id, text }), 'Edit sent');
     else {
       const args = { text };
+      if (noCard) args.card = false;
       if (mode === 'quote') args.quote = { key: post.key, id: post.id };
       if (community) args.community = community;
       if (poll) args.poll = { options: poll.options.map((o) => o.trim()).filter(Boolean), closesAt: Date.now() + poll.hours * 3600e3 };
       r = await act(() => api.tool('feed_post', args), 'Posted');
     }
     setBusy(false);
-    if (r !== undefined) { setText(''); setPoll(null); onDone?.(); }
+    if (r !== undefined) { setText(''); setPoll(null); setDropped(null); dp.clearNote(); onDone?.(); }
   };
   const ph = mode === 'reply' ? 'Post your reply' : mode === 'quote' ? 'Add a comment' : community ? 'Post to this community' : 'What’s happening?';
   return html`<div class=${'composer' + (inline ? ' inline' : '')}>
@@ -428,11 +530,14 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
       <${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
     <div class="crow">
       <${Avatar} p=${me?.profile} size=${40}/>
-      <div class="cmain">
+      <div class=${'cmain' + (dp.over ? ' dropping' : '')} ...${dp.zone}>
         <label class="sr" for=${'ta-' + mode}>${ph}</label>
         <textarea id=${'ta-' + mode} ref=${ta} rows=${inline ? 2 : 4} placeholder=${ph} value=${text} maxlength="2000"
-          onInput=${(e) => { setText(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(320, e.target.scrollHeight) + 'px'; }}
+          onInput=${(e) => { setText(e.target.value); fit(e.target); if (dp.note) dp.clearNote(); }} onPaste=${dp.onPaste}
           onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
+        ${dp.over && html`<div class="drop-hint" aria-hidden="true"><${Icon} n="link"/>Drop a link</div>`}
+        <${FileNote} note=${dp.note} onClose=${() => { dp.clearNote(); ta.current?.focus(); }}/>
+        ${card && !noCard && html`<${LinkCard} card=${card} onRemove=${() => { setDropped(url); ta.current?.focus(); }}/>`}
         ${poll && html`<fieldset class="pollset"><legend class="sr">Poll</legend>
           ${poll.options.map((o, i) => html`<input key=${i} aria-label=${'Choice ' + (i + 1)} placeholder=${'Choice ' + (i + 1)} maxlength="25" value=${o}
             onInput=${(e) => { const options = poll.options.slice(); options[i] = e.target.value; setPoll({ ...poll, options }); }}/>`)}
@@ -443,6 +548,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
             <span class="grow"></span><button class="btn ghost sm" onClick=${() => setPoll(null)}>Remove poll</button>
           </div></fieldset>`}
         <div class="cbar">
+          <${EmojiButton} onPick=${(e) => insert(e)}/>
           ${mode === 'post' && !poll && html`<button class="iconbtn sm" aria-label="Add poll" data-tip="Poll" onClick=${() => setPoll({ options: ['', ''], hours: 24 })}><${Icon} n="poll"/></button>`}
           ${mode === 'edit' && html`<span class="info" tabindex="0" data-tip="Edits are signed and allowed for one hour after posting. Nodes that saw the original may keep it."><${Icon} n="info"/></span>`}
           <span class="grow"></span>

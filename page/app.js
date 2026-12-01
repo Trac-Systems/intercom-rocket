@@ -6,6 +6,7 @@ import { Explore, Side } from './views/people.js';
 import { Notifications, Messages } from './views/inbox.js';
 import { Lists, Communities } from './views/groups.js';
 import { Agent, Settings } from './views/agent.js';
+import { HoverCard, Follows } from './views/accounts.js';
 import { ComposeModal } from './views/post.js';
 import { at } from './lib/format.js';
 import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
@@ -91,11 +92,17 @@ function App({ me0 }) {
   const status = useTool('node_status', {}, ['status']);
   const peers = status.data?.network?.peers;
   const notes = useTool('notifications', { limit: 1, unread: true }, ['notifications']);
-  const dms = useTool('dm_conversations', { limit: 1 }, ['dm']);
+  const dms = useTool('dm_conversations', { limit: 100 }, ['dm']);
   // Closed communities: their posts offer no replies anywhere in the page.
   const comms = useTool('communities', { limit: 100 }, ['communities']);
   const closed = useMemo(() => new Set((comms.data?.items || []).filter((c) => c.closed).map((c) => c.id)), [comms.data]);
-  const badge = { notifications: notes.data?.unread || 0, messages: dms.data?.unread || 0 };
+  // Badges clear like X: Notifications marks what it shows as read, so its badge is 0 while it is open; an open
+  // conversation is being read, so its unread messages leave the Messages badge at once.
+  const openConv = route.name === 'messages' && route.parts[1] ? (dms.data?.conversations || []).find((c) => c.id === route.parts[1]) : null;
+  const badge = {
+    notifications: route.name === 'notifications' ? 0 : notes.data?.unread || 0,
+    messages: Math.max(0, (dms.data?.unread || 0) - (openConv && !openConv.request ? openConv.unread || 0 : 0)),
+  };
 
   const ctx = { api, me, profiles, compose: setCompose, mod, setMod, theme, setTheme, reloadMe, closed };
   const r = route;
@@ -111,9 +118,11 @@ function App({ me0 }) {
     : r.name === 'settings' ? html`<${Settings} parts=${r.parts}/>`
     : r.name === 'p' ? html`<${Profile} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : r.name === 'me' ? html`<${Profile} key=${me?.key} id=${me?.key || ''}/>`
+    : r.name === 'u' && (r.parts[2] === 'followers' || r.parts[2] === 'following') ? html`<${Follows} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} dir=${r.parts[2]}/>`
+    : r.name === 'u' ? html`<${Profile} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : r.name === 'post' ? html`<${Thread} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} id=${r.parts[2]}/>`
     : html`<${Home}/>`;
-  const activeName = r.name === 'me' || (r.name === 'p' && r.parts[1] === me?.key) ? 'profile' : r.name === 'post' || r.name === 'p' ? '' : r.name;
+  const activeName = r.name === 'me' || ((r.name === 'p' || r.name === 'u') && r.parts[1] === me?.key) ? 'profile' : r.name === 'post' || r.name === 'p' || r.name === 'u' ? '' : r.name;
   const wide = r.name === 'messages';
 
   const navItem = ([k, label, icon, href]) => html`<a key=${k} class=${'nav-i' + (activeName === k ? ' on' : '')} href=${'#/' + href} aria-current=${activeName === k ? 'page' : null}>
@@ -149,6 +158,7 @@ function App({ me0 }) {
       ${NAV.filter((n) => !BOTTOM.includes(n[0])).map(navItem)}</div></div>`}
     <button class="fab" aria-label="New post" onClick=${() => setCompose({ mode: 'post' })}><${Icon} n="feather"/></button>
     ${compose && html`<${ComposeModal} opts=${compose} onClose=${() => setCompose(null)}/>`}
+    <${HoverCard}/>
     <${OutgoingLinks}/>
     <${Toasts}/>
   <//>`;
