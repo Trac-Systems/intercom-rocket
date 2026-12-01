@@ -255,11 +255,13 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
         return ok(res, { tools: toolsFor(caller) });
       }
       if (path === api + 'events' && method === 'GET') return live(res, auth);
-      const media = /^\/api\/v1\/(avatars|banners)\/([a-f0-9]{64})$/u.exec(path);
+      const media = /^\/api\/v1\/(avatars|banners|cards)\/([a-f0-9]{64})$/u.exec(path);
       if (media && (method === 'GET' || method === 'HEAD')) {
         const [, kind, hash] = media;
-        const image = kind === 'avatars' ? service.avatar(hash) : await service.banner(hash);
-        requireThat(image, 'not_found', kind === 'avatars' ? 'Unknown avatar' : 'Unknown banner');
+        const image = kind === 'cards' ? await service.cardImage(hash, caller) :
+          kind === 'avatars' ? service.avatar(hash) : await service.banner(hash);
+        const label = { avatars: 'avatar', banners: 'banner', cards: 'card image' }[kind];
+        requireThat(image, 'not_found', 'Unknown ' + label);
         res.writeHead(200, { 'content-type': image.type, 'content-length': image.bytes.length });
         return res.end(method === 'HEAD' ? undefined : image.bytes);
       }

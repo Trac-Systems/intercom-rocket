@@ -367,6 +367,20 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_filter_extra_time ON rocket_extra_posts(ts DESC,id DESC,key DESC);
     `);
   },
+}, {
+  id: 'rocket-009',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_post_cards (
+        key TEXT NOT NULL,id TEXT NOT NULL,channel TEXT NOT NULL,event TEXT NOT NULL,
+        ts INTEGER NOT NULL,card TEXT NOT NULL,image TEXT,
+        PRIMARY KEY(key,id,channel), FOREIGN KEY(key,event) REFERENCES rocket_extensions(key,id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_post_cards_image ON rocket_post_cards(image) WHERE image IS NOT NULL;
+      CREATE INDEX rocket_post_cards_event ON rocket_post_cards(key,event);
+      CREATE TABLE rocket_card_images (hash TEXT PRIMARY KEY,bytes BLOB NOT NULL,owned INTEGER NOT NULL);
+    `);
+  },
 }];
 
 export function queries(db) {

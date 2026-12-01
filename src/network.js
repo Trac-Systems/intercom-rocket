@@ -1,7 +1,7 @@
 import { CATCHUP_AGE, CATCHUP_ANSWER_ROWS, CATCHUP_PAGE_INTERVAL, CATCHUP_PAGE_ROWS, RECONNECT_GAP, catchupSince } from '../packages/social/src/catchup.js';
 import { DAY, fields, time } from './shared.js';
 
-const PUBLIC = 'soc/x';
+export const PUBLIC = 'soc/x';
 const DIRECT = 'soc/d/';
 export const COMMUNITY = 'soc/c/';
 const TRANSIENT = 8;

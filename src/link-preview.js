@@ -220,7 +220,8 @@ export class LinkPreviews {
       if (parsed.image) {
         try {
           const imageData = await resource(parsed.image, { ...options, types: imageTypes, cap: IMAGE_LIMIT });
-          image = await abortable(cardThumbnail(imageData.bytes, imageData.type), signal);
+          checkDeadline();
+          image = await abortable(cardThumbnail(imageData.bytes, imageData.type, signal), signal);
         } catch { /* The HTML card remains usable when its thumbnail fails. */ }
       }
       return this.#closed ? null : { card: { ...parsed.card, ...(image && { image: image.hash }) }, image };
