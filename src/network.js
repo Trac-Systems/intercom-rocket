@@ -144,7 +144,7 @@ export class RocketNetwork {
     this.#communityReplay.set(channel, { at: now, timer });
   }
 
-  async sendDirect(recipient, box) {
+  async sendDirect(recipient, box, canSend = () => true) {
     if (this.#closed) return false;
     const channel = DIRECT + recipient;
     const old = this.#transient.get(channel);
@@ -162,7 +162,7 @@ export class RocketNetwork {
       this.#transient.delete(channel);
       this.leave(channel).catch(this.log);
     }, 30_000).unref());
-    return this.transport.send(channel, { t: 'rocket_dm', v: 1, box });
+    return canSend() && this.transport.send(channel, { t: 'rocket_dm', v: 1, box });
   }
 
   #scheduleReplay() {

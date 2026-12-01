@@ -1,13 +1,18 @@
 import sodium from 'sodium-native';
 import { randomUUID } from 'node:crypto';
-import { DAY, digest, fields, id, iso, keys, requireThat, short, time } from './shared.js';
+import { DAY, digest, fields, id, iso, keys, nextRevision, requireThat, revisionValid, short, time } from './shared.js';
 
 const CONVERSATION = /^[a-f0-9]{64}$/u;
 const MAX_PLAIN = 2300;
 const MAX_AGE = 30 * DAY;
 const MAX_QUEUE = 2000;
+const MAX_MESSAGES = 20_000;
+const EDIT_WINDOW = 15 * 60_000;
 const ACK = 'ack';
 const DM = 'dm';
+const EDIT = 'dm_edit';
+const DELETE = 'dm_delete';
+const ROUTE = ['kind', 'sender', 'recipient', 'conversation', 'id'];
 
 function curvePublic(hex) {
   const publicKey = Buffer.alloc(sodium.crypto_box_PUBLICKEYBYTES);
@@ -61,11 +66,22 @@ function validShape(value, from, to) {
   return id(value.group) && (value.title === undefined || short(value.title, 80));
 }
 
+function validChange(value, now) {
+  return id(value.target) && time(value.originalAt) && time(value.at) && value.at >= value.originalAt &&
+    value.at <= now + 5 * 60_000 && value.at >= now - MAX_AGE && time(value.revision) && revisionValid(value.revision, value.at) &&
+    (value.kind === DELETE ? value.text === undefined :
+      value.at - value.originalAt <= EDIT_WINDOW && short(value.text, 1000));
+}
+
 function validMessage(value, from, me, now) {
-  if (!fields(value, ['kind', 'sender', 'recipient', 'conversation', 'id', 'at', 'text', 'payload', 'room']) ||
-    value.sender !== from || value.recipient !== me || !id(value.id) || !CONVERSATION.test(value.conversation)) return false;
-  if (value.kind === ACK) return true;
-  return value.kind === DM && time(value.at) && value.at <= now + 5 * 60_000 &&
+  if (!value || value.sender !== from || value.recipient !== me || !id(value.id) ||
+    typeof value.conversation !== 'string' || !CONVERSATION.test(value.conversation)) return false;
+  if (value.kind === ACK) return fields(value, ROUTE);
+  if (value.kind === EDIT || value.kind === DELETE) {
+    return fields(value, [...ROUTE, 'target', 'originalAt', 'at', 'revision', 'text']) && validChange(value, now);
+  }
+  return value.kind === DM && fields(value, [...ROUTE, 'at', 'text', 'payload', 'room']) &&
+    time(value.at) && value.at <= now + 5 * 60_000 &&
     (value.text === undefined || short(value.text, 1000)) && (value.text !== undefined || value.payload !== undefined) &&
     validShape(value.room, from, me) && conversationId(value.room) === value.conversation;
 }
@@ -158,8 +174,11 @@ export class DirectMessages {
       const m = opened(row.ciphertext, this.#publicKey, this.#secretKey);
       if (!m) return [];
       return [{ id: row.id, conversation, key: row.key, at: iso(row.ts),
-        ...(m.text !== undefined && { untrustedText: m.text }),
-        ...(m.payload !== undefined && { untrustedPayload: m.payload }),
+        ...(row.deleted ? { deleted: true } : {
+          ...(row.edited_at !== null && { editedAt: iso(row.edited_at) }),
+          ...(m.text !== undefined && { untrustedText: m.text }),
+          ...(m.payload !== undefined && { untrustedPayload: m.payload }),
+        }),
         ...(row.key === this.me && { delivery: row.queued ? 'queued' : 'delivered' }) }];
     }) };
   }
@@ -183,6 +202,31 @@ export class DirectMessages {
     return { conversation: this.#view(row, room) };
   }
 
+  #canQueue(n) {
+    return !n || !this.sql(`SELECT 1 FROM (SELECT id FROM rocket_dm_outbox UNION ALL SELECT id FROM rocket_dm_dispatch)
+      LIMIT 1 OFFSET ?`).get(MAX_QUEUE - n);
+  }
+
+  #messageRoom() {
+    return !this.sql('SELECT 1 FROM rocket_dm_messages LIMIT 1 OFFSET ?').get(MAX_MESSAGES - 1);
+  }
+
+  #insertMessage({ conversation, id, author, at, ciphertext, read = false }) {
+    this.sql('INSERT INTO rocket_dm_messages(conversation,id,key,ts,ciphertext,read,sent_at) VALUES(?,?,?,?,?,?,?)')
+      .run(conversation, id, author, Math.min(at, this.now()), ciphertext, +read, at);
+  }
+
+  #message(conversation, id) {
+    return this.sql('SELECT * FROM rocket_dm_messages WHERE conversation=? AND id=?').get(conversation, id);
+  }
+
+  #dispatch(value, recipient) {
+    const now = this.now();
+    this.sql('INSERT INTO rocket_dm_dispatch(conversation,id,recipient,ciphertext,kind,target,due,expires) VALUES(?,?,?,?,?,?,?,?)')
+      .run(value.conversation, value.id, recipient, sealed({ ...value, sender: this.me, recipient }, recipient),
+        value.kind, value.target ?? null, now, now + MAX_AGE);
+  }
+
   send({ conversation, key: to, text, payload }, onQueued) {
     requireThat(Boolean(conversation) !== Boolean(to), 'invalid_argument', 'Give one conversation or recipient key');
     requireThat((text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined),
@@ -199,11 +243,11 @@ export class DirectMessages {
     const recipients = room.members.filter(member => member !== this.me)
       .map(recipient => [recipient, sealed({ ...value, recipient }, recipient)]);
     this.transaction(() => {
-      requireThat(!this.sql('SELECT 1 FROM rocket_dm_outbox LIMIT 1 OFFSET ?').get(MAX_QUEUE - recipients.length),
-        'rate_limited', 'Direct message outbox is full');
+      requireThat(this.#canQueue(recipients.length), 'rate_limited', 'Direct message outbox is full');
+      requireThat(this.#messageRoom(), 'rate_limited', 'Direct message storage is full');
       const row = this.#row(roomId) ?? this.#create(room, false);
       requireThat(!row.request && !row.rejected, 'forbidden', 'Accept the conversation before sending');
-      this.sql('INSERT INTO rocket_dm_messages VALUES(?,?,?,?,?,1)').run(roomId, messageId, this.me, now, own);
+      this.#insertMessage({ conversation: roomId, id: messageId, author: this.me, at: now, ciphertext: own, read: true });
       this.sql('UPDATE rocket_dm_conversations SET last_at=? WHERE id=?').run(now, roomId);
       for (const [recipient, packet] of recipients) {
         this.sql('INSERT INTO rocket_dm_outbox(conversation,id,recipient,ciphertext,due) VALUES(?,?,?,?,?)')
@@ -214,6 +258,87 @@ export class DirectMessages {
     this.changed('dm');
     this.kick();
     return { conversation: roomId, id: messageId, delivery: 'queued' };
+  }
+
+  edit({ conversation, id: target, text }) {
+    const { room } = this.#get(conversation);
+    const row = this.#message(conversation, target);
+    requireThat(row, 'not_found', 'Unknown direct message');
+    requireThat(row.key === this.me, 'forbidden', 'Only the sender may change a direct message');
+    const deleted = text === null;
+    if (row.deleted) {
+      requireThat(deleted, 'conflict', 'The message was deleted');
+      return { conversation, id: target, deleted: true };
+    }
+    const at = this.now();
+    const originalAt = row.sent_at ?? row.ts;
+    requireThat(deleted || at - originalAt <= EDIT_WINDOW, 'conflict', 'The direct message edit window ended');
+    requireThat(deleted || short(text, 1000), 'invalid_argument', 'Invalid direct message text');
+    const value = { kind: deleted ? DELETE : EDIT, conversation, id: randomUUID(), target, at: Math.max(at, originalAt),
+      originalAt, revision: nextRevision(Math.max(at, originalAt), { revision: row.edit_revision }),
+      ...(!deleted && { text }) };
+    const recipients = room.members.filter(member => member !== this.me);
+    this.transaction(() => {
+      if (deleted) this.#dropQueuedEdits(conversation, target);
+      requireThat(this.#canQueue(recipients.length), 'rate_limited', 'Direct message outbox is full');
+      requireThat(this.#applyChange(value, row, this.me), 'too_large', 'Edited text and payload exceed the encrypted limit');
+      for (const recipient of recipients) this.#dispatch(value, recipient);
+    });
+    this.changed('dm');
+    this.kick();
+    return { conversation, id: target, ...(deleted ? { deleted: true } : { editedAt: iso(value.at) }) };
+  }
+
+  #dropQueuedEdits(conversation, target) {
+    this.sql("DELETE FROM rocket_dm_dispatch WHERE conversation=? AND target=? AND kind='dm_edit'").run(conversation, target);
+  }
+
+  #applyChange(value, row, author) {
+    if (row.key !== author) return false;
+    const original = opened(row.ciphertext, this.#publicKey, this.#secretKey);
+    if (!original || (row.sent_at ?? original.at ?? row.ts) !== value.originalAt) return false;
+    if (row.deleted || value.kind === EDIT && (value.revision < row.edit_revision ||
+        value.revision === row.edit_revision && value.id <= row.edit_event)) return true;
+    const deleted = value.kind === DELETE;
+    const body = deleted ? {} : { text: value.text, payload: original.payload };
+    if (Buffer.byteLength(JSON.stringify(body)) > MAX_PLAIN) return false;
+    const ciphertext = sealed(body, this.me);
+    this.sql(`UPDATE rocket_dm_messages SET ciphertext=?,sent_at=?,edited_at=?,edit_revision=?,edit_event=?,deleted=?
+      WHERE conversation=? AND id=?`).run(ciphertext, value.originalAt, deleted ? null : value.at,
+      value.revision, value.id, +deleted, value.conversation, value.target);
+    return true;
+  }
+
+  #pendingChange(value, author, box) {
+    const { conversation, target, id, originalAt, at, revision, kind } = value;
+    const prior = this.sql('SELECT 1 FROM rocket_dm_pending_changes WHERE conversation=? AND target=? AND author=?')
+      .get(conversation, target, author);
+    if (!prior && (this.sql('SELECT 1 FROM rocket_dm_pending_changes WHERE author=? LIMIT 1 OFFSET 31').get(author) ||
+        this.sql('SELECT 1 FROM rocket_dm_pending_changes LIMIT 1 OFFSET 1999').get())) return false;
+    this.sql(`INSERT INTO rocket_dm_pending_changes VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation,target,author)
+      DO UPDATE SET id=excluded.id,original_at=excluded.original_at,at=excluded.at,revision=excluded.revision,
+        deleted=excluded.deleted,ciphertext=excluded.ciphertext WHERE (excluded.deleted,excluded.revision,excluded.id)>
+        (rocket_dm_pending_changes.deleted,rocket_dm_pending_changes.revision,rocket_dm_pending_changes.id)`)
+      .run(conversation, target, author, id, originalAt, at, revision, +(kind === DELETE), box);
+    return true;
+  }
+
+  #applyPending(conversation, id, author) {
+    const row = this.sql('DELETE FROM rocket_dm_pending_changes WHERE conversation=? AND target=? AND author=? RETURNING ciphertext')
+      .get(conversation, id, author);
+    if (!row) return;
+    const value = opened(row.ciphertext, this.#publicKey, this.#secretKey);
+    if (value) this.#applyChange(value, this.#message(conversation, id), author);
+  }
+
+  #receiveChange(value, box) {
+    const { conversation, target, sender } = value;
+    const row = this.#row(conversation);
+    const room = row && this.#room(row);
+    if (row ? row.rejected || !this.#allowed(room) || !room.members.includes(sender) :
+      conversationId(shape([sender, this.me])) !== conversation) return false;
+    const original = this.#message(conversation, target);
+    return original ? this.#applyChange(value, original, sender) : this.#pendingChange(value, sender, box);
   }
 
   request({ conversation, accept }) {
@@ -251,8 +376,18 @@ export class DirectMessages {
     if (!validMessage(value, envelope.from, this.me, now)) return;
     const { conversation, id: messageId, sender, room } = value;
     if (value.kind === ACK) {
-      if (this.sql('DELETE FROM rocket_dm_outbox WHERE conversation=? AND id=? AND recipient=?')
-        .run(conversation, messageId, sender).changes) this.changed('dm');
+      const original = this.sql('DELETE FROM rocket_dm_outbox WHERE conversation=? AND id=? AND recipient=?')
+        .run(conversation, messageId, sender);
+      const dispatch = this.sql('DELETE FROM rocket_dm_dispatch WHERE conversation=? AND id=? AND recipient=?')
+        .run(conversation, messageId, sender);
+      if (original.changes || dispatch.changes) this.changed('dm');
+      return;
+    }
+    if (value.kind === EDIT || value.kind === DELETE) {
+      if (this.#receiveChange(value, envelope.message.box)) {
+        this.#ack(value);
+        this.changed('dm');
+      }
       return;
     }
     if (!this.#allowed(room)) return;
@@ -263,19 +398,23 @@ export class DirectMessages {
       if (row?.rejected || (row && JSON.stringify(this.#room(row)) !== JSON.stringify(room))) return;
       if (!row && this.sql('SELECT 1 FROM rocket_dm_conversations WHERE request=1 LIMIT 1 OFFSET 99').get()) return;
       if (row?.request && this.sql('SELECT 1 FROM rocket_dm_messages WHERE conversation=? LIMIT 1 OFFSET 19').get(conversation)) return;
-      if (this.sql('SELECT 1 FROM rocket_dm_messages LIMIT 1 OFFSET 19999').get()) return;
+      if (!this.#messageRoom()) return;
       this.transaction(() => {
         if (!row) this.#create(room, !this.followed(sender));
-        this.sql('INSERT INTO rocket_dm_messages VALUES(?,?,?,?,?,0)')
-          .run(conversation, messageId, sender, Math.min(value.at, now), envelope.message.box);
+        this.#insertMessage({ conversation, id: messageId, author: sender, at: value.at, ciphertext: envelope.message.box });
+        this.#applyPending(conversation, messageId, sender);
         this.sql('UPDATE rocket_dm_conversations SET last_at=max(last_at,?),unread=unread+1 WHERE id=?').run(now, conversation);
         this.notify({ id: 'dm/' + conversation + '/' + messageId, kind: DM, key: sender, ts: now, conversation });
       });
       this.changed('dm', 'notifications');
     }
+    this.#ack(value);
+  }
+
+  #ack({ conversation, id, sender }) {
     this.onCommit(() => {
       if (this.#acks.size < 128) {
-        this.#acks.set(conversation + '/' + messageId, { kind: ACK, sender: this.me, recipient: sender, conversation, id: messageId });
+        this.#acks.set(conversation + '/' + id + '/' + sender, { kind: ACK, sender: this.me, recipient: sender, conversation, id });
       }
     });
   }
@@ -295,18 +434,26 @@ export class DirectMessages {
       }
     }
     const now = this.now();
-    const pending = this.sql('SELECT * FROM rocket_dm_outbox WHERE due<=? ORDER BY due LIMIT 8').all(now);
+    await this.#flushQueue('rocket_dm_dispatch', now);
+    await this.#flushQueue('rocket_dm_outbox', now);
+  }
+
+  async #flushQueue(table, now) {
+    const dispatch = table === 'rocket_dm_dispatch';
+    const pending = this.sql(`SELECT * FROM ${table} WHERE due<=? ${dispatch ? 'AND expires>?' : ''} ORDER BY due LIMIT 8`)
+      .all(...(dispatch ? [now, now] : [now]));
     this.transaction(() => {
       for (const row of pending) {
         const delay = Math.min(300_000, 3_000 * 2 ** Math.min(row.attempt, 7));
-        this.sql('UPDATE rocket_dm_outbox SET due=?,attempt=attempt+1 WHERE conversation=? AND id=? AND recipient=?')
+        this.sql(`UPDATE ${table} SET due=?,attempt=attempt+1 WHERE conversation=? AND id=? AND recipient=?`)
           .run(now + delay, row.conversation, row.id, row.recipient);
       }
     });
     for (const row of pending) {
       if (this.blocked(row.recipient)) continue;
       try {
-        await this.network.sendDirect(row.recipient, row.ciphertext);
+        await this.network.sendDirect(row.recipient, row.ciphertext, () => !this.blocked(row.recipient) &&
+          !!this.sql(`SELECT 1 FROM ${table} WHERE conversation=? AND id=? AND recipient=?`).get(row.conversation, row.id, row.recipient));
       } catch {
         // The durable outbox owns retry timing.
       }
@@ -314,6 +461,10 @@ export class DirectMessages {
   }
 
   expire(now) {
+    this.sql(`DELETE FROM rocket_dm_dispatch WHERE (conversation,id,recipient) IN (
+      SELECT conversation,id,recipient FROM rocket_dm_dispatch WHERE expires<=? ORDER BY expires LIMIT 1024)`).run(now);
+    this.sql(`DELETE FROM rocket_dm_pending_changes WHERE (conversation,target,author) IN (
+      SELECT conversation,target,author FROM rocket_dm_pending_changes WHERE at<? ORDER BY at LIMIT 1024)`).run(now - MAX_AGE);
     this.sql(`DELETE FROM rocket_dm_messages WHERE rowid IN (
       SELECT m.rowid FROM rocket_dm_messages m WHERE m.read=1 AND m.ts<? AND
       NOT EXISTS(SELECT 1 FROM rocket_dm_outbox o WHERE o.conversation=m.conversation AND o.id=m.id) LIMIT 1024)`).run(now - MAX_AGE);

@@ -308,6 +308,32 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_community_transition_time ON rocket_community_transitions(id,ts DESC,revision DESC,event DESC);
     `);
   },
+}, {
+  id: 'rocket-006',
+  up(db) {
+    db.exec(`
+      ALTER TABLE rocket_dm_messages ADD COLUMN sent_at INTEGER;
+      ALTER TABLE rocket_dm_messages ADD COLUMN edited_at INTEGER;
+      ALTER TABLE rocket_dm_messages ADD COLUMN edit_revision INTEGER;
+      ALTER TABLE rocket_dm_messages ADD COLUMN edit_event TEXT;
+      ALTER TABLE rocket_dm_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE rocket_dm_dispatch (
+        conversation TEXT NOT NULL,id TEXT NOT NULL,recipient TEXT NOT NULL,ciphertext TEXT NOT NULL,
+        kind TEXT NOT NULL,target TEXT,due INTEGER NOT NULL,expires INTEGER NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(conversation,id,recipient)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_dm_dispatch_due ON rocket_dm_dispatch(due);
+      CREATE INDEX rocket_dm_dispatch_expiry ON rocket_dm_dispatch(expires);
+      CREATE INDEX rocket_dm_dispatch_target ON rocket_dm_dispatch(conversation,target,kind);
+      CREATE TABLE rocket_dm_pending_changes (
+        conversation TEXT NOT NULL,target TEXT NOT NULL,author TEXT NOT NULL,id TEXT NOT NULL,
+        original_at INTEGER NOT NULL,at INTEGER NOT NULL,revision INTEGER NOT NULL,deleted INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,PRIMARY KEY(conversation,target,author)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_dm_pending_age ON rocket_dm_pending_changes(at);
+      CREATE INDEX rocket_dm_pending_author ON rocket_dm_pending_changes(author);
+    `);
+  },
 }];
 
 export function queries(db) {

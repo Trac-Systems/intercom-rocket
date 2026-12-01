@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { performance } from 'node:perf_hooks';
 import { createMemoryHub, keyFromSeed, MemoryTransport } from '@gator/net';
 import { OWNER, startRocket } from '../src/rocket.js';
 import { callTool } from '../src/tools.js';
@@ -55,11 +56,11 @@ export async function tool(node, name, args = {}, caller = OWNER) {
 }
 
 export async function until(read, { timeout = 15000, interval = 100 } = {}) {
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   do {
     const result = await read();
     if (result) return result;
     await delay(interval);
-  } while (Date.now() < end);
+  } while (performance.now() < end);
   assert.fail('Condition did not become true');
 }

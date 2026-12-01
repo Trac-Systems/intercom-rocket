@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fixture, tool, until } from './fixture.js';
+import { fixture, tool, until, wallet } from './fixture.js';
 import { OWNER } from '../src/rocket.js';
 import { callTool } from '../src/tools.js';
 
@@ -116,4 +116,55 @@ test('founder closure keeps history readable and deletion survives legacy metada
   assert.equal(await listing(c), undefined);
   assert.equal(await listing(b), undefined);
   assert.deepEqual(await tool(a, 'community_delete', { id }), { deleted: true });
+});
+
+test('only the DM sender can edit within 15 minutes and delete a retained message', async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const env = await fixture(t);
+  const a = await env.node('dm-author');
+  const b = await env.node('dm-recipient');
+  const { conversation, id } = await tool(a, 'dm_send', { key: b.publicKey, text: 'Meet at eight', payload: { day: 2 } });
+  const ref = { conversation, id };
+  await until(async () => (await tool(b, 'dm_conversations', { requests: true })).conversations.some(row => row.id === conversation));
+  const message = async node => (await tool(node, 'dm_messages', { conversation })).messages.find(row => row.id === id);
+  assert.equal((await message(b)).untrustedText, 'Meet at eight');
+  await error(b, 'dm_edit', { ...ref, text: 'Other author' }, 'forbidden');
+  await error(b, 'dm_delete', ref, 'forbidden');
+  await error(a, 'dm_edit', { ...ref, text: 'a'.repeat(1001) }, 'invalid_argument');
+  t.mock.timers.setTime(start + 15 * 60_000);
+  const { editedAt } = await tool(a, 'dm_edit', { ...ref, text: 'Meet at nine' });
+  const edited = await until(async () => {
+    const row = await message(b);
+    return row?.editedAt && row;
+  });
+  assert.equal(edited.editedAt, editedAt);
+  assert.equal(edited.untrustedText, 'Meet at nine');
+  assert.deepEqual(edited.untrustedPayload, { day: 2 });
+  assert.equal(edited.at, new Date(start).toISOString());
+  t.mock.timers.setTime(start + 15 * 60_000 + 1);
+  await error(a, 'dm_edit', { ...ref, text: 'Too late' }, 'conflict');
+  await tool(a, 'dm_delete', ref);
+  const tombstone = await until(async () => {
+    const row = await message(b);
+    return row?.deleted && row;
+  });
+  assert.deepEqual(tombstone, { ...ref, key: a.publicKey, at: new Date(start).toISOString(), deleted: true });
+  assert.equal((await message(a)).deleted, true);
+  await error(a, 'dm_edit', { ...ref, text: 'After deletion' }, 'conflict');
+});
+
+test('a queued DM deletion can arrive before its compatible original', async t => {
+  const env = await fixture(t);
+  const a = await env.node('offline-dm-author');
+  const identity = wallet();
+  const key = identity.publicKey.toString('hex');
+  const { conversation, id } = await tool(a, 'dm_send', { key, text: 'Remove before delivery' });
+  await tool(a, 'dm_delete', { conversation, id });
+  const b = await env.node('offline-dm-recipient', { wallet: identity });
+  await until(async () => (await tool(b, 'dm_conversations', { requests: true })).conversations.some(row => row.id === conversation));
+  const [message] = (await tool(b, 'dm_messages', { conversation })).messages;
+  assert.equal(message.id, id);
+  assert.equal(message.deleted, true);
+  assert.equal(message.untrustedText, undefined);
 });

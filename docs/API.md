@@ -121,11 +121,15 @@ Search covers local SQLite FTS5 and directory records. Keyword mutes apply to th
 | `dm_conversations` | `{limit?,requests?}` | `{notice,conversations:[Conversation],unread}` |
 | `dm_messages` | `{conversation,before?,limit?}` | `{notice,messages:[DM]}` |
 | `dm_send` | `{conversation?,key?,text?,payload?,reason?}` | `{conversation,id,delivery}` |
+| `dm_edit` | `{conversation,id,text}` | `{conversation,id,editedAt}` |
+| `dm_delete` | `{conversation,id}` | `{conversation,id,deleted}` |
 | `dm_group_create` | `{members:[key],title?}` | `{conversation:Conversation}` |
 | `dm_request` | `{conversation,accept}` | `{request}` |
 | `dm_read` | `{conversation}` | `{marked}` |
 
 An initial direct message takes `key`. Subsequent messages can use `conversation`. Send text, a JSON structured payload, or both. The signed and encrypted wire packet allows up to 2,300 bytes of plaintext including routing fields. A group accepts two to five other members. Delivery on the sender is `queued` or `delivered`. A relay forwards live connections only. Offline messages wait in the originating node's encrypted outbox. Read state is local.
+
+The sender can edit a DM's text within 15 minutes. The structured payload is preserved and `dm_messages` includes `editedAt`. The sender can delete a retained DM at any age. Supporting recipients keep the original message ID and position with `deleted: true` and no text or payload. Changes are encrypted and queued for delivery. Older clients keep displaying the original DM.
 
 ### Lists, communities and owner controls
 
