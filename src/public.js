@@ -90,7 +90,8 @@ export class PublicEvents {
     const community = isCommunity && this.communityRow(channel.slice(COMMUNITY.length));
     if (isCommunity && (!community || !community.joined)) return;
     if (m.kind === 'community_post' &&
-      this.sql(`SELECT ${closedAt('?1', '?2', true)} AS closed`).get(community.id, ts).closed) return;
+      this.sql(`SELECT ${closedAt(':community', ':postedAt', true)} AS closed`)
+        .get({ ':community': community.id, ':postedAt': ts }).closed) return;
     if (m.kind === 'community_moderation' && community.key !== from && !JSON.parse(community.moderators).includes(from)) return;
     if (m.kind === 'edit') {
       const originalAt = this.originalTime({ key: from, id: m.id });

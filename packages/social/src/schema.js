@@ -110,4 +110,10 @@ export const migrations = [{
       ALTER TABLE posts ADD COLUMN source_ts INTEGER;
     `);
   }
+}, {
+  id: 'social-008',
+  up(db) {
+    db.exec(`CREATE INDEX social_public_history ON posts(ts,id,key)
+      WHERE t='post' AND channel='soc/u/' || key`);
+  }
 }];

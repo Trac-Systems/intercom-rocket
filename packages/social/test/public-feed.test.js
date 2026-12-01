@@ -151,7 +151,7 @@ test('a peer subscribed only to legacy channels exchanges ordinary owner posts i
   assert.ok(!legacy.channels().includes('soc/all'));
 });
 
-test('a want elicits at most 20 recent visible owner posts, with durable want and answer cooldowns', async t => {
+test('a legacy want elicits at most 20 recent visible posts, and the answer cooldown survives restart', async t => {
   const { peer, hub, root } = await fixture(t);
   const advance = clock(t, hub);
   t.mock.method(Math, 'random', () => 0);
@@ -168,11 +168,13 @@ test('a want elicits at most 20 recent visible owner posts, with durable want an
   a.social.mute(muted.publicKey);
   root.deliver(root.envelope('soc/p/gator', { t: 'post', v: 1, text: 'Root product on a different lane' }));
   const start = shares(hub).length;
-  const b = await peer(generous);
-  const wants = () => hub.envelopes.filter(e => e.from === b.key && e.message.t === 'want').length;
-  assert.equal(wants(), 1);
+  const legacy = hub.peer();
+  await legacy.join('soc/all', { verifySignature: true, maxReceiveBytes: 4096 });
+  const bNet = hub.peer(), send = bNet.send.bind(bNet);
+  bNet.send = (channel, message) => message.t === 'want' || send(channel, message);
+  const b = await peer(generous, bNet);
   assert.deepEqual(latest(b.social), []);
-  const ask = body => b.net.send('soc/all', { t: 'want', v: 1, ...body });
+  const ask = body => legacy.send('soc/all', { t: 'want', v: 1, ...body });
   ask({});
   await advance(1999);
   assert.equal(shares(hub).length, start);
@@ -180,27 +182,117 @@ test('a want elicits at most 20 recent visible owner posts, with durable want an
   assert.deepEqual(shares(hub).slice(start).map(e => e.message.original.id), expected.slice(0, 20));
   assert.deepEqual(latest(b.social).map(r => r.id), expected.slice(0, 20));
   assert.deepEqual(b.social.timeline(), []);
+  b.social.mute(legacy.publicKey);
   await a.social.close();
+  const publish = a.net.send.bind(a.net);
+  a.net.send = (channel, message) => message.t === 'want' || publish(channel, message);
   a.social = new Social(a.args);
   await a.social.ready;
-  await b.social.close();
-  b.social = new Social(b.args);
-  await b.social.ready;
-  assert.equal(wants(), 2, 'only the explicit extra want; restart did not send another');
   const lastTs = latest(b.social)[0].ts;
-  await advance(600000 - 1);
+  await advance(8 * 60_000);
   ask({});
   await advance(2000);
   assert.equal(shares(hub).length, start + 20);
   ask({ since: lastTs });
-  await advance(2000);
+  await advance(118_000 - 1);
+  assert.equal(shares(hub).length, start + 20);
+  await advance(1);
   assert.deepEqual(shares(hub).slice(start + 20).map(e => e.message.original.id), expected.slice(0, 1));
-  await advance(30 * 60000);
-  const before = wants();
+});
+
+test('a restart requests the latest public timestamp with overlap and an old peer can answer it', async t => {
+  const { peer, hub } = await fixture(t);
+  const b = await peer();
+  const legacy = hub.peer();
+  await legacy.join('soc/all', { verifySignature: true, maxReceiveBytes: 4096 });
+  const baseline = post(legacy, 'Already seen');
+  share(legacy, baseline);
   await b.social.close();
+  hub.now += 3 * 60_000; // Inside the maintenance cooldown.
+  const missed = post(legacy, 'From an old peer');
+  legacy.on('message', (_, { from, message }) => {
+    if (from !== b.key || message.t !== 'want' || message.v !== 1) return;
+    // v0.1.0–v0.1.5 accept only these fields and honor the optional lower timestamp.
+    assert.deepEqual(message, { t: 'want', v: 1, since: baseline.ts - 120_000 });
+    if (missed.ts >= message.since) share(legacy, missed);
+  });
   b.social = new Social(b.args);
   await b.social.ready;
-  assert.equal(wants(), before + 1);
+  assert.deepEqual(latest(b.social).map(row => row.id), [missed.id, baseline.id]);
+});
+
+test('a public reader with an existing timeline catches up on 60 posts from one author over two days', async t => {
+  const { peer, hub } = await fixture(t);
+  const advance = clock(t, hub);
+  t.mock.method(Math, 'random', () => 0);
+  const author = await peer(), reader = await peer();
+  let online = true;
+  const peerCount = reader.net.peerCount.bind(reader.net);
+  reader.net.peerCount = () => online ? peerCount() : 0;
+  const connect = async value => {
+    online = value;
+    if (online) hub.peers.add(reader.net);
+    else hub.peers.delete(reader.net);
+    reader.net.emit('peer', reader.net.peerCount());
+    await turn();
+  };
+  await author.social.post('Before gap');
+  const [baseline] = latest(reader.social);
+  await advance(2000);
+  const wants = () => hub.envelopes.filter(e => e.from === reader.key && e.message.t === 'want');
+  await connect(false);
+  await advance(120_000);
+  await connect(true);
+  assert.equal(wants().length, 1, 'a brief disconnect sends no want');
+  await connect(false);
+  const missed = [];
+  for (let i = 0; i < 60; i++) {
+    await advance(2 * DAY / 60);
+    assert.ok(await author.social.post('Entry ' + i));
+    missed.push(shares(hub).at(-1).message.original.id);
+  }
+  assert.deepEqual(latest(reader.social).map(row => row.id), [baseline.id]);
+  await connect(true);
+  assert.equal(wants().length, 2);
+  assert.deepEqual(wants().at(-1).message, { t: 'want', v: 1, since: baseline.ts - 120_000 });
+  await advance(2000);
+  assert.equal(latest(reader.social).length, 8, 'only the first bounded page arrived');
+  for (let i = 0; i < 160; i++) await advance(30_000);
+  for (const id of missed) assert.ok(reader.social.postByReference({ key: author.key, id }), id);
+});
+
+test('paging has a bounded total and byte budget even when one peer spams wants', async t => {
+  const { peer, hub } = await fixture(t);
+  const advance = clock(t, hub);
+  t.mock.method(Math, 'random', () => 0);
+  const holder = await peer();
+  const asker = hub.peer();
+  await asker.join('soc/all', { verifySignature: true, maxReceiveBytes: 4096 });
+  const start = hub.now;
+  share(holder.net, post(holder.net, 'Outside lookback', { ts: start - 7 * DAY - 1 }));
+  const boundary = post(holder.net, 'At the lookback limit', { ts: start - 7 * DAY });
+  share(holder.net, boundary);
+  for (let i = 0; i < 13; i++) {
+    const author = hub.peer();
+    for (let j = 0; j < 8; j++) share(author, post(author, 'Entry ' + j));
+  }
+  const before = shares(hub).length;
+  const ask = () => asker.send('soc/all', { t: 'want', v: 1, since: 0 });
+  ask();
+  await advance(2000);
+  for (let i = 0; i < 14; i++) {
+    for (let j = 0; j < 8; j++) ask();
+    await advance(30_000);
+  }
+  const replay = shares(hub).slice(before);
+  assert.equal(replay.length, 96);
+  assert.equal(replay[0].message.original.id, boundary.id);
+  assert.ok(replay.every(e => e.message.original.ts >= start - 7 * DAY));
+  for (const { ts } of replay) {
+    const minute = replay.filter(e => e.ts > ts - 60_000 && e.ts <= ts);
+    assert.ok(minute.length <= 16);
+    assert.ok(minute.reduce((bytes, e) => bytes + Buffer.byteLength(JSON.stringify(e)), 0) <= 64 * 1024);
+  }
 });
 
 test('three holders suppress shares heard after the same want, including shares in its arrival millisecond', async t => {

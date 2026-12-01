@@ -202,6 +202,14 @@ export class FeedStore {
     return this.sql(`SELECT key,id,envelope FROM ${visiblePosts} WHERE t='post' AND channel='soc/u/' || key
       AND ts>=? ORDER BY ts DESC,id DESC,key DESC LIMIT 20`).all(since);
   }
+  latestPublicPost() {
+    return this.sql(`SELECT ts FROM posts WHERE t='post' AND channel='soc/u/' || key ORDER BY ts DESC LIMIT 1`).get()?.ts;
+  }
+  publicPostPage(since, until, cursor, limit) {
+    return this.sql(`SELECT key,id,ts,envelope,target_key FROM posts WHERE t='post' AND channel='soc/u/' || key
+      AND (ts,id,key)>(?,?,?) AND ts<=? ORDER BY ts,id,key LIMIT ?`)
+      .all(cursor?.ts ?? since, cursor?.id ?? '', cursor?.key ?? '', until, limit);
+  }
   revoked(id) {
     return !!this.sql('SELECT 1 FROM social_revocations WHERE root=? AND id=?').get(this.rootKey, id);
   }
