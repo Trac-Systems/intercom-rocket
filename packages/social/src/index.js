@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { writeFiles } from './agents.js';
 import { avatarRoom, parseAvatar } from './avatar.js';
+import { CATCHUP_AGE, CATCHUP_ANSWER_ROWS, CATCHUP_PAGE_INTERVAL, CATCHUP_PAGE_ROWS, RECONNECT_GAP, catchupSince } from './catchup.js';
 import { CardProofs } from './proofs.js';
 import { BOUNDS, DAY, FOLLOW_CAP, HOUR, PRODUCTS, isKey, lane, policyFor, settingsFor } from './policy.js';
 import { LANE_LIMITS } from './retention.js';
@@ -24,6 +25,7 @@ const ELSEWHERE_WINDOW = 10 * 60000;
 const WANT_INTERVAL = 30 * 60000;
 const ANSWER_INTERVAL = 10 * 60000;
 const PUBLIC_SEEN_CAP = 1024;
+const CATCHUP_DEADLINE = 2 * HOUR;
 
 /**
  * @typedef {{id:string, key:string}} PostRef
@@ -68,7 +70,11 @@ export class Social extends EventEmitter {
   #sendLedger;
   #elsewhere = null;
   #answer;
-  #onFirstPeer;
+  #lastCatchupPage = -Infinity;
+  #onPeer;
+  #offlineAt;
+  #offlineSince;
+  #returnSince;
   #pending = [];
   #flushTimer;
 
@@ -132,6 +138,7 @@ export class Social extends EventEmitter {
           this.#store.prune(this.now());
           this.#store.retention.initialize();
         });
+        this.#returnSince = catchupSince(this.now(), this.#store.latestPublicPost());
         await this.#sync();
         if (this.#sendLedger) {
           // A fresh data directory may have received only the signing key. Seed its profile using
@@ -142,17 +149,15 @@ export class Social extends EventEmitter {
             for (const envelope of this.#sendLedger.ownCards()) this.#receive(envelope.channel, envelope);
           }
         }
-        // A broadcast to zero peers has only a local echo. Wait for discovery on an isolated start.
-        if (!this.#closed && transport.peerCount?.() === 0) {
-          this.#onFirstPeer = count => {
-            if (!count) return;
-            transport.off('peer', this.#onFirstPeer);
-            this.#enqueue(() => this.#requestPosts()).catch(err => this.#warn(err));
-          };
-          transport.on('peer', this.#onFirstPeer);
-        } else if (!this.#closed) await this.#requestPosts();
+        if (!this.#closed) {
+          this.#onPeer = count => this.#peerChanged(count);
+          transport.on('peer', this.#onPeer);
+          if (transport.peerCount?.() === 0) this.#peerChanged(0);
+          else await this.#requestPosts();
+        }
       } catch (err) {
         transport.off('message', this.#onMessage);
+        if (this.#onPeer) transport.off('peer', this.#onPeer);
         clearTimeout(this.#answer?.timer);
         this.#answer = null;
         for (const channel of this.#joined.keys()) await this.#leave(channel);
@@ -379,37 +384,103 @@ export class Social extends EventEmitter {
       if (!await this.#send('soc/all', { t: 'share', v: 1, original }, true)) this.#warn(new Error('Public share send failed'));
     } catch (err) { this.#warn(err); }
   }
-  async #requestPosts({ onlyIfEmpty = false } = {}) {
+  #peerChanged(count) {
     const now = this.now();
-    if (this.#closed || this.transport.peerCount?.() === 0 ||
-        now - (this.#store.state('publicWantAt') ?? -Infinity) < WANT_INTERVAL) return;
-    if (onlyIfEmpty && this.#store.timeline({ scope: 'latest', limit: 1 }).length) return;
+    if (!count) {
+      if (this.#offlineAt === undefined) {
+        this.#offlineAt = now;
+        this.#offlineSince = catchupSince(now, this.#store.latestPublicPost());
+        clearTimeout(this.#answer?.timer);
+        this.#answer = null;
+      }
+      return;
+    }
+    if (now - this.#offlineAt >= RECONNECT_GAP) {
+      this.#returnSince = Math.min(this.#returnSince ?? Infinity, this.#offlineSince);
+    }
+    this.#offlineAt = undefined;
+    if (this.#returnSince !== undefined) this.#enqueue(() => this.#requestPosts()).catch(err => this.#warn(err));
+  }
+  async #requestPosts() {
+    const now = this.now();
+    if (this.#closed || this.transport.peerCount?.() === 0) return;
+    const pending = this.#returnSince;
+    if (pending === undefined && (now - (this.#store.state('publicWantAt') ?? -Infinity) < WANT_INTERVAL ||
+        this.#store.timeline({ scope: 'latest', limit: 1 }).length)) return;
+    const since = Math.max(now - CATCHUP_AGE, pending ?? catchupSince(now));
     try {
-      if (await this.#send('soc/all', { t: 'want', v: 1 }, true)) this.#store.setState('publicWantAt', now);
+      if (await this.#send('soc/all', { t: 'want', v: 1, since }, true)) {
+        this.#store.setState('publicWantAt', now);
+        if (this.#returnSince === pending) this.#returnSince = undefined;
+      }
     } catch (err) { this.#warn(err); }
   }
-  #scheduleAnswer(at, since = 0) {
-    if (this.#answer || at - (this.#store.state('publicAnswerAt') ?? -Infinity) < ANSWER_INTERVAL) return;
-    const answer = { seen: new Map() };
+  #scheduleAnswer(at, since) {
+    if (this.#answer) {
+      // A returning peer can extend a pending answer before the first page is read.
+      if (!this.#answer.started && since !== undefined) {
+        this.#answer.since = Math.min(this.#answer.since ?? Infinity, since);
+        this.#answer.until = at;
+      }
+      return;
+    }
+    const cooldown = (this.#store.state('publicAnswerAt') ?? -Infinity) + ANSWER_INTERVAL - at;
+    if (cooldown > 0 && since === undefined) return;
+    const answer = { at, since, until: at, seen: new Map(), authors: new Map(), remaining: CATCHUP_ANSWER_ROWS };
     this.#answer = answer;
+    this.#queueAnswer(answer, Math.max(cooldown, 2000 + Math.floor(Math.random() * 10001)));
+  }
+  #queueAnswer(answer, delay) {
     answer.timer = setTimeout(() => {
       this.#enqueue(async () => {
+        if (this.#answer !== answer) return;
+        let next;
         try {
-          const now = this.now();
-          if (this.#closed || now - at >= HOUR) return;
-          let answering = false;
-          for (const row of this.#store.recentPublicPosts(Math.max(since, now - 7 * DAY))) {
-            if (this.#closed || answer.seen.get(row.key + '/' + row.id) >= at) continue;
-            if (!answering) {
-              this.#store.setState('publicAnswerAt', now);
-              answering = true;
-            }
-            await this.#share(JSON.parse(row.envelope));
+          next = await this.#answerPosts(answer);
+        } finally {
+          if (this.#answer === answer) {
+            if (next === undefined) this.#answer = null;
+            else this.#queueAnswer(answer, next);
           }
-        } finally { this.#answer = null; }
+        }
       }).catch(err => this.#warn(err));
-    }, 2000 + Math.floor(Math.random() * 10001));
-    answer.timer.unref();
+    }, delay).unref();
+  }
+  async #answerPosts(answer) {
+    const now = this.now();
+    if (this.#closed || this.transport.peerCount?.() === 0 || now - answer.at >= CATCHUP_DEADLINE) return;
+    answer.started = true;
+    const paged = answer.since !== undefined;
+    const since = Math.max(answer.since ?? 0, (paged ? answer.at : now) - CATCHUP_AGE);
+    const limit = Math.min(CATCHUP_PAGE_ROWS, answer.remaining);
+    const wait = this.#lastCatchupPage + CATCHUP_PAGE_INTERVAL - now;
+    if (paged && wait > 0) return wait;
+    if (paged) this.#lastCatchupPage = now;
+    const rows = paged ? this.#store.publicPostPage(since, answer.until, answer.cursor, limit) : this.#store.recentPublicPosts(since);
+    // Keep headroom for live posts and respect the normal receipt and near-duplicate windows.
+    const authorLimit = Math.max(1, Math.min(BOUNDS.rates.posts[0], this.#rates().posts) - 2);
+    const authorWindow = Math.max(ANSWER_INTERVAL, this.limits.windowMs, this.limits.nearDuplicateMs);
+    for (const row of rows) {
+      if (this.#answer !== answer || this.transport.peerCount?.() === 0) return;
+      const skip = answer.seen.get(row.key + '/' + row.id) >= answer.at ||
+        (paged && (this.#store.hidden(row.key) || row.target_key && this.#store.hidden(row.target_key)));
+      if (!skip) {
+        if (paged) {
+          const sent = (answer.authors.get(row.key) ?? []).filter(at => at > now - authorWindow);
+          if (sent.length >= authorLimit) return Math.max(CATCHUP_PAGE_INTERVAL, sent[0] + authorWindow - now);
+          sent.push(now);
+          answer.authors.set(row.key, sent);
+        }
+        if (!answer.sending) {
+          this.#store.setState('publicAnswerAt', now);
+          answer.sending = true;
+        }
+        await this.#share(JSON.parse(row.envelope));
+      }
+      answer.cursor = row;
+      answer.remaining--;
+    }
+    if (paged && rows.length === limit && answer.remaining) return CATCHUP_PAGE_INTERVAL;
   }
   async #publish(fn) {
     await this.ready;
@@ -594,7 +665,7 @@ export class Social extends EventEmitter {
       this.#store.transaction(() => this.#store.prune(now));
       try {
         await this.#sync();
-        await this.#requestPosts({ onlyIfEmpty: true });
+        await this.#requestPosts();
         for (const row of this.#store.sql('SELECT * FROM social_outbox ORDER BY ts DESC,slot').all()) {
           if (row.last_sent > now - (row.slot === 'card' ? 6 * HOUR : DAY)) continue;
           if (this.transport.rebroadcast(JSON.parse(row.envelope))) {
@@ -611,7 +682,7 @@ export class Social extends EventEmitter {
     if (!this.#closing) {
       this.#flush();
       this.#closed = true;
-      if (this.#onFirstPeer) this.transport.off('peer', this.#onFirstPeer);
+      if (this.#onPeer) this.transport.off('peer', this.#onPeer);
       clearTimeout(this.#answer?.timer);
       this.#answer = null;
       this.#proofs.close();
