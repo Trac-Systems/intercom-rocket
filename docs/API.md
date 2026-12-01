@@ -88,7 +88,9 @@ Poll and reaction counts reflect only observations on the local node. Media foll
 
 Default scope is `following`. For You is a local 48-hour view. Impressions prefer unseen candidates for 30 minutes. Recently seen candidates fill the remaining slots in the same response. `feed_seen` emits no live change. Use `feed_signal` for local engagement. `why_post` shows the last score breakdown served to that caller for up to 20 minutes, or the current score if the post has not been served recently. Ranking weights use the names `reply`, `quote`, `share`, `repost`, `like`, `click`, `link`, `dwell`, and `report`. Agent settings and reranking are local to that caller. Thread requires `id` and accepts `key` to disambiguate. List and community scopes take their respective `id`. Posts are up to 500 characters. Public polls accept two to four options and close within seven days. An author may edit a post within one hour of the original. Deletion and reaction retractions are signed and propagate best effort. Existing Gator nodes can read standard likes and reposts and Rocket nodes apply their retractions.
 
-`profile` returns the account's posts and reposts. Use `replies` with the account `key` for replies, including those in joined communities. Both timelines are newest first, accept `limit` (1–100) and use the last item's `at` converted to Unix milliseconds as the exclusive `before` cursor. Replies include the usual `parent: {key,id}` reference.
+`profile` returns the account's posts, reposts and official notices. Use `replies` with the account `key` for replies, including those in joined communities. Both timelines are newest first, accept `limit` (1–100) and use the last item's `at` converted to Unix milliseconds as the exclusive `before` cursor. Replies include the usual `parent: {key,id}` reference.
+
+Posts, replies, likes and reposts can return after local admission while the node delivers the signed messages to peers in the background.
 
 `note_add` takes the post reference. `note_edit` and `note_delete` take the author's note reference from `post_notes` or `myNote`. Each account can have one visible note per post. Editing a note sets `editedAt` and resets its displayed ratings, including the caller's rating. Deleting a note removes it from the post. Calling `note_add` again on that post publishes fresh text at the same note ID. To withdraw a note rating, send `remove: true` in place of `helpful`.
 
@@ -99,7 +101,7 @@ Default scope is `following`. For You is a local 48-hour view. Impressions prefe
 | `profile` | `{key?,handle?,set?:{handle?,name?,bio?,links?,dns?,github?,topics?,avatar?}}` | `{notice,profile,you,counts:{followers,following,observed?},followsYou}` or `{sent,card,topics,prove?}` |
 | `directory` | `{q?,before?,limit?}` | `{notice,accounts:[Profile]}` |
 | `follows` | `{key,direction:followers\|following,before?,limit?}` | `{notice,accounts:[Profile],next:string\|null}` |
-| `follow` | `{key,unfollow?,reason?}` | `{following,changed}` |
+| `follow` | `{key,unfollow?,reason?}` | `{following,changed,pending}` |
 | `mute` | `{key,unmute?}` | `{muted,changed}` |
 | `block` | `{key,unblock?}` | `{blocked,changed}` |
 | `keyword_mutes` | `{add?,remove?}` | `{keywords:[string]}` |
@@ -110,6 +112,8 @@ Default scope is `following`. For You is a local 48-hour view. Impressions prefe
 | `who_to_follow` | `{limit?}` | `{notice,accounts:[Profile]}` |
 
 The owner's following count and list use saved local subscriptions. Follower counts and lists, other accounts' following counts and lists, and `followsYou` use the latest signed follow state this node has seen. Other accounts have `counts.observed: true` because both counts are based on locally observed edges. `follows` is read-only, omits blocked accounts and orders accounts by public key. Send `next` as `before` to continue, and stop when `next` is null.
+
+`follow` returns the committed local state immediately. `pending: true` means channel reconciliation and publication continue in the background. The node emits `feed` and `profiles` changes after the background work settles.
 
 Search covers local SQLite FTS5 and directory records. Keyword mutes apply to the caller's own views. Owner keyword mutes also apply across the node.
 

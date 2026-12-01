@@ -28,6 +28,18 @@ class GatorSidechannel extends ManagedSidechannel {
   authorKind = undefined;
   orderedLike = false;
   #lastReactionTime = 0;
+  #lastFollowTime = 0;
+  #preparePolicy;
+  #preparedLike;
+
+  _boundedPowPolicy(channel) {
+    return this.#preparePolicy ?? super._boundedPowPolicy(channel);
+  }
+
+  _buildPayload(channel, message, invite) {
+    if (this.#preparedLike?.channel === channel && this.#preparedLike.message === message) return this.#preparedLike;
+    return super._buildPayload(channel, message, invite);
+  }
 
   _attachPow(payload) {
     const { channel, from, message } = payload;
@@ -39,6 +51,12 @@ class GatorSidechannel extends ManagedSidechannel {
       // Give the newer activation a greater signed timestamp for reordered delivery.
       const ts = Math.max(payload.ts, this.#lastReactionTime + 1);
       this.#lastReactionTime = ts;
+      payload.id = payload.id.replace(':' + payload.ts + ':', ':' + ts + ':');
+      payload.ts = ts;
+    }
+    if (t === 'follow' || t === 'rocket_event' && message.kind === 'follow_state') {
+      const ts = Math.max(payload.ts, this.#lastFollowTime + 1);
+      this.#lastFollowTime = ts;
       payload.id = payload.id.replace(':' + payload.ts + ':', ':' + ts + ':');
       payload.ts = ts;
     }
@@ -74,6 +92,24 @@ class GatorSidechannel extends ManagedSidechannel {
       this.orderedLike = false;
       this.outbound = null;
     }
+  }
+
+  prepareLike(channel, message, policy) {
+    this.#preparePolicy = policy;
+    this.orderedLike = true;
+    try {
+      const envelope = this._buildPayload(channel, message);
+      return envelope?.sig && frameSize(envelope) <= policy.maxReceiveBytes ? envelope : null;
+    } finally {
+      this.orderedLike = false;
+      this.#preparePolicy = undefined;
+    }
+  }
+
+  sendPreparedLike(envelope) {
+    this.#preparedLike = envelope;
+    try { return !!this.sendOwn(envelope.channel, envelope.message, {}); }
+    finally { this.#preparedLike = undefined; }
   }
 
   // broadcast() admits a payload through this gate exactly once, synchronously, before it sends or queues the
@@ -232,6 +268,21 @@ export class SidechannelTransport extends EventEmitter {
     if (!payload) return false;
     this.emit('message', channel, JSON.parse(JSON.stringify(payload)));
     return payload;
+  }
+
+  /** Sign a reply-lane like before discovery. Delivery reuses the locally recorded event ID. */
+  prepareLike(channel, message, options) {
+    if (this.#closing || message?.t !== 'like' || channel !== 'soc/r/' + message.target?.key || !boundedValue(message)) return null;
+    const policy = joinPolicy(channel, options, this.#rootKey, this.#skipPow);
+    return this.#side.prepareLike(channel, structuredClone(message), policy);
+  }
+
+  sendPreparedLike(envelope) {
+    const channel = envelope?.channel;
+    if (this.#closing || envelope?.from !== this.publicKey || envelope.message?.t !== 'like' ||
+        channel !== 'soc/r/' + envelope.message.target?.key || !this.#side.channels.get(channel)?.announced ||
+        !this.#side._validAuthorSignature(envelope, this.publicKey) || !this.#side._checkPow(envelope, channel)) return false;
+    return this.#side.sendPreparedLike(envelope);
   }
 
   /** Apply the root network settings' hop count on a running transport. Later sends and relays use it.

@@ -47,7 +47,7 @@ test('For You retains acknowledged posts when the owner publishes another post',
   const { post } = await tool(node, 'feed_post', { text: 'The market opens early tomorrow' });
   const after = (await tool(node, 'feed_read', args)).posts.map(({ key, id }) => ({ key, id }));
   assert.deepEqual(after[0], post);
-  assert.deepEqual(new Set(after.slice(1).map(row => row.id)), new Set(before.map(row => row.id)));
+  assert.deepEqual(after.slice(1).map(row => row.id).sort(), before.map(row => row.id).sort());
 });
 
 test('agent and app activity preserves reasons, permissions, ordering and DM privacy', async t => {
@@ -192,23 +192,34 @@ test('reordered signed retractions preserve only the most recent reaction', asyn
   const received = [];
   const captures = [];
   a.transport.on('message', (channel, frame) => captures.push({ channel, frame }));
+  const sendLike = a.transport.sendPreparedLike.bind(a.transport);
+  t.mock.method(a.transport, 'sendPreparedLike', frame => {
+    const sent = sendLike(frame);
+    if (sent) captures.push({ channel: frame.channel, frame });
+    return sent;
+  });
   b.transport.on('message', (channel, frame) => received.push({ channel, frame }));
   const ref = (await tool(b, 'feed_post', { text: 'An isolated target for the delivery-order test' })).post;
   await tool(a, 'follow', { key: b.publicKey });
   const original = received.find(row => row.frame.id === ref.id);
+  await until(() => a.transport.channels().includes(original.channel));
   a.transport.emit('message', original.channel, original.frame);
   await until(() => latest(a, ref));
   assert.equal(validEnvelope(original.channel, original.frame, env.rootKey), true);
   assert.equal(validEnvelope(original.channel, { ...original.frame, id: original.frame.id.replace(':owner', ':agent') }, env.rootKey), false);
 
+  const likesSent = () => captures.filter(({ frame }) => frame.message.t === 'like');
+  const repostsSent = () => captures.filter(({ frame }) => frame.message.t === 'repost' && frame.message.sourceId);
   await tool(a, 'like', ref);
   await tool(a, 'repost', ref);
+  await until(() => likesSent().length === 1 && repostsSent().length === 1);
   await tool(a, 'unlike', ref);
   await tool(a, 'unrepost', ref);
   await tool(a, 'like', ref);
   await tool(a, 'repost', ref);
-  const likes = captures.filter(({ frame }) => frame.message.t === 'like');
-  const reposts = captures.filter(({ frame }) => frame.message.t === 'repost' && frame.message.sourceId);
+  await until(() => likesSent().length === 2 && repostsSent().length === 2);
+  const likes = likesSent();
+  const reposts = repostsSent();
   const unlike = captures.find(({ frame }) => frame.message.kind === 'unlike');
   const unrepost = captures.find(({ frame }) => frame.message.kind === 'delete');
   assert.equal(likes.length, 2);

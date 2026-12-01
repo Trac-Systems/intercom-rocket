@@ -116,10 +116,15 @@ class RocketService extends EventEmitter {
     this.ranking = new Ranking({ sql: this.sql, social, me: this.me, now: this.now, moderation: this.moderation,
       post: ref => this.getPost(ref), filtered: (value, rules) => this.filtered(value, rules),
       visibilityRules: caller => this.visibilityRules(caller) });
-    this.ownFollows = new Map();
     this.baseTools = new Map(tools.map(tool => [tool.name, tool.call.bind(tool)]));
     this.onActivity = activity => this.activity(activity);
     this.onBanner = () => this.changed('profiles', 'directory');
+    this.onFollowSettled = ({ key, following, source }) => {
+      try { this.publicEvents.send({ kind: 'follow_state', key, following, ...(source && { source }) }); }
+      catch (error) { this.log(error); }
+      this.changed('feed', 'profiles');
+    };
+    this.onFollowProof = () => this.changed('feed', 'profiles');
     this.onShare = ({ key, id, from, ts }) => {
       if (this.followed(from) || from === this.social.rootKey) {
         this.sql('INSERT OR IGNORE INTO rocket_shares VALUES(?,?,?,?)').run(key, id, from, ts);
@@ -132,6 +137,8 @@ class RocketService extends EventEmitter {
   async start() {
     this.social.on('activity', this.onActivity);
     this.social.on('banner-reference', this.onBanner);
+    this.social.on('follow-settled', this.onFollowSettled);
+    this.social.on('follow-proof', this.onFollowProof);
     this.social.on('public-share', this.onShare);
     this.network.transport.on('peer', this.onPeer);
     const rows = this.sql('SELECT id FROM rocket_communities WHERE joined=1').all();
@@ -145,6 +152,8 @@ class RocketService extends EventEmitter {
     clearInterval(this.timer);
     this.social.off('activity', this.onActivity);
     this.social.off('banner-reference', this.onBanner);
+    this.social.off('follow-settled', this.onFollowSettled);
+    this.social.off('follow-proof', this.onFollowProof);
     this.social.off('public-share', this.onShare);
     this.network.transport.off('peer', this.onPeer);
     // Drain already received traffic before wiping the DM key.
@@ -484,10 +493,6 @@ class RocketService extends EventEmitter {
     if (ref) this.publicEvents.indexEdit(ref);
     if (m.t === 'follow') {
       this.publicEvents.followEdge({ author: from, target: m.key, ts, id });
-      if (from === this.me) {
-        if (this.ownFollows.size >= this.social.followCap) this.ownFollows.delete(this.ownFollows.keys().next().value);
-        this.ownFollows.set(m.key, id);
-      }
     }
     if (from !== this.me) {
       const types = [];
@@ -690,15 +695,11 @@ class RocketService extends EventEmitter {
       follows: args => this.follows(args),
       follow: async ({ reason, ...args }, caller) => {
         requireThat(!this.blocked(args.key) || args.unfollow, 'forbidden', 'Unblock this account before following');
-        this.ownFollows.delete(args.key);
         const result = await this.base('follow', args);
         if (result.changed) {
           const handle = this.social.profile(args.key)?.handle;
           this.agentActivity.record(caller, [{ action: result.following ? 'follow' : 'unfollow',
             target: { key: args.key, ...(handle && { handle }) }, untrustedReason: reason }]);
-          const source = this.ownFollows.get(args.key);
-          try { local.send({ kind: 'follow_state', key: args.key, following: result.following, ...(source && { source }) }); }
-          catch (error) { this.log(error); }
         }
         this.changed('feed', 'profiles');
         return result;

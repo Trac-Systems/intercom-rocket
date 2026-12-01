@@ -221,8 +221,7 @@ export function createTools({ social, product, agentPosting = false, ownEcho = t
       const off = posting();
       if (off) return off;
       if (key === me) return { value: { error: 'You cannot follow yourself' }, isError: true };
-      const changed = unfollow ? await social.unfollow(key) : await social.follow(key);
-      return { value: { following: !unfollow, changed } };
+      return { value: await social.setFollowing(key, !unfollow) };
     },
     async like({ id, key }) {
       return posting() ?? sent(await social.like(key ? { key, id } : id));

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import { setImmediate as defer, setTimeout as delay } from 'node:timers/promises';
 import { writeFiles } from './agents.js';
 import { avatarRoom, parseAvatar } from './avatar.js';
 import { BANNER_RULE, parseBanner } from './banner.js';
@@ -40,6 +41,7 @@ const CATCHUP_DEADLINE = 2 * HOUR;
  * @typedef {EventEmitter & {publicKey:string, join:(channel:string, policy:object)=>Promise<boolean>,
  *   leave:(channel:string)=>Promise<boolean>, send:(channel:string, message:object)=>boolean,
  *   sendEnvelope?:(channel:string, message:object)=>Envelope|false,
+ *   prepareLike?:(channel:string, message:object, policy:object)=>Envelope|null, sendPreparedLike?:(envelope:Envelope)=>boolean,
  *   rebroadcast:(envelope:Envelope)=>boolean, channels:()=>string[], peerCount?:()=>number, setRelayTtl?:(ttl:number)=>void}} Transport
  * @typedef {import('node:sqlite').DatabaseSync} Database
  * @typedef {{writer:Database, reader:Database, profile:string, transaction:Function, onPrune?:Function, onEvict?:Function}} Store
@@ -57,10 +59,15 @@ function keyCheck(key) { if (!isKey(key)) throw new TypeError('Expected a lowerc
 /** One local identity and its subscriptions. Await ready before accessing the transport. */
 export class Social extends EventEmitter {
   #joined = new Map();
+  #joining = new Map();
   #transient = new Map();
   #unregisterPrune;
   #unregisterEvict;
   #queue = Promise.resolve();
+  #deliveryQueue = Promise.resolve();
+  #followWork;
+  #followRefresh = false;
+  #followChanges = new Map();
   #closed = false;
   #closing;
   #timer;
@@ -156,7 +163,7 @@ export class Social extends EventEmitter {
           this.#store.retention.initialize();
         });
         this.#returnSince = catchupSince(this.now(), this.#store.latestPublicPost());
-        await this.#sync();
+        await Promise.all([this.#sync(), this.#refreshFollows()]);
         this.#banners?.start();
         if (this.#sendLedger) {
           // A fresh data directory may have received only the signing key. Seed its profile using
@@ -178,6 +185,7 @@ export class Social extends EventEmitter {
         if (this.#onPeer) transport.off('peer', this.#onPeer);
         clearTimeout(this.#answer?.timer);
         this.#answer = null;
+        await this.#followWork?.catch(() => {});
         await this.#banners?.close();
         for (const channel of this.#joined.keys()) await this.#leave(channel);
         throw err;
@@ -212,6 +220,11 @@ export class Social extends EventEmitter {
     this.#queue = job.catch(() => {});
     return job;
   }
+  #enqueueDelivery(fn) {
+    const job = this.#deliveryQueue.then(() => { if (!this.#closed) return fn(); });
+    this.#deliveryQueue = job.catch(err => this.#warn(err));
+    return job;
+  }
   #rates() {
     const rates = { ...this.#settings.rates };
     for (const [key, value] of Object.entries(this.limits.rates)) {
@@ -219,18 +232,29 @@ export class Social extends EventEmitter {
     }
     return rates;
   }
-  #desired() {
-    return new Set([...this.#fixed, ...this.#store.activeFollows().map(r => 'soc/u/' + r.key)]);
-  }
   async #join(channel) {
+    while (this.#joining.has(channel)) await this.#joining.get(channel);
     const policy = policyFor(channel, this.rootKey, this.#settings);
     const signature = JSON.stringify(policy);
     if (this.#joined.get(channel) === signature) return;
+    const joining = this.#joinWithPolicy(channel, policy, signature).finally(() => this.#joining.delete(channel));
+    this.#joining.set(channel, joining);
+    await joining;
+  }
+  async #joinWithPolicy(channel, policy, signature) {
     if (this.#joined.has(channel)) await this.#leave(channel);
     this.#joined.set(channel, signature);
     try {
       if (!await this.transport.join(channel, policy)) throw new Error('Social channel join failed: ' + channel);
-    } catch (err) { this.#joined.delete(channel); throw err; }
+    } catch (err) {
+      try { await this.#leave(channel); }
+      catch (cleanupError) {
+        // Keep ownership of a partial join so a later retry can remove it.
+        this.#joined.set(channel, null);
+        this.#warn(cleanupError);
+      }
+      throw err;
+    }
   }
   async #leave(channel) {
     if (!await this.transport.leave(channel) && this.transport.channels().includes(channel)) {
@@ -239,20 +263,80 @@ export class Social extends EventEmitter {
     this.#joined.delete(channel);
   }
   async #sync() {
-    const channels = this.#desired();
-    for (const channel of this.#transient.keys()) channels.add(channel);
-    for (const channel of this.#joined.keys()) if (!channels.has(channel)) await this.#leave(channel);
     // Parallel: each join announces on the DHT, and a dozen in a row took tens of seconds at startup.
-    const results = await Promise.allSettled([...channels].map(channel => this.#join(channel)));
+    const results = await Promise.allSettled(this.#fixed.map(channel => this.#join(channel)));
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;
     if (this.#settings.seq >= 0) await this.transport.setRelayTtl?.(this.#settings.relayTtl);
     if (this.#settings.seq >= 0 && this.#settings.relays) this.transport.setRelays?.(this.#settings.relays);
   }
-  #receive(channel, envelope, batched = false) {
-    if (this.#closed || !this.#joined.has(channel) ||
+
+  #refreshFollows() {
+    this.#followRefresh = true;
+    if (!this.#followWork) {
+      this.#followWork = this.#reconcileFollows();
+      this.#followWork.catch(err => this.#warn(err));
+    }
+    return this.#followWork;
+  }
+
+  async #retryInBackground(action, current = () => true) {
+    for (const wait of [0, 100, 500]) {
+      if (wait) await delay(wait);
+      if (this.#closed || !current()) return;
+      try { return await action(); }
+      catch (error) {
+        if (wait === 500) this.#warn(error);
+      }
+    }
+  }
+
+  async #reconcileFollows() {
+    // Let the tool return and coalesce local changes before starting discovery.
+    await defer();
+    try {
+      while (this.#followRefresh && !this.#closed) {
+        this.#followRefresh = false;
+        const changes = [...this.#followChanges];
+        const active = this.#store.activeFollows();
+        const desired = new Set(active.map(({ key }) => 'soc/u/' + key));
+        const obsolete = [...this.#joined.keys()].filter(channel =>
+          channel.startsWith('soc/u/') && channel !== this.#own && !desired.has(channel));
+        await Promise.all(obsolete.map(channel => this.#retryInBackground(() => this.#leave(channel))));
+        await Promise.all(active.map(({ key }) => this.#retryInBackground(() => this.#join('soc/u/' + key), () => this.#store.followed(key))));
+        for (const [key, change] of changes) await this.#finishFollow(key, change);
+      }
+    } finally { this.#followWork = undefined; }
+  }
+
+  async #finishFollow(key, change) {
+    const current = () => !this.#closed && this.#followChanges.get(key) === change;
+    if (!current()) return;
+    const { following } = change;
+    let source;
+    if (following) {
+      this.#proofs.check(key, { followedOnly: true }).then(verified => {
+        if (!this.#closed && this.#store.followed(key) && Object.keys(verified).length) this.emit('follow-proof', key);
+      }).catch(err => this.#warn(err));
+      await this.#retryInBackground(() => this.#enqueue(async () => {
+        if (!current()) return;
+        let limited;
+        const sent = await this.#send(this.#own, { t: 'follow', v: 1, key }, false, {
+          onLimit: limit => { limited = limit; },
+          ...(this.transport.sendEnvelope && { onSent: id => { source = id; } }),
+        });
+        if (!sent && !limited) throw new Error('Follow announcement failed: ' + key);
+      }), current);
+    }
+    if (!current()) return;
+    this.#followChanges.delete(key);
+    this.emit('follow-settled', { key, following, source });
+  }
+  #receive(channel, envelope, batched = false, locallySigned = false) {
+    if (this.#closed || locallySigned && envelope?.from !== this.publicKey ||
+        !locallySigned && (!this.#joined.has(channel) ||
         this.#joined.get(channel) !== JSON.stringify(policyFor(channel, this.rootKey, this.#settings)) ||
-        (this.#transient.has(channel) && envelope?.from !== this.publicKey) ||
+        (this.#transient.has(channel) && envelope?.from !== this.publicKey)) ||
         !validEnvelope(channel, envelope, this.rootKey, this.#settings)) return;
     const now = this.now();
     // Cards, announcements and root controls retain their signed time on rebroadcast.
@@ -296,6 +380,7 @@ export class Social extends EventEmitter {
       this.#settings = settingsFor(e.message);
       this.emit('network-settings');
       this.#enqueue(() => this.#sync()).catch(err => this.#warn(err));
+      this.#refreshFollows();
     }
     if (result?.proofKey) this.#proofs.check(result.proofKey, { followedOnly: true }).catch(err => this.#warn(err));
     if (e.from === this.publicKey && ['card', 'announce'].includes(e.message.t)) {
@@ -313,8 +398,10 @@ export class Social extends EventEmitter {
     if (!row) return; // The inbound lane can be smaller than one post.
     // Queue forwarding before notifying consumers. Only the author's first, signed own-lane copy fans out.
     if (channel === this.#own) {
-      if (this.#sending && e.message.t === 'post') this.#enqueue(() => this.#share(e)).catch(err => this.#warn(err));
-      this.#enqueue(() => this.#fanout(e, result.mentioned)).catch(err => this.#warn(err));
+      if (this.#sending && e.message.t === 'post') this.#enqueueDelivery(() => {
+        if (this.#store.sql('SELECT 1 FROM social_outbox WHERE slot=?').get('post/' + e.id)) return this.#share(e);
+      });
+      this.#enqueueDelivery(() => this.#fanout(e, result.mentioned));
     }
     const post = this.#store.present(row, batched ? this.#store.writer : undefined);
     this.emit('post', post);
@@ -330,9 +417,14 @@ export class Social extends EventEmitter {
       onLimit?.(limit);
       return false;
     }
-    if (Buffer.byteLength(JSON.stringify(message)) > policyFor(channel, this.rootKey, this.#settings).maxReceiveBytes) return false;
-    if (!this.#fixed.includes(channel) && (!this.#joined.has(channel) || this.#transient.has(channel))) await this.#holdForSend(channel);
-    else await this.#join(channel);
+    const policy = policyFor(channel, this.rootKey, this.#settings);
+    if (Buffer.byteLength(JSON.stringify(message)) > policy.maxReceiveBytes) return false;
+    const prepareLike = message.t === 'like' && metadata.orderedLike && !this.#fixed.includes(channel) &&
+      this.transport.prepareLike && this.transport.sendPreparedLike;
+    if (!prepareLike) {
+      if (!this.#fixed.includes(channel) && (!this.#joined.has(channel) || this.#transient.has(channel))) await this.#holdForSend(channel);
+      else await this.#join(channel);
+    }
     const bucket = !mirror && this.#sendLedger && sendBucket(message);
     const cancel = bucket ? this.#sendLedger.reserve(bucket, this.now(), this.limits.windowMs, this.#rates()[bucket]) : undefined;
     if (cancel === null) {
@@ -343,7 +435,8 @@ export class Social extends EventEmitter {
     this.#sending++;
     try {
       let sent;
-      if (onSent) {
+      if (prepareLike) sent = this.#recordLike(channel, message, policy);
+      else if (onSent) {
         const envelope = this.transport.sendEnvelope(channel, message, metadata);
         sent = !!envelope;
         if (envelope) onSent(envelope.id);
@@ -351,6 +444,19 @@ export class Social extends EventEmitter {
       if (!sent) cancel?.();
       return sent;
     } finally { this.#sending--; }
+  }
+  #recordLike(channel, message, policy) {
+    const envelope = this.transport.prepareLike(channel, message, policy);
+    if (!envelope) return false;
+    this.#receive(channel, envelope, false, true);
+    const active = () => this.#store.sql('SELECT event FROM likes WHERE key=? AND target_key=? AND target_id=?')
+      .get(this.publicKey, message.target.key, message.target.id)?.event === envelope.id;
+    if (!active()) return false;
+    this.#enqueueDelivery(() => this.#retryInBackground(async () => {
+      await this.#holdForSend(channel);
+      if (!this.#closed && active() && !this.transport.sendPreparedLike(envelope)) throw new Error('Like delivery failed: ' + channel);
+    }, active));
+    return true;
   }
   #noticeElsewhere(e, now) {
     if (this.#sending || e.ts < now - ELSEWHERE_WINDOW || e.ts > now + ELSEWHERE_WINDOW) return;
@@ -371,11 +477,11 @@ export class Social extends EventEmitter {
       await this.#leave(eldest);
     }
     const timer = setTimeout(() => {
-      if (!this.#closed) this.#enqueue(async () => {
+      if (!this.#closed) this.#enqueueDelivery(async () => {
         if (this.#transient.get(channel) !== timer) return;
         this.#transient.delete(channel);
         if (this.#joined.has(channel)) await this.#leave(channel);
-      }).catch(err => this.#warn(err));
+      });
     }, 30000);
     timer.unref();
     this.#transient.delete(channel);
@@ -506,10 +612,10 @@ export class Social extends EventEmitter {
     }
     if (paged && rows.length === limit && answer.remaining) return CATCHUP_PAGE_INTERVAL;
   }
-  async #publish(fn) {
+  async #publish(fn, waitForDelivery = true) {
     await this.ready;
     const sent = await this.#enqueue(fn);
-    await this.#queue; // Includes fan-out scheduled by synchronous local delivery.
+    if (waitForDelivery) await this.#deliveryQueue;
     return sent;
   }
   #reference(value) {
@@ -579,7 +685,7 @@ export class Social extends EventEmitter {
       } finally {
         this.off('activity', added);
       }
-    });
+    }, false);
   }
   /** @param {PostRef|string} parent @param {string} text */
   async reply(parent, text) {
@@ -587,10 +693,14 @@ export class Social extends EventEmitter {
   }
   /** @param {PostRef|string} target */
   async like(target, { orderedLike } = {}) {
-    return this.#publish(() => {
+    const publish = () => {
       const ref = this.#reference(target);
       return this.#send('soc/r/' + ref.key, { t: 'like', v: 1, target: ref }, false, { orderedLike });
-    });
+    };
+    if (orderedLike && this.transport.prepareLike && this.transport.sendPreparedLike) return this.#publish(publish, false);
+    await this.ready;
+    if (this.#closed) throw new Error('Social is closed');
+    return this.#enqueueDelivery(publish);
   }
   /** @param {PostRef|string} target */
   async repost(target, { authorKind } = {}) {
@@ -607,35 +717,34 @@ export class Social extends EventEmitter {
         return this.#send(this.#own, { t: 'repost', v: 1, target, original: source }, false, { authorKind });
       }
       return this.#send(this.#own, { t: 'repost', v: 1, target: ref, original }, false, { authorKind });
-    });
+    }, !authorKind);
   }
   async follow(key) {
-    keyCheck(key);
-    return this.#publish(async () => {
-      if (key === this.publicKey || this.#store.sql('SELECT 1 FROM follows WHERE key=?').get(key)) return false;
-      if (this.#store.sql('SELECT count(*) n FROM follows').get().n >= this.followCap) throw new RangeError('Follow cap reached');
-      await this.#join('soc/u/' + key);
-      try { this.#store.sql('INSERT INTO follows VALUES(?)').run(key); }
-      catch (err) { await this.#sync(); throw err; }
-      this.#proofs.check(key, { followedOnly: true }).catch(err => this.#warn(err));
-      // The subscription is durable even if its optional public announcement fails.
-      try { await this.#send(this.#own, { t: 'follow', v: 1, key }); }
-      catch (err) { this.#warn(err); }
-      return true;
-    });
+    const { changed, pending } = await this.setFollowing(key, true);
+    if (pending) await this.#followWork;
+    return changed;
   }
   async unfollow(key) {
+    const { changed, pending } = await this.setFollowing(key, false);
+    if (pending) await this.#followWork;
+    return changed;
+  }
+  /** Commit the subscription before starting any transport or proof work. */
+  async setFollowing(key, following) {
     keyCheck(key);
-    return this.#publish(async () => {
-      if (!this.#store.sql('SELECT 1 FROM follows WHERE key=?').get(key)) return false;
-      const channel = 'soc/u/' + key;
-      if (this.#joined.has(channel)) await this.#leave(channel);
-      try { this.#store.sql('DELETE FROM follows WHERE key=?').run(key); }
-      catch (err) { await this.#sync(); throw err; }
-      // A profile downgrade can leave saved subscriptions waiting for a slot.
-      await this.#sync();
-      return true;
-    });
+    await this.ready;
+    if (this.#closed) throw new Error('Social is closed');
+    const saved = this.#store.followed(key);
+    if (key === this.publicKey || following === saved) {
+      return { following: saved, changed: false, pending: this.#followChanges.has(key) };
+    }
+    if (following) {
+      if (this.#store.sql('SELECT count(*) n FROM follows').get().n >= this.followCap) throw new RangeError('Follow cap reached');
+      this.#store.sql('INSERT INTO follows VALUES(?)').run(key);
+    } else this.#store.sql('DELETE FROM follows WHERE key=?').run(key);
+    this.#followChanges.set(key, { following });
+    this.#refreshFollows();
+    return { following, changed: true, pending: true };
   }
   mute(key) {
     keyCheck(key);
@@ -715,8 +824,8 @@ export class Social extends EventEmitter {
     return this.#enqueue(() => writeFiles(this.#store, dir));
   }
   /** Also callable with an injected clock for deterministic maintenance. */
-  maintain() {
-    return this.#enqueue(async () => {
+  async maintain() {
+    const maintenance = this.#enqueue(async () => {
       const now = this.now();
       this.#store.transaction(() => this.#store.prune(now));
       try {
@@ -732,6 +841,8 @@ export class Social extends EventEmitter {
         if (this.legacyFiles) await writeFiles(this.#store, join(this.dataDir, 'agent'));
       }
     });
+    if (!this.#closed) await Promise.all([maintenance, this.#refreshFollows()]);
+    else await maintenance;
   }
   /** Release social subscriptions. The owning harness closes its shared db and transport. */
   close() {
@@ -743,7 +854,7 @@ export class Social extends EventEmitter {
       this.#answer = null;
       this.#proofs.close();
       this.transport.off('message', this.#onMessage);
-      this.#closing = this.#queue.then(async () => {
+      this.#closing = Promise.allSettled([this.#queue, this.#deliveryQueue, this.#followWork]).then(async () => {
         clearInterval(this.#timer);
         this.#unregisterPrune?.();
         this.#unregisterEvict?.();

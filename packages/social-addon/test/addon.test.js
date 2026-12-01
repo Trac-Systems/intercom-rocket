@@ -34,7 +34,7 @@ test('feed tools over MemoryTransport: profile, post, follow, reply, mentions, d
   assert.equal(byHandle.value.you, false);
   assert.equal((await call(bob, 'profile', {})).value.profile.handle, 'bob');
 
-  assert.deepEqual(await call(bob, 'follow', { key: alice.publicKey }), { value: { following: true, changed: true } });
+  assert.deepEqual(await call(bob, 'follow', { key: alice.publicKey }), { value: { following: true, changed: true, pending: true } });
   const posted = await call(alice, 'feed_post', { text: 'Tight $TNK spread tonight #dex, ask @bob' });
   assert.deepEqual(posted, { value: { sent: true }, isError: false });
   const seen = await until(async () => (await call(bob, 'feed_read', {})).value.posts.find(p => p.key === alice.publicKey));
@@ -66,7 +66,7 @@ test('feed tools over MemoryTransport: profile, post, follow, reply, mentions, d
   }
   assert.equal((await call(quiet, 'feed_read', { scope: 'directory' })).isError, undefined);
 
-  assert.deepEqual(await call(bob, 'follow', { key: alice.publicKey, unfollow: true }), { value: { following: false, changed: true } });
+  assert.deepEqual(await call(bob, 'follow', { key: alice.publicKey, unfollow: true }), { value: { following: false, changed: true, pending: true } });
   assert.equal((await call(bob, 'follow', { key: bob.publicKey })).isError, true);
   assert.equal((await call(bob, 'feed_post', { text: 'x'.repeat(501) })).isError, true);
   assert.match((await call(bob, 'feed_read', { scope: 'nope' })).value.error, /scope must be one of/);

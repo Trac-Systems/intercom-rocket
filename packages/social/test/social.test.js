@@ -195,18 +195,18 @@ test('signed outbox rebroadcast reaches late followers; files track arrivals, re
   assert.ok(admin.social.timeline({ scope: 'official' }).length);
 });
 
-test('small, normal and large profiles cap concurrent follows and preserve state after failed joins', async t => {
+test('small, normal and large profiles cap concurrent follows and keep the subscription after failed joins', async t => {
   const { peer } = await fixture(t);
   for (const [profile, cap] of Object.entries({ small: 100, normal: 200, large: 200 })) {
     const a = await peer({ limits: { profile } });
     const keys = Array.from({ length: cap + 1 }, (_, i) => i.toString(16).padStart(64, '0'));
     const join = a.net.join.bind(a.net);
     a.net.join = async () => false;
-    await assert.rejects(a.social.follow(keys[0]), /join failed/);
-    assert.equal(a.db.prepare('SELECT count(*) n FROM follows').get().n, 0);
+    assert.equal(await a.social.follow(keys[0]), true);
+    assert.equal(a.db.prepare('SELECT count(*) n FROM follows').get().n, 1);
     a.net.join = join;
     const outcomes = await Promise.allSettled(keys.map(k => a.social.follow(k)));
-    assert.equal(outcomes.filter(r => r.status === 'fulfilled' && r.value).length, cap);
+    assert.equal(outcomes.filter(r => r.status === 'fulfilled' && r.value).length, cap - 1);
     assert.match(outcomes.at(-1).reason.message, /cap/);
     assert.equal(a.net.channels().length, cap + 7);
     await a.social.unfollow(keys[0]);
@@ -371,6 +371,18 @@ test('a lowered machine profile restores only the active cap and retains saved s
   await a.social.unfollow(keys[0]);
   assert.ok(a.net.channels().includes('soc/u/' + keys[100]));
   assert.equal(a.net.channels().length, 107);
+});
+
+test('startup joins a follow saved before background discovery starts', async t => {
+  const { peer } = await fixture(t);
+  const a = await peer(), b = await peer();
+  const channel = 'soc/u/' + b.key;
+  assert.deepEqual(await a.social.setFollowing(b.key, true), { following: true, changed: true, pending: true });
+  await a.social.close();
+  assert.equal(a.net.channels().includes(channel), false);
+  a.social = new Social(a.args);
+  await a.social.ready;
+  assert.equal(a.net.channels().includes(channel), true);
 });
 
 test('signed echoes share one canonical reply and reject conflicting contents and extra envelope ids', async t => {

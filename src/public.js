@@ -415,6 +415,7 @@ export class PublicEvents {
     if (updated.changes && following && target === this.me && author !== this.me) {
       this.notify({ id: author + '/' + id + '/follow', kind: 'follow', key: author, ts });
     }
+    if (updated.changes) this.changed('profiles');
   }
 
   listRow(key, id) { return this.sql('SELECT * FROM rocket_lists WHERE key=? AND id=? AND removed=0').get(key, id); }
