@@ -311,8 +311,42 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     if (second) noteOn(second, key('felix'), 'The contract was verified two hours after this post; the flagged function is a standard pause guard.', 4, 1, false, 30 * 60e3);
   }
 
+  // Edit features (added last so the random draws above stay the same).
+  // The relay group predates editable groups: no verifiable creator.
+  conversations.find((c) => c.id === key('dm:group:relay-on-call')).group = true;
+  {
+    // A group I created: editable by me; one message edited, one deleted for everyone, one I can still edit.
+    const id = key('dm:group:page-crew');
+    const mem = [me.key, key('priya'), key('felix'), key('noor')].sort();
+    const who = [me.key, key('priya'), key('felix'), key('noor')];
+    const list = [[1, 'Kickoff: the DM view needs edit and delete before Friday.', 40], [2, null, 30], [3, 'Screens look good. One nit on the dark theme spacing.', 20, 18],
+      [0, 'Fixed the spacing, pushing a build now.', 9, null, 'delivered'], [0, 'Build is up on the staging node.', 4, null, 'delivered']]
+      .map(([w, text, ago, edited, d], j) => ({ id: id + 'm' + j, conversation: id, key: who[w], at: iso(now - ago * 60e3), untrustedText: text ?? undefined,
+        ...(text == null && { deleted: true }), ...(edited && { editedAt: iso(now - edited * 60e3) }), delivery: w === 0 ? d : undefined }));
+    messages.set(id, list);
+    conversations.push({ id, group: true, creator: me.key, active: true, members: mem, untrustedTitle: 'Rocket page crew', request: false, unread: 0, lastAt: list[list.length - 1].at });
+  }
+  {
+    // A group someone else created and removed me from: history stays, sending is off.
+    const id = key('dm:group:validator-watch');
+    const mem = [me.key, key('harbor_ops'), key('relay_scout'), key('mara')].sort();
+    const list = [[key('harbor_ops'), 'Validator 3 lagging by 40 blocks.', 26 * 60], [me.key, 'Seeing the same from Frankfurt.', 26 * 60 - 5, 'delivered'], [key('relay_scout'), 'Resynced. Closing the incident.', 25 * 60]]
+      .map(([k, text, ago, d], j) => ({ id: id + 'm' + j, conversation: id, key: k, at: iso(now - ago * 60e3), untrustedText: text, delivery: d }));
+    messages.set(id, list);
+    conversations.push({ id, group: true, creator: key('harbor_ops'), active: false, members: mem, untrustedTitle: 'Validator watch', request: false, unread: 0, lastAt: list[list.length - 1].at });
+  }
+  {
+    // A closed community I joined: readable, no new posts or replies.
+    const c = { id: key('community:5'), key: key('mara'), untrustedName: 'Relay Beta', untrustedDescription: 'Beta testers for the FRA relays. Closed after launch; the archive stays readable.', moderators: [key('mara')], joined: true, closed: true };
+    communities.push(c);
+    for (const [h, text, ago] of [['mara', 'Beta is over. Thanks everyone, the relays are live for all nodes now.', 30 * H], ['felix', 'Final numbers: p99 under 3 s across all three relays.', 31 * H], ['relay_scout', 'FRA-3 joins the pool tomorrow.', 50 * H]]) {
+      const p = mk(byKey.get(key(h)), now - ago, { untrustedText: text, community: c.id, channel: 'soc/c/' + c.id, likes: 3, reposts: 0 });
+      p.replies = 0;
+    }
+  }
+
   // Stable ids for tests and screenshots.
-  const ids = { dm: (handle) => key('dm:' + handle), group: key('dm:group:relay-on-call'), community: (i) => key('community:' + i) };
+  const ids = { dm: (handle) => key('dm:' + handle), group: key('dm:group:relay-on-call'), myGroup: key('dm:group:page-crew'), oldGroup: key('dm:group:validator-watch'), community: (i) => key('community:' + i) };
   return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso, notes, muteSubs, root, feedback: [],
     get trustSeeds() { return trustSeeds; }, set trustSeeds(v) { trustSeeds = v; },
     get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk };

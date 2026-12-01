@@ -220,6 +220,8 @@ export function makeTools(w, change) {
     dm_group_update(a) {
       const c = w.conversations.find((x) => x.id === a.id);
       if (!c) throw E(404, 'not_found', 'Conversation not found');
+      if (!c.group) throw E(400, 'invalid_argument', 'Choose a group conversation');
+      if (!c.creator) throw E(409, 'conflict', 'This legacy group has no verifiable creator');
       if (c.creator !== w.me.key) throw E(403, 'forbidden', 'Only the creator may update the group');
       const members = [...new Set([...c.members, ...(a.add || [])])].filter((k) => !a.remove?.includes(k));
       if (!members.includes(w.me.key) || members.length > 6) throw E(400, 'invalid_argument', 'Invalid group membership');
