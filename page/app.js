@@ -8,6 +8,7 @@ import { Lists, Communities } from './views/groups.js';
 import { Agent, Settings } from './views/agent.js';
 import { ComposeModal } from './views/post.js';
 import { at } from './lib/format.js';
+import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
 
 const api = createApi();
 setApi(api);
@@ -42,6 +43,20 @@ function applyTheme(t) {
   else document.documentElement.removeAttribute('data-theme');
 }
 
+function readStore() { try { return localStorage; } catch { return undefined; } }
+
+/** Rail or labels: the owner's remembered choice, else the window width. Mirrors theme-boot.js on <html data-nav>. */
+function useNav() {
+  const mq = useMemo(() => matchMedia(RAIL_QUERY), []);
+  const [pref, setPref] = useState(() => readNavPref(readStore()));
+  const [narrow, setNarrow] = useState(mq.matches);
+  useEffect(() => { const on = () => setNarrow(mq.matches); mq.addEventListener('change', on); return () => mq.removeEventListener('change', on); }, []);
+  const mode = navMode(pref, narrow);
+  useEffect(() => { document.documentElement.setAttribute('data-nav', mode); }, [mode]);
+  const toggle = () => { const v = flipNav(mode); saveNavPref(readStore(), v); setPref(v); document.documentElement.setAttribute('data-nav', navMode(v, narrow)); };
+  return { mode, toggle };
+}
+
 function App({ me0 }) {
   const route = useRoute();
   const [me, setMe] = useState(me0);
@@ -51,6 +66,8 @@ function App({ me0 }) {
   const [theme, setThemeS] = useState(readTheme);
   const [live, setLive] = useState(true);
   const [more, setMore] = useState(false);
+  const nav = useNav();
+  const navT = navToggleAttrs(nav.mode);
   const setTheme = (t) => { setThemeS(t); try { localStorage.setItem('rocket.theme', t); } catch { /* */ } applyTheme(t); };
 
   const reloadMe = useCallback(() => api.tool('profile', {}).then((d) => setMe({ key: d.profile.key, profile: d.profile, you: d.you }), () => {}), []);
@@ -107,8 +124,9 @@ function App({ me0 }) {
     <div class=${'app' + (wide ? ' wide' : '') + (r.name === 'home' ? ' r-home' : '')}>
       <nav class="nav" aria-label="Main">
         <a class="brand" href="#/" aria-label="Rocket home"><${Logo}/><span class="word">Rocket</span></a>
-        <div class="nav-list">${NAV.map(navItem)}</div>
+        <div class="nav-list" id="nav-list">${NAV.map(navItem)}</div>
         <button class="btn primary post-btn" onClick=${() => setCompose({ mode: 'post' })} aria-label="New post" data-tip="New post (N)"><${Icon} n="feather"/><span class="nl">Post</span></button>
+        <button type="button" class="navtog" onClick=${nav.toggle} aria-controls="nav-list" aria-expanded=${String(navT.expanded)} aria-label=${navT.label} data-tip=${navT.tip}><${Icon} n="collapse"/><span class="nl">Collapse</span></button>
         <a class="me-card" href="#/me">
           <${Avatar} p=${me?.profile} size=${36}/><span class="nl"><b class="clamp">${me?.profile?.untrustedName || 'You'}</b><span class="muted sm clamp">${at(me?.profile?.handle, me?.key)}</span></span>
           <span class=${'live' + (live ? ' on' : '')} data-tip=${live ? 'Live' + (peers != null ? ` · ${peers} ${peers === 1 ? 'peer' : 'peers'}` : '') : 'Reconnecting to your node'} role="status" aria-label=${live ? 'Live' : 'Reconnecting'}></span>

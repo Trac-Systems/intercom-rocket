@@ -603,3 +603,48 @@ test('community founder closes, reopens and deletes; closed communities take no 
   assert.deepEqual(pg.errors.filter((e) => !/status of 404/.test(e)), []);
   await pg.context().close();
 });
+
+test('all pages share the outer layout; the side column is about 350 px', async () => {
+  for (const width of [1200, 1440, 1920]) {
+    const pg = await page({ device: { viewport: { width, height: 900 } } });
+    const box = async () => pg.evaluate(() => { const m = document.querySelector('main').getBoundingClientRect(); return { left: m.left, nav: document.querySelector('.nav').getBoundingClientRect().left }; });
+    const home = await box();
+    const side = await pg.locator('.side').boundingBox();
+    assert.ok(side && Math.abs(side.width - 350) <= 2, `side ${side?.width} at ${width}`);
+    assert.equal(Math.round(side.x + side.width), width, `side hugs the right edge at ${width}`);
+    await go(pg, 'messages');
+    assert.deepEqual(await box(), home, `messages vs home at ${width}`);
+    await go(pg, 'me');
+    assert.deepEqual(await box(), home, `profile vs home at ${width}`);
+    await pg.context().close();
+  }
+  const narrow = await page({ device: { viewport: { width: 980, height: 800 } } });
+  assert.equal(await narrow.locator('.side').isVisible(), false);
+  await narrow.context().close();
+});
+
+test('the nav collapses and expands by hand at every desktop width and remembers it', async () => {
+  for (const [width, start] of [[1440, 'full'], [1100, 'rail']]) {
+    const pg = await page({ device: { viewport: { width, height: 900 } } });
+    const mode = () => pg.evaluate(() => document.documentElement.dataset.nav);
+    const navW = () => pg.locator('.nav').evaluate((el) => el.getBoundingClientRect().width);
+    assert.equal(await mode(), start);
+    const tog = pg.locator('.navtog');
+    assert.ok(await tog.isVisible());
+    await tog.click();
+    const other = start === 'full' ? 'rail' : 'full';
+    await pg.waitForFunction((m) => document.documentElement.dataset.nav === m, other, { timeout: 2000 }).catch(() => {});
+    assert.equal(await mode(), other);
+    assert.equal(await navW(), other === 'rail' ? 88 : 264);
+    assert.equal(await tog.getAttribute('aria-expanded'), String(other === 'full'));
+    await pg.reload(); await pg.waitForSelector('.app');
+    assert.equal(await mode(), other, 'choice kept after reload');
+    await pg.locator('.navtog').click();
+    await pg.waitForFunction((m) => document.documentElement.dataset.nav === m, start, { timeout: 2000 }).catch(() => {});
+    assert.equal(await mode(), start);
+    await pg.context().close();
+  }
+  const phone = await page({ device: PHONE });
+  assert.equal(await phone.locator('.navtog').isVisible(), false);
+  await phone.context().close();
+});

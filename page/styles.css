@@ -76,14 +76,14 @@ code, pre, .mono { font-family: var(--mono); font-size: .9em; }
 .i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 
 /* ---------- layout ---------- */
-.app { display: flex; justify-content: center; min-height: 100dvh; }
+.app { display: flex; min-height: 100dvh; }
 .nav { position: sticky; top: 0; height: 100dvh; width: 264px; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 10px 14px 14px; overflow-y: auto; }
-main { width: 600px; flex: none; min-height: 100dvh; border-left: 1px solid var(--line); border-right: 1px solid var(--line); outline: none; }
-/* The feed keeps its 600 px reading column (X style); the side column takes spare width up to 520 px, then the
-   three columns stay centered. Messages use all the width next to the nav. */
-.side { width: auto; flex: 1 1 360px; min-width: 360px; max-width: 520px; position: sticky; top: 0; height: 100dvh; overflow-y: auto; scrollbar-width: none; }
-.side-in { padding: 10px 0 24px 28px; display: flex; flex-direction: column; gap: 16px; }
-.app.wide main { width: auto; flex: 1 1 990px; min-width: 0; border-right: 0; }
+/* Every page uses the full width next to the nav, as Messages does, so switching pages never moves the layout.
+   The side column is a fixed 350 px (X style) and goes away when the main column would get too narrow. */
+main { flex: 1 1 auto; min-width: 0; min-height: 100dvh; border-left: 1px solid var(--line); border-right: 1px solid var(--line); outline: none; }
+.side { width: 350px; flex: none; position: sticky; top: 0; height: 100dvh; overflow-y: auto; scrollbar-width: none; }
+.side-in { padding: 10px 16px 24px 24px; display: flex; flex-direction: column; gap: 16px; }
+.app.wide main { border-right: 0; }
 .topbar, .bottombar, .fab { display: none; }
 
 .brand { display: flex; align-items: center; gap: 10px; padding: 10px 12px 14px; color: var(--ink); }
@@ -105,6 +105,11 @@ main { width: 600px; flex: none; min-height: 100dvh; border-left: 1px solid var(
 .nbadge { position: absolute; top: -6px; right: -9px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--brand-1); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; box-shadow: 0 0 0 2px var(--bg); }
 .post-btn { margin: 14px 0 0; width: 100%; height: 50px; font-size: 16px; }
 .post-btn .i { display: none; }
+/* Manual collapse/expand of the nav (lib/navpref.js); same place and behaviour as Gator's. */
+.navtog { margin-top: auto; display: flex; align-items: center; gap: 16px; width: 100%; padding: 10px 14px; border: 0; border-radius: 999px; background: none; color: var(--muted); font: inherit; font-size: 15px; cursor: pointer; }
+.navtog:hover { background: var(--hover); color: var(--ink); }
+.navtog .i { width: 22px; height: 22px; }
+.navtog + .me-card { margin-top: 4px; }
 .me-card { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 999px; min-width: 0; }
 .me-card:hover { background: var(--hover); }
 .me-card .nl { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
@@ -490,28 +495,24 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
   .brand { padding-bottom: 6px; }
   .nav-i { padding-top: 7px; padding-bottom: 7px; font-size: 16px; }
   .post-btn { margin-top: 8px; height: 44px; }
+  .navtog { padding-top: 7px; padding-bottom: 7px; }
   .me-card { margin-top: 12px; }
 }
-@media (max-width: 1280px) {
-  .nav { width: 88px; align-items: center; padding: 10px 8px; }
-  .nav .nl, .brand .word { display: none; }
-  .brand { padding: 10px 12px 14px; }
-  .nav-i { padding: 12px; }
-  .post-btn { width: 52px; height: 52px; padding: 0; }
-  .post-btn .i { display: block; width: 22px; height: 22px; }
-  .me-card { padding: 8px; }
-  .me-card .live { position: absolute; margin: 26px 0 0 26px; box-shadow: 0 0 0 2px var(--bg); }
-  .side { flex-basis: 330px; min-width: 330px; }
-  .side-in { padding-left: 22px; }
-}
-@media (max-width: 1060px) {
-  .side { display: none; }
-  .app.wide main { width: calc(100vw - 88px); }
-}
+:root[data-nav="rail"] .nav { width: 88px; align-items: center; padding: 10px 8px; }
+:root[data-nav="rail"] :is(.nav .nl, .brand .word) { display: none; }
+:root[data-nav="rail"] .nav-i { padding: 12px; }
+:root[data-nav="rail"] .post-btn { width: 52px; height: 52px; padding: 0; }
+:root[data-nav="rail"] .post-btn .i { display: block; width: 22px; height: 22px; }
+:root[data-nav="rail"] .navtog { width: auto; padding: 12px; }
+:root[data-nav="rail"] .navtog .i { transform: scaleX(-1); }
+:root[data-nav="rail"] .me-card { padding: 8px; }
+:root[data-nav="rail"] .me-card .live { position: absolute; margin: 26px 0 0 26px; box-shadow: 0 0 0 2px var(--bg); }
+@media (max-width: 1199px) { :root[data-nav="full"] .side { display: none; } }
+@media (max-width: 999px) { .side { display: none; } }
 @media (max-width: 860px) { .dm { grid-template-columns: 300px 1fr; } }
 @media (max-width: 700px) {
   .app { display: block; }
-  .nav, .side { display: none; }
+  .nav, .side, .navtog { display: none; }
   .tabs > * { padding: 14px 10px; }
   main, .app.wide main { width: 100%; border: 0; padding-bottom: calc(60px + env(safe-area-inset-bottom)); min-height: 100dvh; }
   .app.r-home { --top: 52px; }
