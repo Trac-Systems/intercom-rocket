@@ -71,6 +71,8 @@ export function makeTools(w, change) {
     if (url.hostname.endsWith('.invalid')) return null;
     return { url: u, title: url.hostname.replace(/^www\./, '') + (url.pathname.length > 1 ? url.pathname : ''), description: '', site: url.hostname.replace(/^www\./, '') };
   };
+  // `w.lateCards = ms`: the card arrives that long after the post, as on the node (a `feed` change).
+  const lateCard = (p, card) => { if (card && w.lateCards) setTimeout(() => { p.card = card; change('feed'); }, w.lateCards); };
   const cardFor = (a) => { if (a.card === false) return undefined; const u = /https?:\/\/[^\s<>"']+/.exec(a.text || '')?.[0]; return u ? preview(u) || undefined : undefined; };
   const listMuted = (k) => w.muteSubs.some((s) => w.lists.find((l) => l.key === s.key && l.id === s.id)?.members.includes(k));
   const visible = (p) => !w.blocked.has(p.key) && !w.muted.has(p.key) && !listMuted(p.key) && !p.deleted && !w.keywords.some((k) => (p.untrustedText || '').toLowerCase().includes(k.toLowerCase()));
@@ -143,7 +145,7 @@ export function makeTools(w, change) {
       }
       if (scope === 'following') rows = rows.filter((p) => (w.following.has(p.key) || p.key === w.me.key) && p.kind !== 'reply');
       else if (scope === 'latest') rows = rows.filter((p) => p.kind !== 'reply');
-      else if (scope === 'profile') rows = rows.filter((p) => p.key === a.key);
+      else if (scope === 'profile') rows = rows.filter((p) => p.key === a.key && p.kind !== 'reply'); // replies: scope 'replies'
       else if (scope === 'replies') rows = rows.filter((p) => p.key === a.key && p.kind === 'reply');
       else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
       else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id && (!a.key || x.key === a.key)); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
@@ -162,9 +164,11 @@ export function makeTools(w, change) {
       const extra = { untrustedText: a.text, community: a.community, ...(a.community && { channel: 'soc/c/' + a.community }) };
       if (a.quote) { const t = find(a.quote.key, a.quote.id); if (t) { extra.target = { key: t.key, id: t.id }; } }
       if (a.poll) extra.poll = { question: a.text, options: a.poll.options.map((o, i) => ({ id: i, untrustedLabel: o, votes: 0 })), closesAt: a.poll.closesAt };
-      const card = cardFor(a); if (card) extra.card = card;
+      const card = cardFor(a);
+      if (card && !w.lateCards) extra.card = card;
       w.now = Date.now();
       const p = w.mk(w.me, Date.now(), extra); p.likes = 0; p.reposts = 0;
+      lateCard(p, card);
       if (!a.community) (w.posted ||= new Set()).add(p.id);
       change('feed', 'profiles');
       return { sent: true, post: { key: p.key, id: p.id } };
@@ -175,7 +179,8 @@ export function makeTools(w, change) {
         throw E(403, 'forbidden', 'This community is unavailable for new replies');
       }
       const p = w.mk(w.me, Date.now(), { kind: 'reply', untrustedText: a.text, community: t.community,
-        ...(t.community && { channel: t.channel }), parent: { key: t.key, id: t.id, handle: t.handle }, ...(cardFor(a) && { card: cardFor(a) }) }); p.likes = 0; p.reposts = 0;
+        ...(t.community && { channel: t.channel }), parent: { key: t.key, id: t.id, handle: t.handle }, ...(cardFor(a) && !w.lateCards && { card: cardFor(a) }) }); p.likes = 0; p.reposts = 0;
+      lateCard(p, cardFor(a));
       t.replies++; change('feed');
       return { sent: true, post: { key: p.key, id: p.id } };
     },
@@ -224,7 +229,9 @@ export function makeTools(w, change) {
       }
       const k = a.key || (a.handle ? w.accounts.find((x) => x.handle === a.handle)?.key : w.me.key);
       if (!k || !w.byKey.has(k)) throw E(404, 'not_found', 'Account not found');
-      return { notice: '', profile: { ...prof(k), counts: counts(k) }, you: w.me.key };
+      // Like the node: `counts` and `followsYou` sit beside `profile`, not inside it (mine carry no `observed`).
+      const { followsYou, ...card } = prof(k);
+      return { notice: '', profile: card, you: w.me.key, counts: counts(k), followsYou: !!followsYou };
     },
     directory(a) { const q = (a.q || '').toLowerCase(); return { notice: '', accounts: w.accounts.filter((x) => !q || x.handle.includes(q) || x.untrustedName.toLowerCase().includes(q)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
     // RKUI3: answers at once; the network part finishes in the background (`w.delay.follow` makes the answer slow).
@@ -232,10 +239,11 @@ export function makeTools(w, change) {
     follows(a) {
       if (!w.byKey.has(a.key)) throw E(404, 'not_found', 'Account not found');
       if (a.direction !== 'followers' && a.direction !== 'following') throw E(400, 'invalid_argument', 'direction is followers or following');
-      const all = (a.direction === 'followers' ? followersOf(a.key) : followingOf(a.key)).filter((k) => !w.blocked.has(k));
-      const from = a.before ? Number(a.before) : 0, n = lim(a);
-      const accounts = all.slice(from, from + n).map(prof);
-      return { accounts, next: from + n < all.length ? String(from + n) : null };
+      // Like the node: ascending public key; `next` is the last key of the page, sent back as `before`; null = end.
+      const all = (a.direction === 'followers' ? followersOf(a.key) : followingOf(a.key)).filter((k) => !w.blocked.has(k)).sort();
+      const rest = a.before ? all.filter((k) => k > String(a.before)) : all, n = lim(a);
+      const accounts = rest.slice(0, n).map(prof);
+      return { accounts, next: rest.length > n ? accounts[accounts.length - 1].key : null };
     },
     link_preview(a) { const card = preview(String(a.url || '')); return { card }; },
     mute(a) { if (a.unmute) w.muted.delete(a.key); else w.muted.add(a.key); change('profiles', 'feed'); return { muted: !a.unmute, changed: true }; },
