@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tokens, ago, count, safeUrl, shortKey, initials, canEdit, at, errText, writtenBy } from '../lib/format.js';
+import { tokens, ago, count, safeUrl, shortKey, initials, canEdit, canEditDm, canDeleteDm, at, errText, writtenBy } from '../lib/format.js';
 
 test('tokens split tags, tickers, mentions and links; markup stays text', () => {
   const t = tokens('Hi @mara see #p2p and $TRAC at https://example.org/x. <img src=x onerror=alert(1)>');
@@ -43,11 +43,26 @@ test('keys, handles and initials', () => {
   assert.equal(initials('<b>'), 'B');
 });
 
-test('edit window is 15 minutes for own posts', () => {
+test('edit window is one hour for own posts', () => {
   const now = Date.parse('2026-11-29T12:00:00Z');
-  assert.equal(canEdit({ own: true, at: '2026-11-29T11:50:00Z' }, now), true);
-  assert.equal(canEdit({ own: true, at: '2026-11-29T11:40:00Z' }, now), false);
+  assert.equal(canEdit({ own: true, at: '2026-11-29T11:40:00Z' }, now), true);
+  assert.equal(canEdit({ own: true, at: '2026-11-29T11:00:01Z' }, now), true);
+  assert.equal(canEdit({ own: true, at: '2026-11-29T11:00:00Z' }, now), false);
   assert.equal(canEdit({ own: false, at: '2026-11-29T11:59:00Z' }, now), false);
+  assert.equal(canEdit({ own: true, kind: 'repost', at: '2026-11-29T11:59:00Z' }, now), false);
+});
+
+test('DM edit is 15 minutes for the sender; delete has no age limit', () => {
+  const now = Date.parse('2026-11-29T12:00:00Z');
+  const d = (at, extra = {}) => ({ key: 'me', at, untrustedText: 'hi', ...extra });
+  assert.equal(canEditDm(d('2026-11-29T11:50:00Z'), 'me', now), true);
+  assert.equal(canEditDm(d('2026-11-29T11:45:00Z'), 'me', now), false);
+  assert.equal(canEditDm(d('2026-11-29T11:59:00Z'), 'them', now), false);
+  assert.equal(canEditDm({ key: 'me', at: '2026-11-29T11:59:00Z', untrustedPayload: { a: 1 } }, 'me', now), false);
+  assert.equal(canEditDm(d('2026-11-29T11:59:00Z', { deleted: true }), 'me', now), false);
+  assert.equal(canDeleteDm(d('2026-01-01T00:00:00Z'), 'me'), true);
+  assert.equal(canDeleteDm(d('2026-01-01T00:00:00Z', { deleted: true }), 'me'), false);
+  assert.equal(canDeleteDm(d('2026-11-29T11:59:00Z'), 'them'), false);
 });
 
 test('agent mark comes from the signed author kind, never from harness tags', () => {

@@ -99,9 +99,14 @@ export function initials(name, handle) {
   return (parts.length > 1 ? parts[0][0] + parts[1][0] : parts[0].slice(0, 2)).toUpperCase();
 }
 
-/** Posts are editable for 15 minutes (docs/API.md). */
-export const EDIT_WINDOW = 15 * MIN;
+/** Posts are editable for one hour (docs/API.md). */
+export const EDIT_WINDOW = 60 * MIN;
 export const canEdit = (post, now = Date.now()) => !!post?.own && now - ms(post.at) < EDIT_WINDOW && post.kind !== 'repost';
+
+/** Direct messages: the sender edits within 15 minutes and deletes while the message is retained. */
+export const DM_EDIT_WINDOW = 15 * MIN;
+export const canEditDm = (d, me, now = Date.now()) => !!d && d.key === me && !d.deleted && d.untrustedText != null && now - ms(d.at) < DM_EDIT_WINDOW;
+export const canDeleteDm = (d, me) => !!d && d.key === me && !d.deleted;
 
 export const MAX_POST = 500;
 
