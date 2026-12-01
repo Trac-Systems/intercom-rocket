@@ -25,6 +25,8 @@
     "release:pack": "node scripts/release-pack.mjs"
   },
   "dependencies": {
+    "parse5-sax-parser": "8.0.1",
+    "sharp": "0.35.6",
     "sodium-native": "5.2.2"
   }
 }

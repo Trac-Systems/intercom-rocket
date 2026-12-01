@@ -34,12 +34,37 @@ export function isHttpUrl(value) {
   try { return Boolean(new URL(value).hostname); } catch { return false; }
 }
 
+export const LINK_CARD_LIMITS = { url: 2048, title: 120, description: 240, site: 60 };
+
+export function linkCardUrl(value) {
+  if (!isHttpUrl(value)) return null;
+  const url = new URL(value);
+  return !url.username && !url.password && isHttpUrl(url.href) ? url : null;
+}
+
+export function isLinkCard(card) {
+  const { title, description, site } = LINK_CARD_LIMITS;
+  return fields(card, ['url', 'title', 'description', 'site', 'image']) && !!linkCardUrl(card.url) &&
+    short(card.title, title) && (card.description === '' || short(card.description, description)) &&
+    short(card.site, site) && optional(card.image, isKey);
+}
+
 // Match explicit URI schemes, including those inside Markdown link destinations.
 const uri = /(?<![\p{L}\p{N}_])(?:[a-z][a-z0-9+.\-]*:(?=[^\s])|www\.|\/\/(?=[a-z0-9\[]))(?:\[[\da-f:.]+\]|[^\s<>()\[\]{}|,;\x22\x27`])*/giu;
+const trimUrl = raw => raw.replace(/[.!?]+$/u, '');
+
+export function firstHttpUrl(text) {
+  for (const [raw] of (text ?? '').matchAll(uri)) {
+    const url = trimUrl(raw);
+    if (isHttpUrl(url)) return url;
+  }
+  return undefined;
+}
+
 function linkCount(text) {
   let count = 0;
   for (const [raw] of text.matchAll(uri)) {
-    const url = raw.replace(/[.!?]+$/u, '');
+    const url = trimUrl(raw);
     if (!isHttpUrl(/^www\./i.test(url) ? 'https://' + url : url)) return Infinity;
     count++;
   }
