@@ -109,3 +109,17 @@ test('aborting a preview cancels in-progress codec work', async () => {
   assert.equal(await job, null);
   assert.ok(await cardThumbnail(source, 'image/png'));
 });
+
+test('a GIF whose frames name a transparent index outside the palette still gives a thumbnail (Giphy)', async () => {
+  for (const which of [0, 1]) {
+    const gif = Buffer.from(twoFrameGif);
+    let seen = -1;
+    for (let i = 0; i < gif.length - 6; i++) {
+      if (gif[i] === 0x21 && gif[i + 1] === 0xf9 && gif[i + 2] === 4 && ++seen === which) { gif[i + 3] |= 1; gif[i + 6] = 255; }
+    }
+    assert.equal(seen >= which, true);
+    const thumb = await cardThumbnail(gif, 'image/gif');
+    assert.ok(thumb?.hash, 'frame ' + which + ' out-of-range transparent index');
+    assert.equal(thumb.type, 'image/jpeg');
+  }
+});

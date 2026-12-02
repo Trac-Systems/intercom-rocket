@@ -331,3 +331,15 @@ test('https preview requests offer ALPN http/1.1 like browsers (Giphy refuses TL
   assert.deepEqual(dials[0].options.ALPNProtocols, ['http/1.1']);
   assert.equal(dials[0].options.servername, 'giphy.example');
 });
+
+test('a rendition that fails to decode falls through to the next one (Giphy giphy.gif -> giphy_s.gif)', async t => {
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/broken.gif') return res.writeHead(200, { 'content-type': 'image/gif' }).end(Buffer.from('GIF89a broken'));
+    if (req.url === '/still.gif') return res.writeHead(200, { 'content-type': 'image/gif' }).end(twoFrameGif);
+    html(res, '<title>Clip</title><meta property=og:image content=/broken.gif><meta property=og:image content=/still.gif>');
+  });
+  const result = await new LinkPreviews(site.options).fetch('https://news.example/clip-page', 'caller');
+  assert.equal(result.image?.type, 'image/jpeg');
+  assert.equal(result.card.image, result.image.hash);
+  assert.deepEqual(site.requests.map(row => row.path), ['/clip-page', '/broken.gif', '/still.gif']);
+});

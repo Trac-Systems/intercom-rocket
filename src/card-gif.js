@@ -107,7 +107,9 @@ export function decodeGif(bytes) {
       check(palette.length === tableSize(packed));
     }
     const minimum = bytes[offset++];
-    check(palette && transparent < palette.length / 3 && minimum >= 2 && minimum <= 8);
+    // Browsers ignore a transparent index outside the palette (Giphy writes 255 with a 128-colour table).
+    if (palette && transparent >= palette.length / 3) transparent = -1;
+    check(palette && minimum >= 2 && minimum <= 8);
     const data = subBlocks(bytes, offset, !frame);
     offset = data.offset;
     frame ??= { x, y, wide, high, packed, palette, transparent, minimum, compressed: Buffer.concat(data.parts) };

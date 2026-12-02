@@ -303,6 +303,8 @@ export class LinkPreviews {
       for (const { url: source, rendition } of parsed.images) {
         if (signal.aborted || attempts >= 3) break;
         if (/\.webp$/iu.test(source.pathname) || contentType(rendition?.type) === 'image/webp') continue;
+        // A fallback never downloads the playback animation itself just for a still.
+        if (attempts && media && source.href.split('#', 1)[0] === media.url.split('#', 1)[0]) continue;
         attempts++;
         let webp = false;
         try {
@@ -321,7 +323,8 @@ export class LinkPreviews {
           checkDeadline();
           image = await abortable(cardThumbnail(imageData.bytes, imageData.type, signal), signal);
         } catch { /* The HTML card remains usable when its thumbnail fails. */ }
-        if (!webp) break;
+        // Try the next rendition (e.g. Giphy's static giphy_s.gif) when this one was WebP or did not decode.
+        if (image) break;
       }
       return this.#closed ? null : { card: { ...parsed.card, ...(media && { media }), ...(image && { image: image.hash }) }, image };
     } catch {
