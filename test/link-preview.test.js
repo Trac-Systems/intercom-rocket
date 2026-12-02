@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import sharp from 'sharp';
+import jpeg from 'jpeg-js';
 import { firstHttpUrl, isLinkCard } from '../packages/social/src/validate.js';
 import { HTML_LIMIT, IMAGE_LIMIT, LinkPreviews, parsePreview, publicAddress } from '../src/link-preview.js';
+import { twoFrameGif } from './card-raster-fixture.js';
 import { FIXTURE_IP, FIXTURE_ORIGIN, fixtureLookup, html, linkFixture } from './link-fixture.js';
 
 test('OG metadata takes precedence and HTML entities remain plain text', () => {
@@ -95,11 +96,8 @@ test('a Tenor-style page keeps its still image and takes a separate GIF from OG 
 });
 
 test('the existing GIF thumbnail fetch discovers the type and encodes only the first frame', async t => {
-  // Two 2×2 frames, red followed by green.
-  const gif = Buffer.from('R0lGODlhAgACAIAAAExpcf8AACH/C05FVFNDQVBFMi4wAwEAAAAh+QQFCgAAACwAAAAAAgACAAACAoxTACH5BAUKAAAALAAAAAACAAIAgExpcQD/AAICjFMAOw==', 'base64');
-  assert.equal((await sharp(gif).metadata()).pages, 2);
   const site = await linkFixture(t, (req, res) => {
-    if (req.url === '/animation') return res.writeHead(200, { 'content-type': 'image/gif' }).end(gif);
+    if (req.url === '/animation') return res.writeHead(200, { 'content-type': 'image/gif' }).end(twoFrameGif);
     if (req.url === '/large-gif') return res.writeHead(200, { 'content-type': 'image/gif', 'content-length': IMAGE_LIMIT + 1 }).end();
     if (req.url === '/view/large') return html(res, '<title>Large GIF</title><meta property=og:image content=/large-gif>');
     html(res, '<title>Animated preview</title><meta property=og:image content=/animation>' +
@@ -109,13 +107,35 @@ test('the existing GIF thumbnail fetch discovers the type and encodes only the f
   const { card, image } = await preview.fetch('https://tenor.example/view/frames', 'caller');
   assert.deepEqual(card.media, { url: 'https://tenor.example/animation', type: 'gif', width: 2, height: 2 });
   assert.equal(card.image, image.hash);
-  assert.deepEqual([image.type, image.width, image.height], ['image/webp', 2, 2]);
-  const [r, g, b] = await sharp(image.bytes).raw().toBuffer();
+  assert.deepEqual([image.type, image.width, image.height], ['image/jpeg', 2, 2]);
+  const [r, g, b] = jpeg.decode(image.bytes).data;
   assert.ok(r > 200 && g < 50 && b < 50, 'thumbnail pixels are from the red first frame');
   const large = await preview.fetch('https://tenor.example/view/large', 'caller');
   assert.deepEqual(large.card.media, { url: 'https://tenor.example/large-gif', type: 'gif' });
   assert.equal(large.card.image, undefined);
   assert.deepEqual(site.requests.map(row => row.path), ['/view/frames', '/animation', '/view/large', '/large-gif']);
+});
+
+test('WebP-only cards stay usable and OG prefers a GIF rendition when one is available', async t => {
+  const webp = Buffer.from('UklGRrYAAABXRUJQVlA4IKoAAABwBQCdASp4ACgAPp1OoU2lpCMjIWhYsBOJZQaDJB9FYOoAU1Rcx6w+B///////KRLf8buAAP7uhX19qR/2pt6msD/6+nfRTortno/Khp5i30bP6kbJ0gIad5/n3ElyO31q/ZiZDV8Ts4tcGILtJOoOsxH0A8/QWwr/xAqSbHn5egDRJilIU/XcyeUdgORd7x/OmF7XQYuWHfpJp2zDFNAOIbpcqa0jhMzQAA==', 'base64');
+  const site = await linkFixture(t, (req, res) => {
+    if (req.url === '/unknown-format') return res.writeHead(200, { 'content-type': 'image/webp' }).end(webp);
+    if (req.url === '/first.gif') return res.writeHead(200, { 'content-type': 'image/gif' }).end(twoFrameGif);
+    const first = req.url === '/inferred' ? '/unknown-format' : '/poster.webp';
+    html(res, '<title>A clip</title><meta property=og:image content=' + first + '>' +
+      (req.url === '/webp-only' ? '' : '<meta property=og:image content=/first.gif>'));
+  });
+  const preview = new LinkPreviews(site.options);
+  const webpOnly = await preview.fetch('https://news.example/webp-only', 'caller');
+  assert.equal(webpOnly.card.title, 'A clip');
+  assert.equal(webpOnly.card.image, undefined);
+  for (const path of ['/explicit', '/inferred']) {
+    const result = await preview.fetch('https://news.example' + path, 'caller');
+    assert.equal(result.image.type, 'image/jpeg');
+    assert.equal(result.card.image, result.image.hash);
+    assert.deepEqual(result.card.media, { url: 'https://news.example/first.gif', type: 'gif' });
+  }
+  assert.deepEqual(site.requests.map(row => row.path), ['/webp-only', '/explicit', '/first.gif', '/inferred', '/unknown-format', '/first.gif']);
 });
 
 test('Twitter stream fallback handles an extensionless HTTPS URL without fetching playback media', async t => {
@@ -269,7 +289,7 @@ test('caps streaming HTML and image bytes and checks response media types', asyn
 test('timeouts cover DNS and response bodies within one deadline', async t => {
   const fixture = await linkFixture(t, (req, res) => {
     if (req.url === '/slow-image') {
-      res.writeHead(200, { 'content-type': 'image/webp' });
+      res.writeHead(200, { 'content-type': 'image/png' });
       return res.write('partial');
     }
     if (req.url === '/slow-html') {

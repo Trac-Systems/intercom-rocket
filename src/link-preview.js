@@ -4,11 +4,12 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { SAXParser } from 'parse5-sax-parser';
 import { isLinkCard, isLinkCardMediaSize, LINK_CARD_LIMITS, linkCardUrl } from '../packages/social/src/validate.js';
-import { cardThumbnail } from './card-thumbnail.js';
+import { CARD_IMAGE_SOURCE_BYTES } from './card-jpeg.js';
+import { CARD_IMAGE_TYPES, cardThumbnail } from './card-thumbnail.js';
 import { ApiError } from './shared.js';
 
 export const HTML_LIMIT = 2 * 1024 * 1024; // YouTube watch pages put og:* tags ~860 KB in (1.5 MB pages).
-export const IMAGE_LIMIT = 2 * 1024 * 1024;
+export const IMAGE_LIMIT = CARD_IMAGE_SOURCE_BYTES;
 const TIMEOUT = 5000;
 const REDIRECTS = 3;
 const WINDOW = 60_000;
@@ -54,12 +55,11 @@ function requestResource(protocol, options, onResponse) {
 }
 
 const htmlTypes = new Set(['text/html', 'application/xhtml+xml']);
-const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const redirectStatus = new Set([301, 302, 303, 307, 308]);
 const contentType = (header = '') => header.split(';', 1)[0].trim().toLowerCase();
 const videoPath = /\.(?:mp4|m4v|webm|ogv)$/iu;
 
-function readResponse(res, resolve, reject, types, cap, onType) {
+function readResponse(res, resolve, reject, { types, cap, onType }) {
   res.on('error', reject);
   if (redirectStatus.has(res.statusCode) && res.headers.location) {
     resolve({ redirect: res.headers.location });
@@ -69,9 +69,9 @@ function readResponse(res, resolve, reject, types, cap, onType) {
   const header = res.headers['content-type'] ?? '';
   const type = contentType(header);
   const encoding = res.headers['content-encoding'];
-  const acceptableType = res.statusCode >= 200 && res.statusCode < 300 && types.has(type);
-  if (acceptableType) onType?.(type);
-  if (!acceptableType || encoding && encoding.toLowerCase() !== 'identity' || Number(res.headers['content-length']) > cap) {
+  const success = res.statusCode >= 200 && res.statusCode < 300;
+  if (success) onType?.(type);
+  if (!success || !types.has(type) || encoding && encoding.toLowerCase() !== 'identity' || Number(res.headers['content-length']) > cap) {
     reject(new Error('Preview resource refused'));
     res.destroy();
     return;
@@ -88,7 +88,7 @@ function readResponse(res, resolve, reject, types, cap, onType) {
   res.on('end', () => resolve({ bytes: Buffer.concat(parts, length), type, header }));
 }
 
-async function resource(initial, { signal, checkDeadline, hops, lookup, request, types, cap, skip, onType }) {
+async function resource(initial, { signal, checkDeadline, hops, lookup, request, skip, ...responseOptions }) {
   let url = initial;
   for (;;) {
     checkDeadline();
@@ -105,10 +105,10 @@ async function resource(initial, { signal, checkDeadline, hops, lookup, request,
       agent: false, signal, maxHeaderSize: 64 * 1024, // YouTube answers with ~20 KB of headers.
       // Offer ALPN like browsers do: some CDNs (Giphy's Fastly) answer 403 to TLS clients that offer none.
       ...(url.protocol === 'https:' && { servername: isIP(host) ? '' : host, rejectUnauthorized: true, ALPNProtocols: ['http/1.1'] }),
-      headers: { Host: url.host, 'User-Agent': AGENT, Accept: [...types].join(', '), 'Accept-Encoding': 'identity' },
+      headers: { Host: url.host, 'User-Agent': AGENT, Accept: [...responseOptions.types].join(', '), 'Accept-Encoding': 'identity' },
     };
     const response = await new Promise((resolve, reject) => {
-      const req = request(url.protocol, options, res => readResponse(res, resolve, reject, types, cap, onType));
+      const req = request(url.protocol, options, res => readResponse(res, resolve, reject, responseOptions));
       req.on('error', reject);
       req.end();
     });
@@ -186,6 +186,25 @@ function cleanText(text, max) {
   return [...clean].slice(0, max).join('').trimEnd();
 }
 
+function thumbnailCandidates(meta, renditions, page) {
+  const candidates = new Map();
+  const add = (value, rendition) => {
+    const url = metaUrl(value, page);
+    if (url && !candidates.has(url.href)) candidates.set(url.href, { url, rendition });
+  };
+  for (const key of ['og:image', 'og:image:url', 'og:image:secure_url']) {
+    const value = meta.get(key);
+    const field = key === 'og:image:secure_url' ? 'secure_url' : 'url';
+    if (value) add(value, renditions.find(rendition => rendition[field] === value));
+  }
+  for (const rendition of renditions) {
+    add(rendition.url, rendition);
+    add(rendition.secure_url, rendition);
+  }
+  for (const key of ['twitter:image', 'twitter:image:src']) add(meta.get(key));
+  return [...candidates.values()];
+}
+
 export function parsePreview(html, page, original = page) {
   const parser = new SAXParser();
   const meta = new Map();
@@ -216,21 +235,13 @@ export function parsePreview(html, page, original = page) {
   const heading = firstText(fields.title, ['og:title', 'twitter:title'], title);
   const description = firstText(fields.description, ['og:description', 'twitter:description', 'description']);
   const site = firstText(fields.site, ['og:site_name', 'twitter:site']);
-  let image, imageRendition;
-  for (const key of ['og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image', 'twitter:image:src']) {
-    const value = meta.get(key);
-    const candidate = metaUrl(value, page);
-    if (!candidate) continue;
-    image = candidate;
-    const field = key === 'og:image:secure_url' ? 'secure_url' : 'url';
-    if (key.startsWith('og:')) imageRendition = renditions.image.find(rendition => rendition[field] === value);
-    break;
-  }
+  const images = thumbnailCandidates(meta, renditions.image, page);
+  const image = images[0]?.url;
   const media = bestMedia(renditions, meta, page);
   if (!heading && !description && !site && !image && !media) return null;
   const card = { url: original.href, title: heading ?? cleanText(page.hostname, fields.title),
     description: description ?? '', site: site ?? cleanText(page.hostname, fields.site), ...(media && { media: media.media }) };
-  return isLinkCard(card) ? { card, image, imageRendition, mediaPriority: media?.priority ?? 0 } : null;
+  return isLinkCard(card) ? { card, image, images, mediaPriority: media?.priority ?? 0 } : null;
 }
 
 function decode(bytes, header) {
@@ -288,19 +299,29 @@ export class LinkPreviews {
       if (!parsed) return null;
       let image;
       let media = parsed.card.media;
-      if (parsed.image) {
+      let attempts = 0;
+      for (const { url: source, rendition } of parsed.images) {
+        if (signal.aborted || attempts >= 3) break;
+        if (/\.webp$/iu.test(source.pathname) || contentType(rendition?.type) === 'image/webp') continue;
+        attempts++;
+        let webp = false;
         try {
           const video = media?.type === 'video' && media.url.split('#', 1)[0];
-          const canUseGif = parsed.imageRendition && parsed.image.protocol === 'https:' && parsed.mediaPriority < OG_GIF_PRIORITY;
-          const imageData = await resource(parsed.image, { ...options, types: imageTypes, cap: IMAGE_LIMIT,
-            skip: candidate => videoPath.test(candidate.pathname) || candidate.href.split('#', 1)[0] === video,
+          const canUseGif = rendition && source.protocol === 'https:' && parsed.mediaPriority < OG_GIF_PRIORITY;
+          const imageData = await resource(source, { ...options, types: CARD_IMAGE_TYPES, cap: IMAGE_LIMIT,
+            skip: candidate => {
+              webp = /\.webp$/iu.test(candidate.pathname);
+              return webp || videoPath.test(candidate.pathname) || candidate.href.split('#', 1)[0] === video;
+            },
             onType: type => {
-              if (canUseGif && type === 'image/gif') media = mediaFields(parsed.image, 'gif', parsed.imageRendition);
+              webp = type === 'image/webp';
+              if (canUseGif && type === 'image/gif') media = mediaFields(source, 'gif', rendition);
             },
           });
           checkDeadline();
           image = await abortable(cardThumbnail(imageData.bytes, imageData.type, signal), signal);
         } catch { /* The HTML card remains usable when its thumbnail fails. */ }
+        if (!webp) break;
       }
       return this.#closed ? null : { card: { ...parsed.card, ...(media && { media }), ...(image && { image: image.hash }) }, image };
     } catch {

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MemoryTransport } from '@gator/net';
-import sharp from 'sharp';
+import jpeg from 'jpeg-js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { signed, validEnvelope } from '../packages/social/src/validate.js';
 import { CARD_CONTROL, CARD_DATA } from '../src/card-images.js';
@@ -13,6 +13,7 @@ import { client } from '../src/client.js';
 import { serve, TOKEN_FILES } from '../src/server.js';
 import { callTool } from '../src/tools.js';
 import { OWNER } from '../src/rocket.js';
+import { solidPng, solidRgba } from './card-raster-fixture.js';
 import { fixture, tool, until, wallet } from './fixture.js';
 import { FIXTURE_ORIGIN, html, linkFixture } from './link-fixture.js';
 
@@ -34,7 +35,7 @@ const postCard = async (node, post, scope = 'thread') =>
 const hashOf = bytes => createHash('sha256').update(bytes).digest('hex');
 
 test('author serves composer and signed thumbnails, while readers and legacy peers never fetch the site', async t => {
-  const source = await sharp({ create: { width: 1200, height: 630, channels: 3, background: '#652056' } }).jpeg().toBuffer();
+  const source = jpeg.encode(solidRgba(1200, 630, [101, 32, 86]), 85).data;
   const site = await linkFixture(t, (req, res) => {
     if (req.url === '/picture.jpg') return res.writeHead(200, { 'content-type': 'image/jpeg' }).end(source);
     html(res, '<meta property=og:title content="A &amp; B"><meta property=og:description content="Picture">'
@@ -92,7 +93,7 @@ test('author serves composer and signed thumbnails, while readers and legacy pee
   const [response, head] = await Promise.all([reader.image(draft.image), reader.image(draft.image, 'HEAD')]);
   assert.equal(response.status, 200);
   assert.equal(head.status, 200);
-  assert.equal(response.headers.get('content-type'), 'image/webp');
+  assert.equal(response.headers.get('content-type'), 'image/jpeg');
   assert.equal(head.headers.get('content-length'), String(previewBytes.length));
   assert.equal((await head.arrayBuffer()).byteLength, 0);
   const bytes = Buffer.from(await response.arrayBuffer());
@@ -100,7 +101,7 @@ test('author serves composer and signed thumbnails, while readers and legacy pee
   assert.ok(bytes.length <= CARD_IMAGE_BYTES);
   assert.equal(hashOf(bytes), draft.image);
   assert.deepEqual({ ...parseCardImage(bytes), bytes: undefined },
-    { type: 'image/webp', width: 600, height: 315, bytes: undefined, hash: draft.image });
+    { type: 'image/jpeg', width: 600, height: 315, bytes: undefined, hash: draft.image });
   assert.equal(inbound[0]?.from, a.publicKey);
   assert.equal(b.extension.sql('SELECT owned FROM rocket_card_images WHERE hash=?').get(draft.image).owned, 0);
   assert.deepEqual(site.requests.map(row => row.path), ['/article', '/picture.jpg', '/article', '/picture.jpg']);
@@ -203,7 +204,7 @@ test('a valid media URL that would overfill the signed companion leaves the stil
 });
 
 test('signed cards catch up after restart and the persisted thumbnail comes from a peer', async t => {
-  const source = await sharp({ create: { width: 64, height: 48, channels: 3, background: '#3a6e42' } }).png().toBuffer();
+  const source = solidPng(64, 48, [58, 110, 66]);
   const site = await linkFixture(t, (req, res) => {
     if (req.url === '/img') return res.writeHead(200, { 'content-type': 'image/png' }).end(source);
     html(res, '<title>Archive</title><meta property=og:image content=/img>');
