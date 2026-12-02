@@ -1,0 +1,31 @@
+// Live: A posts a Giphy link; B (reader) gets the signed card with still + media, and plays it on click.
+// node e2e/live-gif.mjs <runDir> <shotDir>
+import { chromium } from 'playwright-core';
+import { join } from 'node:path';
+import { client } from '../../src/client.js';
+import { SHELL, DESKTOP } from './lib.mjs';
+const [run, shots] = process.argv.slice(2);
+const tool = (n, op, args = {}) => client(join(run, n), { kind: 'owner' })('POST', 'tools/' + op, args);
+const until = async (f, ms = 30000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 400)); } };
+const A = (await tool('a', 'profile')).profile;
+const url = 'https://giphy.com/gifs/fresh-prince-of-bel-air-homies-hand-shake-bp01bkt6TIRzy';
+const p = await tool('a', 'feed_post', { text: 'Homies ' + url });
+const onB = await until(async () => (await tool('b', 'feed_read', { scope: 'thread', key: A.key, id: p.post.id, limit: 3 })).posts.find((x) => x.id === p.post.id && x.card?.image && x.card?.media));
+console.log(onB ? 'ok  B has card with still + media ' + JSON.stringify({ title: onB.card.title, media: onB.card.media.type }) : 'BAD B has no full card');
+const ticket = (await client(join(run, 'b'), { kind: 'owner' })('POST', 'ticket', {})).url;
+const browser = await chromium.launch({ executablePath: SHELL });
+const pg = await (await browser.newContext({ ...DESKTOP, colorScheme: 'dark' })).newPage();
+const errs = []; pg.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+await pg.goto(ticket); await pg.waitForLoadState('networkidle').catch(() => {});
+await pg.evaluate((h) => { location.hash = h; }, '#/p/' + A.key + '/' + encodeURIComponent(p.post.id));
+await pg.waitForTimeout(2500);
+await pg.screenshot({ path: join(shots, 'live-gif-still.png') });
+const play = pg.getByRole('button', { name: /play/i }).first();
+console.log((await play.count()) ? 'ok  play button shown' : 'BAD no play button');
+await play.click().catch(() => {});
+await pg.waitForTimeout(4000);
+const playing = await pg.evaluate(() => { const v = document.querySelector('video'); return v ? { src: v.currentSrc.slice(0, 60), t: v.currentTime, ready: v.readyState } : null; });
+console.log(playing && playing.ready >= 2 ? 'ok  video plays ' + JSON.stringify(playing) : 'BAD video not playing ' + JSON.stringify(playing));
+await pg.screenshot({ path: join(shots, 'live-gif-playing.png') });
+console.log(errs.length ? 'BAD console errors ' + errs.join(' | ').slice(0, 300) : 'ok  no console errors');
+await browser.close();
