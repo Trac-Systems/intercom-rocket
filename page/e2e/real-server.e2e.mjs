@@ -29,7 +29,7 @@ before(async () => {
     status: () => ({ running: true, key: world.me.key, network: { peers: 23 } }),
     avatar: (h) => (world.avatars.get(h) ? { type: 'image/png', bytes: world.avatars.get(h) } : null),
     // Link-card pictures (RKUI3), for a src/server.js that serves /api/v1/cards/<hash> like banners.
-    card: async (h) => (world.cardImages.get(h) ? { type: 'image/png', bytes: world.cardImages.get(h) } : null),
+    cardImage: async (h) => (world.cardImages.get(h) ? { type: 'image/png', bytes: world.cardImages.get(h) } : null),
   });
   service.handlers = makeTools(world, (...areas) => service.emit('change', areas));
   dataDir = mkdtempSync(join(tmpdir(), 'rocket-page-'));
