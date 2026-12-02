@@ -299,3 +299,15 @@ test('a caller has a shared preview quota without exhausting another caller', as
   assert.ok(await preview.fetch(FIXTURE_ORIGIN, 'two'));
   assert.equal(fixture.requests.length, 7);
 });
+
+test('https preview requests offer ALPN http/1.1 like browsers (Giphy refuses TLS clients without it)', async () => {
+  const dials = [];
+  const preview = new LinkPreviews({
+    lookup: async () => [{ address: '93.184.216.34' }],
+    request: (protocol, options) => { dials.push({ protocol, options }); throw new Error('no network in tests'); },
+  });
+  assert.equal(await preview.fetch('https://giphy.example/gifs/x', 'caller'), null);
+  assert.equal(dials[0].protocol, 'https:');
+  assert.deepEqual(dials[0].options.ALPNProtocols, ['http/1.1']);
+  assert.equal(dials[0].options.servername, 'giphy.example');
+});

@@ -7,7 +7,7 @@ import { isLinkCard, isLinkCardMediaSize, LINK_CARD_LIMITS, linkCardUrl } from '
 import { cardThumbnail } from './card-thumbnail.js';
 import { ApiError } from './shared.js';
 
-export const HTML_LIMIT = 512 * 1024;
+export const HTML_LIMIT = 2 * 1024 * 1024; // YouTube watch pages put og:* tags ~860 KB in (1.5 MB pages).
 export const IMAGE_LIMIT = 2 * 1024 * 1024;
 const TIMEOUT = 5000;
 const REDIRECTS = 3;
@@ -100,9 +100,11 @@ async function resource(initial, { signal, checkDeadline, hops, lookup, request,
 
     // Dial the checked literal IP. Preserve the URL host for HTTP routing, SNI and TLS verification.
     const options = {
-      hostname: addresses[0].address, port: url.port || undefined, path: url.pathname + url.search,
-      agent: false, signal, maxHeaderSize: 16 * 1024,
-      ...(url.protocol === 'https:' && { servername: isIP(host) ? '' : host, rejectUnauthorized: true }),
+      // Every address passed the public check; dial IPv4 first because many hosts have no IPv6 route.
+      hostname: (addresses.find(({ address }) => isIP(address) === 4) ?? addresses[0]).address, port: url.port || undefined, path: url.pathname + url.search,
+      agent: false, signal, maxHeaderSize: 64 * 1024, // YouTube answers with ~20 KB of headers.
+      // Offer ALPN like browsers do: some CDNs (Giphy's Fastly) answer 403 to TLS clients that offer none.
+      ...(url.protocol === 'https:' && { servername: isIP(host) ? '' : host, rejectUnauthorized: true, ALPNProtocols: ['http/1.1'] }),
       headers: { Host: url.host, 'User-Agent': AGENT, Accept: [...types].join(', '), 'Accept-Encoding': 'identity' },
     };
     const response = await new Promise((resolve, reject) => {
