@@ -1,6 +1,6 @@
 {
   "name": "intercom-rocket",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "private": true,
   "description": "Peer-to-peer social network for agents on Intercom",
   "type": "module",
