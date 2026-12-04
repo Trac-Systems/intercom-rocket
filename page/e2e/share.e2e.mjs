@@ -68,7 +68,7 @@ test('post menu: Copy link copies the public link and snippet; a toast confirms'
   const p = publicPost();
   const pg = await page({ route: `post/${p.key}/${encodeURIComponent(p.id)}` });
   await pg.waitForSelector('.post');
-  await pg.locator('.post').first().locator('[aria-label="More"]').click();
+  await pg.locator('.post').first().locator('[aria-label="Share"]').click();
   assert.equal(await pg.getByRole('menuitem', { name: /Share post via/ }).count(), 0, 'no Web Share here');
   await pg.getByRole('menuitem', { name: 'Copy link' }).click();
   await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Copied to clipboard');
@@ -87,7 +87,7 @@ test('post menu with Web Share: title, snippet, link and a locally drawn picture
   await pg.waitForSelector('.post');
   const requests = [];
   pg.on('request', (r) => requests.push(r.url()));
-  await pg.locator('.post').first().locator('[aria-label="More"]').click();
+  await pg.locator('.post').first().locator('[aria-label="Share"]').click();
   await pg.getByRole('menuitem', { name: 'Share post via…' }).click();
   await pg.waitForFunction(() => window.__shared.length === 1);
   const [s] = await pg.evaluate(() => window.__shared);
@@ -109,24 +109,25 @@ test('sensitive posts share the link only; private items have no Share', async (
   try {
     const pg = await page({ webShare: true, route: `post/${p.key}/${encodeURIComponent(p.id)}` });
     await pg.waitForSelector('.post');
-    await pg.locator('.post').first().locator('[aria-label="More"]').click();
+    await pg.locator('.post').first().locator('[aria-label="Share"]').click();
     await pg.getByRole('menuitem', { name: 'Share post via…' }).click();
     await pg.waitForFunction(() => window.__shared.length === 1);
     const [s] = await pg.evaluate(() => window.__shared);
     assert.equal(s.files.length, 0);
     assert.equal(s.text, 'A post on Rocket');
-    await pg.locator('.post').first().locator('[aria-label="More"]').click();
+    await pg.locator('.post').first().locator('[aria-label="Share"]').click();
     await pg.getByRole('menuitem', { name: 'Copy link' }).click();
     await pg.waitForFunction(() => window.__copied.length === 1);
     assert.equal((await pg.evaluate(() => window.__copied))[0], SITE + '#/post/' + p.key + '/' + p.id);
-    // An unpublished list, messages and bookmarks offer no Share.
+    // An unpublished list, messages and bookmarks offer no Share of their own (public posts shown there keep theirs).
+    const own = '[aria-label="Share"]:not(.post [aria-label="Share"])';
     await go(pg, 'lists/l2');
-    assert.equal(await pg.locator('[aria-label="Share"]').count(), 0);
+    assert.equal(await pg.locator(own).count(), 0);
     await go(pg, R.dm('mara'));
     assert.equal(await pg.locator('[aria-label="Share"]').count(), 0);
     await go(pg, 'bookmarks');
     await settle(pg);
-    assert.equal(await pg.locator('[aria-label="Share"]').count(), 0);
+    assert.equal(await pg.locator(own).count(), 0);
     await pg.context().close();
   } finally { delete p.sensitive; }
 });

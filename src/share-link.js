@@ -131,15 +131,15 @@ export function shareInfo(kind, item, max = 140) {
     const name = snippet(item.untrustedName, 50), h = handleOf(item.handle);
     const head = name && h ? name + ' (' + h + ')' : name || h;
     const bio = snippet(item.untrustedBio, max);
-    text = [head, bio].filter(Boolean).join(': ');
+    text = cut([head, bio].filter(Boolean).join(': '), max);
   } else if (kind === 'community') {
     ref = { kind, id: item.id };
-    text = [snippet(item.untrustedName, 80), snippet(item.untrustedDescription, max)].filter(Boolean).join(': ');
+    text = cut([snippet(item.untrustedName, 80), snippet(item.untrustedDescription, max)].filter(Boolean).join(': '), max);
   } else if (kind === 'list') {
     if (!item.published) return null;
     ref = { kind, key: item.key, id: item.id };
     const h = handleOf(item.handle);
-    text = [snippet(item.untrustedName, 80), h && 'a list by ' + h].filter(Boolean).join(', ');
+    text = cut([snippet(item.untrustedName, 80), h && 'a list by ' + h].filter(Boolean).join(', '), max);
   } else return null;
   const url = shareUrl(ref);
   if (!url) return null;

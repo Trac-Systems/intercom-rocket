@@ -144,3 +144,17 @@ test('pending route: public routes only, kept 10 minutes, taken once', () => {
   assert.equal(takeRoute(undefined), null);
   assert.ok(noRoute('') && noRoute('#') && noRoute('#/') && !noRoute('#/p/' + K));
 });
+
+test('shareInfo: the whole text of profiles, communities and lists stays within the cap', () => {
+  const long = 'word '.repeat(80);
+  const key = 'a'.repeat(64);
+  for (const [kind, item] of [
+    ['profile', { key, handle: 'someone', untrustedName: long, untrustedBio: long }],
+    ['community', { id: key, untrustedName: long, untrustedDescription: long }],
+    ['list', { id: 'l1', key, published: true, handle: 'someone', untrustedName: long }],
+  ]) {
+    const info = shareInfo(kind, item);
+    assert.ok(Array.from(info.text).length <= 140, kind + ': ' + info.text.length);
+    assert.ok(!/\n/.test(info.line));
+  }
+});

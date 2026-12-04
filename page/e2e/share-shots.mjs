@@ -62,7 +62,7 @@ for (const [dev, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
   ctx = await ctxOf(device, webShare);
   pg = await signedIn(ctx, `post/${post.key}/${encodeURIComponent(post.id)}`);
   await pg.waitForSelector('.post');
-  await pg.locator('.post').first().locator('[aria-label="More"]').click();
+  await pg.locator('.post').first().locator('[aria-label="Share"]').click();
   await pg.waitForTimeout(150);
   await shot(pg, `share-menu-post-${dev}`);
   await pg.getByRole('menuitem', { name: 'Copy link' }).click();
@@ -71,7 +71,7 @@ for (const [dev, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
   await shot(pg, `copied-toast-${dev}`);
   if (webShare) {
     await pg.waitForTimeout(3500);
-    await pg.locator('.post').first().locator('[aria-label="More"]').click();
+    await pg.locator('.post').first().locator('[aria-label="Share"]').click();
     await pg.getByRole('menuitem', { name: 'Share post via…' }).click();
     await pg.waitForFunction(() => window.__shared.length === 1);
     const [s] = await pg.evaluate(() => window.__shared);

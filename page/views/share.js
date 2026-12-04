@@ -58,11 +58,11 @@ export function shareItems(kind, item, close, extra = {}, avatarSrc = null) {
   return out;
 }
 
-/** The Share icon button with its menu (profile, community and list headers). */
-export function ShareButton({ kind, item, extra, cls = 'iconbtn bordered' }) {
+/** The Share icon button with its menu (post action row; profile, community and list headers). */
+export function ShareButton({ kind, item, extra, cls = 'iconbtn bordered', avatarSrc = null }) {
   if (!shareInfo(kind, { ...item, ...extra })) return null;
   return html`<${Pop} label="Share" tip="Share" cls=${cls} btn=${html`<${Icon} n="share"/>`}>
-    ${(close) => html`<div class="menu" role="menu">${shareItems(kind, item, close, extra).map(([label, icon, fn]) =>
+    ${(close) => html`<div class="menu" role="menu">${shareItems(kind, item, close, extra, avatarSrc).map(([label, icon, fn]) =>
       html`<button role="menuitem" onClick=${fn}><${Icon} n=${icon}/>${label}</button>`)}</div>`}
   <//>`;
 }
