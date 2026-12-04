@@ -679,3 +679,21 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
   .lc-src::before { content: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Agent posting plan (Settings → Agents and apps) and the activity-page nudge. */
+.posting .pfield { padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
+.posting .plabel { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.posting .plabel .i { width: 14px; height: 14px; color: var(--muted); }
+.posting .pfield form.row { padding-top: 8px; }
+.posting .pfield .chips + .chips { padding-top: 8px; }
+.posting .chipbtn .i { width: 14px; height: 14px; }
+.posting .pgrid { display: flex; gap: 12px; flex-wrap: wrap; padding: 10px 0 4px; }
+.posting .pgrid .cap input { width: 150px; }
+.posting .pgrid .cap.wide { flex: 2 1 260px; } .posting .pgrid .cap.mid { flex: 1 1 180px; }
+.posting .pgrid .cap.wide input, .posting .pgrid .cap.mid input { width: 100%; }
+.posting .days { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 0; }
+.posting .queued { margin: 4px 0 8px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: var(--r); }
+.posting > .row.end { padding-top: 12px; }
+.linkbtn { border: 0; background: none; padding: 0; font: inherit; color: var(--accent, var(--ink)); text-decoration: underline; cursor: pointer; }
+.nudge p.muted { padding: 0 0 10px; }
+.pad-t { padding-top: 10px; }

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -18,10 +19,13 @@ import { LinkPreviews } from './link-preview.js';
 import { Moderation } from './moderation.js';
 import { COMMUNITY, PUBLIC, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
+import { Posting } from './posting.js';
 import { Ranking } from './ranking.js';
 import { ApiError, DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, refKey, requireThat } from './shared.js';
 
 const MAX_HISTORY = 30 * DAY;
+const MINUTE = 60_000;
+const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const OWNER = { kind: 'owner', id: 'owner' };
 const when = row => Date.parse(row.at);
 const compare = (a, b) => when(b) - when(a) || b.id.localeCompare(a.id) || b.key.localeCompare(a.key);
@@ -57,7 +61,7 @@ class RocketService extends EventEmitter {
       const base = status();
       return { running: true, key: this.me, mode: base.mode, network: {
         peers: base.peers, channels: base.channels, relay: transport.relayStats?.() ?? null },
-        filtering: this.filters.status(),
+        filtering: this.filters.status(), posting: this.posting.status(),
         ...(base.elsewhere && { elsewhere: base.elsewhere }) };
     };
     const blocked = key => this.blocked(key);
@@ -129,6 +133,15 @@ class RocketService extends EventEmitter {
     this.ranking = new Ranking({ sql: this.sql, social, me: this.me, now: this.now, moderation: this.moderation,
       post: ref => this.getPost(ref), filtered: (value, rules) => this.filtered(value, rules),
       visibilityRules: caller => this.visibilityRules(caller) });
+    this.posting = new Posting({ sql: this.sql, transaction: store.transaction, now: this.now, seed: this.me, version: VERSION, log,
+      changed: this.changed, rules: () => this.#currentRules(), post: ref => this.getPost(ref),
+      setRule: patch => this.ownerSettings({ set: { agents: { default: patch } } }, OWNER),
+      ownPosts: limit => this.social.timeline({ scope: 'profile', key: this.me, limit, includeReplies: false })
+        .map(row => gatorPost(row, this.me)),
+      publish: async (args, caller) => {
+        this.permit(caller, 'posting');
+        return this.publish(args, caller);
+      } });
     this.baseTools = new Map(tools.map(tool => [tool.name, tool.call.bind(tool)]));
     this.onActivity = activity => this.activity(activity);
     this.onBanner = () => this.changed('profiles', 'directory');
@@ -166,10 +179,12 @@ class RocketService extends EventEmitter {
     this.direct.start();
     this.maintain().catch(this.log);
     this.timer = setInterval(() => { this.maintain().catch(this.log); }, HOUR).unref();
+    this.postingTimer = setInterval(() => { this.posting.tick().catch(this.log); }, MINUTE).unref();
   }
 
   async close() {
     clearInterval(this.timer);
+    clearInterval(this.postingTimer);
     this.linkPreviews.close();
     this.social.off('activity', this.onActivity);
     this.social.off('banner-reference', this.onBanner);
@@ -674,6 +689,21 @@ class RocketService extends EventEmitter {
     return result;
   }
 
+  /** An agent's new post: never a repeat, and with a posting plan it waits for the next slot unless `now` is set. */
+  feedPost({ now, ...args }, caller) {
+    if (caller.kind !== 'owner' && !args.poll && !args.community) {
+      this.posting.checkRepeat(args.text);
+      if (!now && this.posting.scheduled()) return this.posting.enqueue(args);
+    }
+    return this.publish(args, caller);
+  }
+
+  postingPlan(args, caller) {
+    if (Object.keys(args).length) this.posting.update(args, caller);
+    const followers = this.sql('SELECT count(*) AS n FROM rocket_follow_edges WHERE target=? AND following=1').get(this.me).n;
+    return this.posting.read(followers);
+  }
+
   async publishLinkCard(url, post, community, caller) {
     const href = linkCardUrl(url)?.href;
     if (!href) return;
@@ -739,7 +769,8 @@ class RocketService extends EventEmitter {
     return {
       feed_read: (args, caller) => this.feed(this.callerId(caller), args),
       link_preview: ({ url }, caller) => this.linkPreview(url, caller),
-      feed_post: (args, caller) => this.publish(args, caller),
+      feed_post: (args, caller) => this.feedPost(args, caller),
+      posting: (args, caller) => this.postingPlan(args, caller),
       reply: ({ key, id, text, reason, card }, caller) => this.publish({ parent: { key, id }, text, reason, card }, caller),
       like: (args, caller) => this.react('like', args, caller),
       repost: (args, caller) => this.react('repost', args, caller),

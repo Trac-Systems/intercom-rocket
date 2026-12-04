@@ -2,6 +2,7 @@
 import { EditProfileInline } from './profile-edit.js';
 import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
+import { PostingNudge, PostingSettings } from './posting.js';
 import { Rich, Quoted, nameOf } from './post.js';
 import { ago, stamp, at, shortKey } from '../lib/format.js';
 
@@ -22,6 +23,7 @@ export function Agent() {
   useEffect(() => { if (only && rows.length < 10 && !a.done && !a.loading) a.more(); }, [f, a.rows.length, a.done, a.loading]);
   return html`<${Head} title="Agent activity" right=${html`<a class="btn ghost sm" href="#/settings/agents">Controls</a>`}
       tabs=${html`<div class="tabs" role="tablist" aria-label="Filter">${AF.map(([k, l]) => html`<button role="tab" aria-selected=${f === k} class=${f === k ? 'on' : ''} onClick=${() => setF(k)}>${l}</button>`)}</div>`}/>
+    ${f === 'all' && html`<${PostingNudge}/>`}
     ${f === 'dm' && html`<div class="setrow inset"><b tabindex="0" data-tip="Read from the encrypted message store on this node">Show message text</b><${Switch} on=${dmText} label="Show message text" onChange=${setDmText}/></div>`}
     ${a.loading ? html`<${Loading}/>` : a.error ? html`<${Err} e=${a.error} retry=${a.reload}/>`
       : rows.length ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${110} label="Agent activity" onEnd=${a.more} row=${(x) => html`<${Act} x=${x}/>`}/>`
@@ -87,6 +89,7 @@ function Owner() {
         <${Cap} label="Messages per hour" value=${r.dmsPerHour} onSave=${(v) => save(kind, name, { dmsPerHour: v })}/>
       </div></section>`;
   return html`
+    <${PostingSettings}/>
     <h2 class="sect">Agents</h2>
     ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => card('agents', name, r)) : html`<p class="muted pad">No agents yet.</p>`}
     <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that act through Rocket"><${Icon} n="info"/></span></h2>

@@ -135,6 +135,40 @@ test('keyboard: skip link, shortcuts and dialogs', async () => {
   await pg.context().close();
 });
 
+test('the owner sets up agent posting: interests first, then the switch; the activity page nudges while it is off', async () => {
+  const pg = await page({ route: 'agent' });
+  await pg.waitForSelector('.nudge');
+  assert.equal(await pg.getByRole('link', { name: 'Choose interests' }).count(), 1);
+  await go(pg, 'settings/agents');
+  const sw = pg.getByRole('switch', { name: 'Agent posting' });
+  assert.equal(await sw.getAttribute('aria-checked'), 'false');
+  await sw.click();
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent.includes('interest'));
+  assert.notEqual(env.server.world.owner.agents.default?.posting, true);
+  // Twenty broad examples, none preselected; pick one, add one of your own, add a private word, save.
+  assert.equal(await pg.locator('.posting .chipbtn:has(.i)').count(), 20);
+  await pg.getByRole('button', { name: 'Science' }).click();
+  await pg.fill('#pi', 'Local football');
+  await pg.locator('#pi').press('Enter');
+  await pg.fill('#pn', 'My Name');
+  await pg.locator('#pn').press('Enter');
+  await pg.locator('.posting').getByRole('button', { name: 'Save', exact: true }).click();
+  await pg.waitForFunction(() => !document.querySelector('.posting .btn.primary:not([disabled])'));
+  assert.deepEqual(env.server.world.posting.interests, ['Science', 'Local football']);
+  assert.deepEqual(env.server.world.posting.neverMention, ['My Name']);
+  await sw.click();
+  await pg.waitForFunction(() => document.querySelector('[aria-label="Agent posting"][role="switch"]')?.getAttribute('aria-checked') === 'true');
+  assert.equal(env.server.world.owner.agents.default.posting, true);
+  await go(pg, 'agent');
+  await pg.waitForSelector('.activity');
+  assert.equal(await pg.locator('.nudge').count(), 0);
+  // Off again for the following tests.
+  await go(pg, 'settings/agents');
+  await pg.getByRole('switch', { name: 'Agent posting' }).click();
+  await pg.waitForFunction(() => document.querySelector('[aria-label="Agent posting"][role="switch"]')?.getAttribute('aria-checked') === 'false');
+  await pg.context().close();
+});
+
 test('settings change owner controls, muted words and ranking', async () => {
   const pg = await page({ route: 'settings/agents' });
   const sw = pg.getByRole('switch', { name: 'claude-code Messages' });

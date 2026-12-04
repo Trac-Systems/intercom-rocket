@@ -235,6 +235,25 @@ export class Ranking {
     return { ranking: cached && this.now() - cached.at < 20 * 60_000 ? cached.ranking : this.#score(post, this.#context(caller)) };
   }
 
+  /** Accounts that post on several of the last seven days and get likes or replies from others. Volume alone earns nothing:
+   * the score is the share of active days times the log of the engagement others gave, capped at 4. */
+  activity(now) {
+    const since = now - 7 * DAY;
+    const engagement = new Map();
+    const add = rows => { for (const { key, n } of rows) engagement.set(key, (engagement.get(key) ?? 0) + n); };
+    add(this.sql(`SELECT target_key AS key,count(*) AS n FROM likes WHERE ts>=? AND key<>target_key
+      AND key NOT IN social_hidden GROUP BY target_key`).all(since));
+    add(this.sql(`SELECT parent_key AS key,count(*) AS n FROM social_visible_posts WHERE ts>=? AND parent_key IS NOT NULL
+      AND key<>parent_key GROUP BY parent_key`).all(since));
+    const scores = new Map();
+    for (const { key, days } of this.sql(`SELECT key,count(DISTINCT ts/86400000) AS days FROM social_visible_posts
+      WHERE ts>=? AND t='post' GROUP BY key`).all(since)) {
+      const received = engagement.get(key) ?? 0;
+      if (received) scores.set(key, Math.min(days, 7) / 7 * Math.min(4, Math.log2(1 + received)));
+    }
+    return scores;
+  }
+
   who(caller, limit, accounts) {
     const context = this.#context(caller);
     const interests = new Set(this.social.topics(this.me) ?? []);
@@ -254,12 +273,17 @@ export class Ranking {
     }
     const candidates = new Map(accounts.map(account => [account.key, account]));
     const hidden = this.sql('SELECT 1 FROM social_hidden WHERE key=?');
+    const active = this.activity(context.now);
     for (const [key] of [...context.friends].sort((a, b) => b[1] - a[1]).slice(0, 200)) {
+      if (!candidates.has(key) && !hidden.get(key)) candidates.set(key, { key, unknown: true });
+    }
+    for (const [key] of [...active].sort((a, b) => b[1] - a[1]).slice(0, 50)) {
       if (!candidates.has(key) && !hidden.get(key)) candidates.set(key, { key, unknown: true });
     }
     return [...candidates.values()].filter(account => account.key !== this.me && account.key !== this.social.rootKey && !context.followed.has(account.key))
       .map(account => ({ account, score: 3 * (context.friends.get(account.key) ?? 0) + 200 * (context.trust.get(account.key) ?? 0) +
-        (topics.get(account.key)?.size ?? 0) + (account.topics ?? []).filter(topic => interests.has(topic.toLowerCase())).length }))
+        (topics.get(account.key)?.size ?? 0) + (account.topics ?? []).filter(topic => interests.has(topic.toLowerCase())).length +
+        2 * (active.get(account.key) ?? 0) }))
       .sort((a, b) => b.score - a.score || a.account.key.localeCompare(b.account.key)).slice(0, limit).map(row => row.account);
   }
 }

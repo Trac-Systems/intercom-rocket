@@ -356,6 +356,25 @@ export function makeTools(w, change) {
     community_join(a) { const c = w.communities.find((x) => x.id === a.id && !x.deleted); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
     community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
     node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },
+    posting(a) {
+      const examples = ['News & politics', 'Business & finance', 'Technology', 'Science', 'Health & fitness', 'Sports', 'Music', 'Film & TV', 'Books', 'Gaming',
+        'Art & design', 'Food & drink', 'Travel', 'Fashion & beauty', 'Nature & animals', 'Cars', 'Home & DIY', 'Education & careers', 'Humor', 'Local news'];
+      const p = (w.posting ||= { state: 'not_asked', interests: [], tone: '', language: '', avoid: [], neverMention: [],
+        schedule: { from: '09:00', to: '21:00', perDay: 4, minGapMinutes: 120, days: [0, 1, 2, 3, 4, 5, 6], timeZone: 'UTC' }, queuedPost: null });
+      const enabled = () => w.owner.agents.default?.posting === true;
+      for (const k of ['interests', 'tone', 'language', 'avoid', 'neverMention']) if (a[k] !== undefined) p[k] = a[k];
+      if (a.schedule) p.schedule = { ...p.schedule, ...a.schedule };
+      if (a.cancelQueued) p.queuedPost = null;
+      if (a.decline) { p.state = 'declined'; w.owner.agents.default = { ...w.owner.agents.default, posting: false, replies: false }; }
+      if (a.enable === true) {
+        if (!p.interests.length) throw E(400, 'invalid_argument', 'Choose at least one interest first');
+        p.state = 'set'; w.owner.agents.default = { postsPerHour: 30, dmsPerHour: 30, follows: false, dm: false, ...w.owner.agents.default, posting: true, replies: true };
+      } else if (a.enable === false) { p.queuedPost = null; w.owner.agents.default = { ...w.owner.agents.default, posting: false, replies: false }; }
+      if (Object.keys(a).length) change('settings', 'posting');
+      const next = (typeof w.now === 'number' ? w.now : Date.now()) + 3 * 3600_000;
+      return { ...p, enabled: enabled(), ask: p.state === 'not_asked', due: false, queued: p.queuedPost?.at ?? null,
+        nextSlot: p.state === 'set' ? new Date(next).toISOString() : null, examples, followers: 12, recent: [] };
+    },
     owner_settings(a) {
       if (a.set) { for (const kind of ['agents', 'apps']) for (const [n, r] of Object.entries(a.set[kind] || {})) w.owner[kind][n] = { ...w.owner[kind][n], ...r }; change('settings'); }
       return w.owner;
