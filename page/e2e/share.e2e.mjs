@@ -285,3 +285,33 @@ test('site: og image is a 1200x630 PNG', async () => {
   assert.equal(b.readUInt32BE(20), 630);
 });
 
+
+// AgentHub shows Rocket in a sandboxed iframe from another origin without the clipboard-write permission, so the
+// Clipboard API is refused there (owner 12-05: "copy link doesn't work, my clipboard is empty"). Real clipboard, no mocks.
+test('inside an AgentHub-like iframe Copy link and Copy public key still reach the real clipboard', async () => {
+  const host = createServer((req, res) => res.end(`<!doctype html><iframe id=f style="width:1200px;height:850px"
+    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
+    src="${env.base}#ticket=${env.server.newTicket()}"></iframe>`));
+  await new Promise((ok) => host.listen(7486, '127.0.0.1', ok));
+  const ctx = await env.browser.newContext({ ...DESKTOP });
+  try {
+    await ctx.grantPermissions(['clipboard-read'], { origin: 'http://127.0.0.1:7486' });
+    const pg = await ctx.newPage();
+    await pg.goto('http://127.0.0.1:7486/');
+    const frame = await (await pg.waitForSelector('#f')).contentFrame();
+    await frame.waitForSelector('.app');
+    const read = () => pg.evaluate(() => navigator.clipboard.readText());
+    const p = publicPost();
+    await frame.evaluate((r) => { location.hash = '#/' + r; }, `post/${p.key}/${encodeURIComponent(p.id)}`);
+    await frame.waitForSelector('.post');
+    await frame.locator('.post').first().locator('[aria-label="Share"]').click();
+    await frame.getByRole('menuitem', { name: 'Copy link' }).click();
+    await frame.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Copied to clipboard');
+    assert.ok((await read()).endsWith(SITE + '#/post/' + p.key + '/' + p.id));
+    const prof = W().accounts.find((a) => a.handle === 'mara');
+    await frame.evaluate((r) => { location.hash = '#/' + r; }, 'p/' + prof.key);
+    await frame.locator('.keychip').first().click();
+    await frame.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Public key copied');
+    assert.equal(await read(), prof.key);
+  } finally { await ctx.close(); await new Promise((r) => host.close(r)); }
+});

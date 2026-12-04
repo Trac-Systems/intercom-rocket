@@ -1,12 +1,12 @@
 // Timelines, thread, profile, bookmarks.
-import { html, useApp, useState, useEffect, useRef, useMemo, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useRef, useMemo, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop, toast } from '../lib/ui.js';
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
 import { EditProfileModal } from './profile-edit.js';
 import { FollowButton, FollowsYou, Counts } from './accounts.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 import { profileOf } from '../lib/accounts.js';
-import { ShareButton } from './share.js';
+import { ShareButton, copyText } from './share.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
@@ -170,7 +170,7 @@ export function Profile({ id }) {
       </div>
       <div class="prof-id">
         <h2>${nameOf(p)} ${p.verified && html`<${Verified}/>`}</h2>
-        <div class="muted">${p.handle ? '@' + p.handle : ''}${p.followsYou && !mine && html`<${FollowsYou}/>`} <button class="keychip mono" data-tip="Copy public key" onClick=${() => navigator.clipboard?.writeText(p.key)}>${shortKey(p.key)}</button>
+        <div class="muted">${p.handle ? '@' + p.handle : ''}${p.followsYou && !mine && html`<${FollowsYou}/>`} <button class="keychip mono" data-tip="Copy public key" onClick=${() => copyText(p.key).then((ok) => toast(ok ? 'Public key copied' : 'Could not copy the key'))}>${shortKey(p.key)}</button>
           ${blocked && html`<span class="badge bad">Blocked</span>`}${muted && html`<span class="badge">Muted</span>`}</div>
       </div>
       ${p.untrustedBio && html`<p class="bio"><${Rich} text=${p.untrustedBio}/></p>`}
