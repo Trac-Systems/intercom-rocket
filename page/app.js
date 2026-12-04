@@ -10,6 +10,7 @@ import { HoverCard, Follows } from './views/accounts.js';
 import { ComposeModal } from './views/post.js';
 import { at } from './lib/format.js';
 import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
+import { rememberRoute, takeRoute, noRoute, PENDING_MS } from './lib/pending.js';
 
 const api = createApi();
 setApi(api);
@@ -188,10 +189,14 @@ function App({ me0 }) {
   <//>`;
 }
 
-function SignedOut({ why }) {
+const NOUN = { post: 'this post', profile: 'this profile', community: 'this community', list: 'this list' };
+
+function SignedOut({ why, kept }) {
   return html`<div class="gate"><${Logo} size=${48}/><h1>Rocket</h1>
     <p class="muted">${why === 'unreachable' ? 'Your Rocket node is not running.' : 'This browser is not signed in.'}</p>
-    <p class="muted sm">Open Rocket from AgentHub, or run <code>rocket open</code>.</p>
+    ${kept ? html`<p class="gate-link" role="status"><${Icon} n="link"/><span>Open Rocket from AgentHub to see ${NOUN[kept.kind]}. Rocket opens it for you
+      when you sign in within ${PENDING_MS / 60_000} minutes.</span></p>`
+      : html`<p class="muted sm">Open Rocket from AgentHub, or run <code>rocket open</code>.</p>`}
     <button class="btn ghost" onClick=${() => location.reload()}>Try again</button></div>`;
 }
 
@@ -209,10 +214,16 @@ async function boot() {
   try {
     await api.status();
     const d = await api.tool('profile', {});
+    // A deep link that came in before this browser had a session (public routes only, 10 minutes) opens now,
+    // unless this visit asked for a route of its own.
+    const kept = takeRoute(readStore());
+    if (kept && noRoute(location.hash)) history.replaceState(null, '', location.pathname + location.search + '#/' + kept);
     render(html`<${App} me0=${{ key: d.profile.key, profile: d.profile, you: d.you }}/>`, root);
   } catch (e) {
     if (!(e instanceof ApiError)) console.error(e);
-    render(html`<${SignedOut} why=${e?.status === 401 ? 'signin' : 'unreachable'}/>`, root);
+    // Keep a public item route (post, profile, community, published list) to open after sign-in; never a private one.
+    const kept = rememberRoute(readStore(), location.hash);
+    render(html`<${SignedOut} why=${e?.status === 401 ? 'signin' : 'unreachable'} kept=${kept}/>`, root);
   }
 }
 

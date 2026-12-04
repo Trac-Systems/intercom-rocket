@@ -3,6 +3,7 @@ import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidat
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
 import { firstUrl } from '../lib/accounts.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
+import { ShareButton } from './share.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -120,7 +121,7 @@ function Why({ post }) {
 
 /* ---------- actions ---------- */
 function More({ post }) {
-  const { api, me, compose, mod } = useApp();
+  const { api, me, compose, mod, profiles } = useApp();
   const [ask, setAsk] = useState(null);
   // The server's `reported` arrives with the next refetch; show the change now.
   const [rep, setRep] = useState(null);
@@ -143,7 +144,6 @@ function More({ post }) {
         : ['Report', 'flag', run(() => setAsk('report')), true]);
     }
     if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
-    list.push(['Copy link', 'copy', run(() => { navigator.clipboard?.writeText(location.origin + location.pathname + postHref(post)).then(() => toast('Copied'), () => {}); })]);
     return list;
   };
   return html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`} cls="act">
@@ -290,7 +290,7 @@ function NoteCompose({ post, note, onClose, onSaved }) {
 }
 
 function Actions({ post, local, setLocal }) {
-  const { api, compose, closed } = useApp();
+  const { api, compose, closed, profiles } = useApp();
   const shut = inClosed(closed, post);
   const ref = { key: post.key, id: post.id };
   // Optimistic: show the change now; on failure drop the override so the server value shows again.
@@ -307,6 +307,8 @@ function Actions({ post, local, setLocal }) {
     act(() => api.tool('bookmark', bookmarked ? { ...ref, remove: true } : ref), bookmarked ? 'Removed from bookmarks' : 'Bookmarked').then((r) => { if (r === undefined) undo('bookmarked'); });
   };
   const likes = local.likes ?? post.likes ?? 0, reposts = local.reposts ?? post.reposts ?? 0;
+  // Like X, Share sits in the row: public and community posts only (lib/share-link.js); the share picture uses the
+  // author's avatar if it is already on screen.
   return html`<div class="acts" onClick=${(e) => e.stopPropagation()}>
     <button class=${'act' + (shut ? ' off' : '')} aria-label=${`Reply, ${post.replies || 0}`} aria-disabled=${shut ? 'true' : null} data-tip=${shut ? 'Replies are off: community closed' : 'Reply'}
       onClick=${() => (shut ? toast('Replies are off because this community is closed') : compose({ mode: 'reply', post }))}><${Icon} n="reply"/><span class="num">${count(post.replies)}</span></button>
@@ -318,6 +320,7 @@ function Actions({ post, local, setLocal }) {
     <//>
     <button class=${'act lk' + (liked ? ' on' : '')} aria-pressed=${liked} aria-label=${`Like, ${likes}`} data-tip=${liked ? 'Unlike' : 'Like'} onClick=${like}><${Icon} n="like"/><span class="num">${count(likes)}</span></button>
     <button class=${'act bm' + (bookmarked ? ' on' : '')} aria-pressed=${bookmarked} aria-label="Bookmark" data-tip=${bookmarked ? 'Remove bookmark' : 'Bookmark'} onClick=${bm}><${Icon} n="bookmark"/></button>
+    <${ShareButton} kind="post" item=${post} cls="act sh" avatarSrc=${api.avatarUrl(profiles?.get(post.key)?.avatar)}/>
     ${post.ranking ? html`<${Why} post=${post}/>` : html`<span></span>`}
     <${More} post=${post}/>
   </div>`;

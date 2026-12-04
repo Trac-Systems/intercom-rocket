@@ -4,6 +4,7 @@ import { Head, Feed } from './feeds.js';
 import { Composer, ClosedBar } from './post.js';
 import { Account } from './people.js';
 import { at, shortKey } from '../lib/format.js';
+import { ShareButton } from './share.js';
 
 /* ---------- lists ---------- */
 export function Lists({ parts, query }) {
@@ -83,7 +84,8 @@ function ListView({ id, by }) {
   if (l.loading) return html`<${Head} title="List" back/><${Loading}/>`;
   if (!x) return html`<${Head} title="List" back/><${Empty} title="List not found"/>`;
   return html`<${Head} title=${x.untrustedName} sub=${sub} back
-      right=${theirs ? (mute && html`<${MuteListButton} l=${x}/>`) : html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}
+      right=${html`<div class="row gap-s"><${ShareButton} kind="list" item=${x} extra=${{ handle: theirs ? by_?.handle : me?.profile?.handle }} cls="iconbtn"/>
+        ${theirs ? (mute && html`<${MuteListButton} l=${x}/>`) : html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}</div>`}
       tabs=${!mute && html`<div class="tabs" role="tablist" aria-label="List">${[['posts', 'Posts'], ['members', 'Accounts']].map(([k, lb]) =>
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${lb}</button>`)}</div>`}/>
     ${shown === 'posts' ? html`<${Feed} args=${theirs ? { scope: 'list', id, key: by } : { scope: 'list', id }} empty=${{ title: 'No posts from this list yet' }}/>`
@@ -167,7 +169,8 @@ function CommunityView({ id }) {
   // Post menus offer "Hide from community" while a community I moderate is open.
   useEffect(() => { setMod(isMod ? id : null); return () => setMod(null); }, [isMod, id]);
   return html`<${Head} title=${x ? html`${x.untrustedName}${x.closed && html`<${ClosedBadge}/>`}` : 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
-      right=${x && html`<div class="row">
+      right=${x && html`<div class="row gap-s">
+        <${ShareButton} kind="community" item=${x} cls="iconbtn"/>
         ${x.key === me?.key && html`<button class="btn sm ghost" onClick=${() => setEditing(true)}>Edit</button>`}
         <button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button></div>`}/>
     ${editing && x && html`<${CommunityCreate} community=${x} onClose=${() => setEditing(false)}/>`}
