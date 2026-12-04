@@ -3,6 +3,7 @@ import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidat
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
 import { firstUrl } from '../lib/accounts.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
+import { shareItems } from './share.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -120,7 +121,7 @@ function Why({ post }) {
 
 /* ---------- actions ---------- */
 function More({ post }) {
-  const { api, me, compose, mod } = useApp();
+  const { api, me, compose, mod, profiles } = useApp();
   const [ask, setAsk] = useState(null);
   // The server's `reported` arrives with the next refetch; show the change now.
   const [rep, setRep] = useState(null);
@@ -143,7 +144,8 @@ function More({ post }) {
         : ['Report', 'flag', run(() => setAsk('report')), true]);
     }
     if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
-    list.push(['Copy link', 'copy', run(() => { navigator.clipboard?.writeText(location.origin + location.pathname + postHref(post)).then(() => toast('Copied'), () => {}); })]);
+    // Public and community posts only (lib/share-link.js); the share picture uses the author's avatar if it is on screen.
+    list.push(...shareItems('post', post, close, {}, api.avatarUrl(profiles?.get(post.key)?.avatar)));
     return list;
   };
   return html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`} cls="act">

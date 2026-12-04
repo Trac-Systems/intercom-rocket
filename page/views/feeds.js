@@ -6,6 +6,7 @@ import { EditProfileModal } from './profile-edit.js';
 import { FollowButton, FollowsYou, Counts } from './accounts.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 import { profileOf } from '../lib/accounts.js';
+import { ShareButton } from './share.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
@@ -155,6 +156,7 @@ export function Profile({ id }) {
       <div class="prof-top">
         <${Avatar} p=${p} size=${88}/>
         <div class="row gap">
+          <${ShareButton} kind="profile" item=${p}/>
           ${mine ? html`<button class="btn ghost" onClick=${() => setAsk('edit')}>Edit profile</button>` : html`
             <a class="iconbtn bordered" href=${'#/messages/new/' + p.key} aria-label="Message" data-tip="Message"><${Icon} n="mail"/></a>
             <${Pop} label="More" cls="iconbtn bordered" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
