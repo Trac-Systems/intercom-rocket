@@ -33,6 +33,17 @@ npm run shots [dir]              # desktop + phone, dark + light, every surface
 `ROCKET_HEADLESS_SHELL` overrides the chrome-headless-shell path. The fixture server (`dev/`) mirrors the API
 shapes with realistic data and serves `/dev/hub`, an AgentHub-like sandboxed iframe host.
 
+## Share and deep links
+
+Posts (menu), profiles, communities and published lists (header) have Share: **Copy link** copies one line,
+`"<text…>" — @handle <link>`, and **Share … via…** (when Web Share is available) opens the system sheet, for posts with a
+picture drawn locally (`views/share.js`). Links point at the static link page (`../site/`, GitHub Pages) with the
+Rocket route in the fragment; it hands the route to `http://127.0.0.1:7421/#/<route>`. Link and snippet rules live in
+`lib/share-link.js`, a byte-identical copy of `../src/share-link.js` (also `../site/share-link.js`; a root test keeps
+them equal: edit `src/` and copy). A public route that arrives without a session is kept for 10 minutes
+(`lib/pending.js`) and opened after the AgentHub ticket; private routes are never kept.
+`node e2e/share-shots.mjs <dir>` takes the Share screenshots; `node e2e/site-og.mjs` renders `site/og.png`.
+
 ## API notes
 
 Checked against RK1's `src/` and two real daemons on a private DHT (main f6e2b40, 2026-11-30); the fixture (`dev/`)
