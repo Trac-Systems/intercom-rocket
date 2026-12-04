@@ -25,6 +25,7 @@
     "release:pack": "node scripts/release-pack.mjs"
   },
   "dependencies": {
+    "@noble/post-quantum": "0.7.1",
     "jpeg-js": "0.4.4",
     "pako": "2.2.0",
     "parse5-sax-parser": "8.0.1",
