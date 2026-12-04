@@ -171,3 +171,29 @@ test('the inbox applies its per-author and overall limits before opening invalid
     assert.equal(node.store.reader.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0);
   }
 });
+
+test('a full key store evicts the oldest stranger key, never a contact, and new conversations keep working', { timeout: 25_000 }, async t => {
+  const env = await fixture(t);
+  const a = await env.node('owner');
+  const db = a.store.writer;
+  const fake = Buffer.alloc(1216);
+  const contact = 'c'.repeat(64);
+  db.exec('BEGIN');
+  const insert = db.prepare('INSERT INTO rocket_dm_keys(author,generation,public_key,contact,learned) VALUES(?,?,?,?,?)');
+  insert.run(contact, 1, fake, 1, 0);
+  for (let i = 1; i < 20_000; i++) insert.run(i.toString(16).padStart(64, '0'), 1, fake, 0, i);
+  db.exec('COMMIT');
+  const count = () => a.store.reader.prepare('SELECT count(*) AS n FROM rocket_dm_keys').get().n;
+  assert.equal(count(), 20_000);
+  const fresh = wallet();
+  const crypto = new DirectCrypto(fresh);
+  t.after(() => crypto.close());
+  a.extension.direct.receiveKey({ from: publicKeyOf(fresh), message: advertised(crypto, fresh) });
+  assert.equal(count(), 20_000);
+  assert.ok(pins(a).get(publicKeyOf(fresh)), 'new key stored');
+  assert.ok(pins(a).get(contact), 'contact key kept');
+  assert.equal(pins(a).get('1'.padStart(64, '0')), undefined, 'oldest stranger key evicted');
+  // Sending to someone new still works while the store is full.
+  const sent = await tool(a, 'dm_send', { key: publicKeyOf(wallet()), text: 'Hello' });
+  assert.equal(sent.encryption, 'classic');
+});

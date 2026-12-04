@@ -137,10 +137,10 @@ export class DirectMessages {
     const prior = this.#pin(from);
     if (prior && message.generation <= prior.generation) return;
     const candidate = readKeyAdvertisement(message, from);
-    if (!candidate || !prior && this.#pinsFull() || !usableHybridKey(candidate.publicKey)) return;
-    this.sql(`INSERT INTO rocket_dm_keys(author,generation,public_key) VALUES(?,?,?)
+    if (!candidate || !usableHybridKey(candidate.publicKey) || !prior && !this.#makeRoom()) return;
+    this.sql(`INSERT INTO rocket_dm_keys(author,generation,public_key,learned) VALUES(?,?,?,?)
       ON CONFLICT(author) DO UPDATE SET generation=excluded.generation,public_key=excluded.public_key
-      WHERE excluded.generation>rocket_dm_keys.generation`).run(from, candidate.generation, candidate.publicKey);
+      WHERE excluded.generation>rocket_dm_keys.generation`).run(from, candidate.generation, candidate.publicKey, this.now());
     this.onCommit(() => this.changed('dm'));
   }
 
@@ -152,19 +152,38 @@ export class DirectMessages {
     return this.sql('SELECT count(*) AS n FROM rocket_dm_keys').get().n >= MAX_KEY_PINS;
   }
 
+  // A full key store must not stop the owner from messaging new people, and many fresh identities must not push out
+  // the keys of people the owner actually talks to: evict the oldest key of an account with no messages either way.
+  #makeRoom() {
+    if (!this.#pinsFull()) return true;
+    return this.sql(`DELETE FROM rocket_dm_keys WHERE author=(SELECT author FROM rocket_dm_keys WHERE contact=0
+      ORDER BY learned LIMIT 1)`).run().changes > 0;
+  }
+
+  // Only when every stored key belongs to a contact can a new key not be stored; then an unknown recipient might be one
+  // whose key we could not keep, so nothing classic is sent to them.
+  #keysStuck() {
+    return this.#pinsFull() && !this.sql('SELECT 1 FROM rocket_dm_keys WHERE contact=0 LIMIT 1').get();
+  }
+
+  #contact(author) {
+    this.sql('UPDATE rocket_dm_keys SET contact=1 WHERE author=? AND contact=0').run(author);
+  }
+
   #encryption(room) {
     return room.members.every(member => member === this.me || this.#pin(member)) ? 'post-quantum' : 'classic';
   }
 
   #checkRecipient(recipient) {
     if (this.#pin(recipient)) return;
-    requireThat(!this.#pinsFull(), 'rate_limited', 'Direct message key storage is full');
+    requireThat(!this.#keysStuck(), 'rate_limited', 'Direct message key storage is full');
     checkClassicRecipient(recipient);
   }
 
   #wire(value, recipient) {
     const pin = this.#pin(recipient);
-    if (!pin && this.#pinsFull()) return null;
+    if (!pin && this.#keysStuck()) return null;
+    if (pin) this.#contact(recipient);
     return this.#crypto.sealWire(value, recipient, pin?.public_key);
   }
 
@@ -636,6 +655,7 @@ export class DirectMessages {
     const value = this.#crypto.openWire(envelope.message.box);
     const now = this.now();
     if (!validMessage(value, envelope.from, this.me, now)) return;
+    this.#contact(envelope.from);
     const { conversation, id: messageId, sender, room } = value;
     if (value.kind === ACK) {
       const original = this.sql('DELETE FROM rocket_dm_outbox WHERE conversation=? AND id=? AND recipient=?')
@@ -734,7 +754,7 @@ export class DirectMessages {
     }
     // Pre-upgrade queues contain recipient-only boxes. The ordinary outbox can rebuild
     // an unchanged original from its local copy. A pinned recipient must never get the old box.
-    if (!this.#pin(recipient)) return this.#pinsFull() ? null : ciphertext;
+    if (!this.#pin(recipient)) return this.#keysStuck() ? null : ciphertext;
     if (dispatch) return null;
     const original = this.#message(conversation, id);
     if (!original || original.edited_at !== null || original.deleted) return null;

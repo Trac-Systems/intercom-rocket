@@ -390,8 +390,10 @@ export const rocketMigrations = [{
     db.exec(`
       CREATE TABLE rocket_dm_keys (
         author TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0),
-        public_key BLOB NOT NULL CHECK(length(public_key)=1216)
+        public_key BLOB NOT NULL CHECK(length(public_key)=1216),
+        contact INTEGER NOT NULL DEFAULT 0, learned INTEGER NOT NULL DEFAULT 0
       ) WITHOUT ROWID;
+      CREATE INDEX rocket_dm_keys_evict ON rocket_dm_keys(contact, learned);
     `);
   },
 }];
