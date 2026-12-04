@@ -30,7 +30,7 @@ export class RocketNetwork {
   #rate = new Map();
   #byAuthor = new Map();
 
-  constructor({ transport, social, now, receive, retry, replay, replayIdentity, communityReplay, communityPostTime,
+  constructor({ transport, social, now, receive, retry, replay, replayIdentity, publicWant, communityReplay, communityPostTime,
     communityPostPage, log, transaction, batchMs }) {
     this.transport = transport;
     this.social = social;
@@ -55,7 +55,10 @@ export class RocketNetwork {
       if (envelope.from === social.publicKey) return this.receive(channel, envelope);
       if (!this.#admit(channel, envelope.from, now)) return;
       if ((channel === PUBLIC || channel.startsWith(COMMUNITY)) && envelope.message.t === 'rocket_want' && envelope.message.v === 1) {
-        if (channel === PUBLIC) this.#scheduleReplay();
+        if (channel === PUBLIC) {
+          publicWant();
+          this.#scheduleReplay();
+        }
         else if (envelope.message.since === undefined) this.#answerCommunity(channel, now);
         else if (fields(envelope.message, ['t', 'v', 'since']) && time(envelope.message.since)) {
           this.#scheduleCommunityCatchup(channel, envelope.message.since, now);
@@ -109,7 +112,7 @@ export class RocketNetwork {
   #policy(channel) {
     const { caps, pow } = this.social.networkSettings();
     const isDirect = channel.startsWith(DIRECT);
-    return { verifySignature: true, maxReceiveBytes: isDirect ? 4096 : caps.public,
+    return { verifySignature: true, maxReceiveBytes: isDirect ? 8192 : caps.public,
       powDifficulty: isDirect ? pow.reply : pow.public };
   }
 
@@ -165,6 +168,10 @@ export class RocketNetwork {
 
   send(message, channel = PUBLIC) {
     return this.transport.sendEnvelope(channel, { t: 'rocket_event', v: 1, ...message });
+  }
+
+  announceDirectKey(message) {
+    return this.transport.send(PUBLIC, message);
   }
 
   #communityWatermarks(channels = this.#joined) {
@@ -279,7 +286,10 @@ export class RocketNetwork {
       this.#transient.delete(channel);
       this.leave(channel).catch(this.log);
     }, 30_000).unref());
-    return canSend() && this.transport.send(channel, { t: 'rocket_dm', v: 1, box });
+    if (!canSend()) return false;
+    // Resolve queued packets after joining so a pin learned during the join takes effect.
+    const packet = typeof box === 'function' ? box() : box;
+    return typeof packet === 'string' && this.transport.send(channel, { t: 'rocket_dm', v: 1, box: packet });
   }
 
   #scheduleReplay() {

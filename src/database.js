@@ -384,6 +384,16 @@ export const rocketMigrations = [{
       CREATE TABLE rocket_card_images (hash TEXT PRIMARY KEY,bytes BLOB NOT NULL,owned INTEGER NOT NULL);
     `);
   },
+}, {
+  id: 'rocket-010',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_dm_keys (
+        author TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0),
+        public_key BLOB NOT NULL CHECK(length(public_key)=1216)
+      ) WITHOUT ROWID;
+    `);
+  },
 }];
 
 export function queries(db) {

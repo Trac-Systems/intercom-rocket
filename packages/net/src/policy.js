@@ -37,7 +37,8 @@ export function policyFor(channel, { rootKey = ROOT_KEY } = {}) {
     if (kind === 'pr' && product.test(id)) return open(2048, 12);
     if (kind === 'u' && keyHex.test(id)) return owner(id, 4096);
     if (kind === 'r' && keyHex.test(id)) return open(2048, 12);
-    if ((kind === 'd' || kind === 'c') && keyHex.test(id)) return open(4096, 12);
+    if (kind === 'd' && keyHex.test(id)) return open(8192, 12);
+    if (kind === 'c' && keyHex.test(id)) return open(4096, 12);
   }
   if (space === 'soc' || space === 'gator') throw new RangeError('Unknown application channel');
   return { verifySignature: true, maxReceiveBytes: MAX_FRAME_BYTES };

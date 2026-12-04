@@ -14,6 +14,7 @@ import { AgentFilters } from './agent-filters.js';
 import { CardImages } from './card-images.js';
 import { queries, rocketMigrations } from './database.js';
 import { DirectMessages } from './direct.js';
+import { KEY_MESSAGE } from './direct-crypto.js';
 import { FilterLists, normalizeFilterText as normalized } from './filter-lists.js';
 import { LinkPreviews } from './link-preview.js';
 import { Moderation } from './moderation.js';
@@ -86,10 +87,12 @@ class RocketService extends EventEmitter {
     this.publicEvents.moderation = this.moderation;
     const network = new RocketNetwork({ transport, social, now: this.now, log, batchMs,
       transaction: store.transaction, retry: () => this.direct.kick(),
+      publicWant: () => this.direct.scheduleKeyAnnouncement(),
       receive: (channel, envelope) => {
         try {
           store.transaction(() => {
             if (channel === this.direct.channel) this.direct.receive(envelope);
+            else if (channel === PUBLIC && envelope.message.t === KEY_MESSAGE) this.direct.receiveKey(envelope);
             else this.publicEvents.receive(channel, envelope);
           });
         } catch (error) {
@@ -109,6 +112,7 @@ class RocketService extends EventEmitter {
           .all(this.me, cursor?.ts ?? Number.MAX_SAFE_INTEGER, cursor?.id ?? '', this.now() - DAY);
       },
       replayIdentity: () => {
+        this.direct.announceKey();
         const rows = this.sql("SELECT envelope FROM social_outbox WHERE slot IN ('card','announce','banner_ref')").all();
         for (const row of rows) transport.rebroadcast(JSON.parse(row.envelope));
       },

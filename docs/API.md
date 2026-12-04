@@ -140,16 +140,18 @@ Search covers local SQLite FTS5 and directory records. Keyword mutes apply to th
 | `bookmarks` | `{before?,limit?}` | `{notice,posts}` |
 | `bookmark` | `{key,id,remove?}` | `{bookmarked}` |
 | `dm_conversations` | `{limit?,requests?}` | `{notice,conversations:[Conversation],unread}` |
-| `dm_messages` | `{conversation,before?,limit?}` | `{notice,messages:[DM]}` |
-| `dm_send` | `{conversation?,key?,text?,payload?,reason?}` | `{conversation,id,delivery}` |
-| `dm_edit` | `{conversation,id,text}` | `{conversation,id,editedAt}` |
-| `dm_delete` | `{conversation,id}` | `{conversation,id,deleted}` |
+| `dm_messages` | `{conversation,before?,limit?}` | `{notice,encryption,messages:[DM]}` |
+| `dm_send` | `{conversation?,key?,text?,payload?,reason?}` | `{conversation,id,delivery,encryption}` |
+| `dm_edit` | `{conversation,id,text}` | `{conversation,id,editedAt,encryption}` |
+| `dm_delete` | `{conversation,id}` | `{conversation,id,deleted,encryption}` |
 | `dm_group_create` | `{members:[key],title?}` | `{conversation:Conversation}` |
 | `dm_group_update` | `{id,title?,add?:[key],remove?:[key]}` | `{conversation:Conversation}` |
-| `dm_request` | `{conversation,accept}` | `{request}` |
-| `dm_read` | `{conversation}` | `{marked}` |
+| `dm_request` | `{conversation,accept}` | `{request,encryption}` |
+| `dm_read` | `{conversation}` | `{marked,encryption}` |
 
 An initial direct message takes `key`. Subsequent messages can use `conversation`. Send text, a JSON structured payload, or both. The signed and encrypted wire packet allows up to 2,300 bytes of plaintext including routing fields. Delivery on the sender is `queued` or `delivered`. A relay forwards live connections only. Offline messages wait in an encrypted outbox. Read state is local.
+
+Every `Conversation` and direct-message result reports `encryption`. It is `post-quantum` when this node knows signed post-quantum keys for all other members and `classic` when any member's key is unknown. A mixed group still uses post-quantum encryption for each recipient whose key is known. Rocket 0.1.12 peers can exchange classic messages. The field describes current key availability. Previously sent messages retain the protection used when they were sent.
 
 Create a group with two to five other members. Its creator can rename it and add or remove members while keeping the same conversation ID. The creator remains a member and the group can have up to six members total. An added member starts with an empty history. A removed member retains previous messages and sees `active: false`. Use the conversation's `creator` key to identify who can manage it. The creator's node coordinates delivery, and other senders see `delivered` when that node acknowledges their message. Editable groups require supporting Rocket nodes. Older groups keep their existing IDs and message format.
 

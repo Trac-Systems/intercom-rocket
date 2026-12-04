@@ -1,14 +1,15 @@
-import sodium from 'sodium-native';
 import { randomUUID } from 'node:crypto';
+import { checkClassicRecipient, DirectCrypto, LOCAL_PREFIX, MAX_PLAIN, readKeyAdvertisement, usableHybridKey } from './direct-crypto.js';
 import { GROUP_MESSAGE, GROUP_REMOVED, GROUP_STATE, groupId, groupRevision, joinedAt, signGroup,
   validGroupRoom, verifyGroup } from './direct-group.js';
 import { DAY, digest, fields, id, iso, keys, nextRevision, requireThat, revisionValid, short, time } from './shared.js';
 
 const CONVERSATION = /^[a-f0-9]{64}$/u;
-const MAX_PLAIN = 2300;
 const MAX_AGE = 30 * DAY;
 const MAX_QUEUE = 2000;
 const MAX_MESSAGES = 20_000;
+const MAX_KEY_PINS = 20_000;
+const KEY_REPLY_INTERVAL = 10_000;
 const EDIT_WINDOW = 15 * 60_000;
 const ACK = 'ack';
 const DM = 'dm';
@@ -17,42 +18,6 @@ const DELETE = 'dm_delete';
 const ROUTE = ['kind', 'sender', 'recipient', 'conversation', 'id'];
 const packetFits = value => Buffer.byteLength(JSON.stringify(value)) <= MAX_PLAIN;
 const validText = ({ text, payload }) => (text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined);
-
-function curvePublic(hex) {
-  const publicKey = Buffer.alloc(sodium.crypto_box_PUBLICKEYBYTES);
-  sodium.crypto_sign_ed25519_pk_to_curve25519(publicKey, Buffer.from(hex, 'hex'));
-  return publicKey;
-}
-
-function sealed(value, to) {
-  const message = Buffer.from(JSON.stringify(value));
-  requireThat(message.length <= MAX_PLAIN, 'too_large', 'Direct message exceeds the encrypted payload limit');
-  const packet = Buffer.alloc(message.length + sodium.crypto_box_SEALBYTES);
-  try {
-    sodium.crypto_box_seal(packet, message, curvePublic(to));
-    return packet.toString('base64url');
-  } catch {
-    requireThat(false, 'invalid_argument', 'Recipient key cannot receive encrypted messages');
-  } finally {
-    message.fill(0);
-  }
-}
-
-function opened(encoded, publicKey, secretKey) {
-  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{65,3132}$/u.test(encoded)) return null;
-  const packet = Buffer.from(encoded, 'base64url');
-  const size = packet.length - sodium.crypto_box_SEALBYTES;
-  if (size < 1 || size > MAX_PLAIN) return null;
-  const message = Buffer.alloc(size);
-  try {
-    if (!sodium.crypto_box_seal_open(message, packet, publicKey, secretKey)) return null;
-    return JSON.parse(message.toString());
-  } catch {
-    return null;
-  } finally {
-    message.fill(0);
-  }
-}
 
 function shape(members, group, title) {
   return { members: [...members].sort(), ...(group && { group }), ...(title && { title }) };
@@ -110,9 +75,11 @@ function validMessage(value, from, me, now) {
 }
 
 export class DirectMessages {
-  #secretKey;
+  #crypto;
+  #advertisement;
+  #lastAnnouncement;
+  #announceTimer;
   #sign;
-  #publicKey;
   #acks = new Map();
   #running;
   #timer;
@@ -131,10 +98,10 @@ export class DirectMessages {
     this.changed = changed;
     this.log = log;
     this.channel = 'soc/d/' + me;
-    this.#publicKey = curvePublic(me);
-    this.#secretKey = Buffer.alloc(sodium.crypto_box_SECRETKEYBYTES);
-    sodium.crypto_sign_ed25519_sk_to_curve25519(this.#secretKey, wallet.secretKey);
+    this.#crypto = new DirectCrypto(wallet);
     this.#sign = wallet.sign.bind(wallet);
+    this.#advertisement = this.#crypto.advertisement(this.#sign);
+    this.#lastAnnouncement = -Infinity;
   }
 
   start() {
@@ -144,8 +111,61 @@ export class DirectMessages {
 
   async close() {
     clearInterval(this.#timer);
+    clearTimeout(this.#announceTimer);
     await this.#running;
-    this.#secretKey.fill(0);
+    this.#crypto.close();
+  }
+
+  announceKey() {
+    clearTimeout(this.#announceTimer);
+    this.#announceTimer = undefined;
+    this.#lastAnnouncement = this.now();
+    this.network.announceDirectKey(this.#advertisement);
+  }
+
+  scheduleKeyAnnouncement() {
+    if (this.#announceTimer) return;
+    const delay = Math.max(1000, this.#lastAnnouncement + KEY_REPLY_INTERVAL - this.now());
+    this.#announceTimer = setTimeout(() => {
+      this.#announceTimer = undefined;
+      if (this.network.peerCount()) this.announceKey();
+    }, delay).unref();
+  }
+
+  receiveKey({ from, message }) {
+    if (from === this.me || this.receiveBlocked(from) || !Number.isSafeInteger(message.generation)) return;
+    const prior = this.#pin(from);
+    if (prior && message.generation <= prior.generation) return;
+    const candidate = readKeyAdvertisement(message, from);
+    if (!candidate || !prior && this.#pinsFull() || !usableHybridKey(candidate.publicKey)) return;
+    this.sql(`INSERT INTO rocket_dm_keys(author,generation,public_key) VALUES(?,?,?)
+      ON CONFLICT(author) DO UPDATE SET generation=excluded.generation,public_key=excluded.public_key
+      WHERE excluded.generation>rocket_dm_keys.generation`).run(from, candidate.generation, candidate.publicKey);
+    this.onCommit(() => this.changed('dm'));
+  }
+
+  #pin(recipient) {
+    return this.sql('SELECT generation,public_key FROM rocket_dm_keys WHERE author=?').get(recipient);
+  }
+
+  #pinsFull() {
+    return this.sql('SELECT count(*) AS n FROM rocket_dm_keys').get().n >= MAX_KEY_PINS;
+  }
+
+  #encryption(room) {
+    return room.members.every(member => member === this.me || this.#pin(member)) ? 'post-quantum' : 'classic';
+  }
+
+  #checkRecipient(recipient) {
+    if (this.#pin(recipient)) return;
+    requireThat(!this.#pinsFull(), 'rate_limited', 'Direct message key storage is full');
+    checkClassicRecipient(recipient);
+  }
+
+  #wire(value, recipient) {
+    const pin = this.#pin(recipient);
+    if (!pin && this.#pinsFull()) return null;
+    return this.#crypto.sealWire(value, recipient, pin?.public_key);
   }
 
   #row(conversation) {
@@ -153,7 +173,7 @@ export class DirectMessages {
   }
 
   #room(row) {
-    return opened(row.members, this.#publicKey, this.#secretKey);
+    return this.#crypto.openLocal(row.members);
   }
 
   #allowed(room, blocked = this.blocked) {
@@ -163,7 +183,7 @@ export class DirectMessages {
   #view(row, room = this.#room(row)) {
     return { id: row.id, members: room.members, ...(room.title && { untrustedTitle: room.title }),
       ...(room.group && { group: true, ...(room.creator && { creator: room.creator, active: !room.removed }) }),
-      request: !!row.request, unread: row.unread, lastAt: iso(row.last_at) };
+      encryption: this.#encryption(room), request: !!row.request, unread: row.unread, lastAt: iso(row.last_at) };
   }
 
   #get(conversation) {
@@ -178,7 +198,7 @@ export class DirectMessages {
     requireThat(!this.sql('SELECT 1 FROM rocket_dm_conversations LIMIT 1 OFFSET 999').get(),
       'rate_limited', 'Conversation storage is full');
     this.sql('INSERT INTO rocket_dm_conversations(id,members,request,last_at) VALUES(?,?,?,?)')
-      .run(conversation, sealed(room, this.me), +request, this.now());
+      .run(conversation, this.#crypto.sealLocal(room), +request, this.now());
     return this.#row(conversation);
   }
 
@@ -200,8 +220,8 @@ export class DirectMessages {
       WHERE o.conversation=m.conversation AND o.id=m.id) OR EXISTS(SELECT 1 FROM rocket_dm_dispatch d
       WHERE d.conversation=m.conversation AND d.id=m.id AND d.kind='group_message') AS queued FROM rocket_dm_messages m
       WHERE m.conversation=? AND m.ts<? ORDER BY m.ts DESC,m.id DESC LIMIT ?`).all(conversation, before, limit);
-    return { messages: messages.flatMap(row => {
-      const m = opened(row.ciphertext, this.#publicKey, this.#secretKey);
+    return { encryption: this.#encryption(room), messages: messages.flatMap(row => {
+      const m = this.#crypto.openLocal(row.ciphertext);
       if (!m) return [];
       return [{ id: row.id, conversation, key: row.key, at: iso(row.ts),
         ...(row.deleted ? { deleted: true } : {
@@ -219,7 +239,7 @@ export class DirectMessages {
     const room = this.#room(row);
     if (!this.#allowed(room) || room.members.some(key => mutedKeys.has(key))) return null;
     const message = this.#message(conversation, id);
-    return message && !message.deleted ? opened(message.ciphertext, this.#publicKey, this.#secretKey) : null;
+    return message && !message.deleted ? this.#crypto.openLocal(message.ciphertext) : null;
   }
 
   activityDetails(conversation, id, includeText) {
@@ -227,7 +247,7 @@ export class DirectMessages {
     const message = this.#message(conversation, id);
     const recipients = message?.audience ? this.#audience(message).map(([member]) => member) :
       row && this.#room(row)?.members.filter(member => member !== this.me);
-    const text = includeText && message?.key === this.me && opened(message.ciphertext, this.#publicKey, this.#secretKey)?.text;
+    const text = includeText && message?.key === this.me && this.#crypto.openLocal(message.ciphertext)?.text;
     return { ...(recipients && { recipients }), ...(typeof text === 'string' && { untrustedText: text }) };
   }
 
@@ -266,7 +286,7 @@ export class DirectMessages {
     requireThat(this.#allowed(updated), 'forbidden', 'A group member is blocked');
     if (members.join() === room.members.join() && updated.title === room.title) return { conversation: this.#view(row, room) };
     this.transaction(() => {
-      this.sql('UPDATE rocket_dm_conversations SET members=? WHERE id=?').run(sealed(updated, this.me), id);
+      this.sql('UPDATE rocket_dm_conversations SET members=? WHERE id=?').run(this.#crypto.sealLocal(updated), id);
       this.#publishRoster(id, updated, members.filter(member => member !== this.me), removed);
     });
     this.changed('dm');
@@ -298,7 +318,7 @@ export class DirectMessages {
 
   #insertMessage({ conversation, id, author, at, ciphertext, read = false, audience = null }) {
     this.sql('INSERT INTO rocket_dm_messages(conversation,id,key,ts,ciphertext,read,sent_at,audience) VALUES(?,?,?,?,?,?,?,?)')
-      .run(conversation, id, author, Math.min(at, this.now()), ciphertext, +read, at, audience && sealed(audience, this.me));
+      .run(conversation, id, author, Math.min(at, this.now()), ciphertext, +read, at, audience && this.#crypto.sealLocal(audience));
   }
 
   #message(conversation, id) {
@@ -308,13 +328,14 @@ export class DirectMessages {
   #dispatch(value, recipient) {
     const now = this.now();
     const kind = value.kind === GROUP_MESSAGE && value.action !== DM ? value.action : value.kind;
+    this.#checkRecipient(recipient);
     this.sql('INSERT INTO rocket_dm_dispatch(conversation,id,recipient,ciphertext,kind,target,due,expires) VALUES(?,?,?,?,?,?,?,?)')
-      .run(value.conversation, value.id, recipient, sealed({ ...value, sender: this.me, recipient }, recipient),
+      .run(value.conversation, value.id, recipient, this.#crypto.sealLocal({ ...value, sender: this.me, recipient }),
         kind, value.target ?? null, now, now + MAX_AGE);
   }
 
   #audience(row) {
-    return row.audience ? opened(row.audience, this.#publicKey, this.#secretKey) ?? [] : [];
+    return row.audience ? this.#crypto.openLocal(row.audience) ?? [] : [];
   }
 
   #groupAudience(room, author, revision) {
@@ -348,7 +369,7 @@ export class DirectMessages {
     this.transaction(() => {
       requireThat(this.#canQueue(creator ? audience.length : 1), 'rate_limited', 'Direct message outbox is full');
       requireThat(this.#messageRoom(), 'rate_limited', 'Direct message storage is full');
-      this.#insertMessage({ ...value, ciphertext: sealed(body, this.me), read: true, audience });
+      this.#insertMessage({ ...value, ciphertext: this.#crypto.sealLocal(body), read: true, audience });
       this.sql('UPDATE rocket_dm_conversations SET last_at=? WHERE id=?').run(value.at, conversation);
       // Only the creator addresses recipients. A member with a stale roster cannot encrypt to a removed peer.
       if (creator) this.#fanOut(value, audience);
@@ -357,7 +378,7 @@ export class DirectMessages {
     });
     this.changed('dm');
     this.kick();
-    return { conversation, id: value.id, delivery: creator && !audience.length ? 'delivered' : 'queued' };
+    return { conversation, id: value.id, encryption: this.#encryption(room), delivery: creator && !audience.length ? 'delivered' : 'queued' };
   }
 
   #groupChangeAudience(room, row, kind) {
@@ -389,9 +410,8 @@ export class DirectMessages {
     const now = this.now();
     const value = { kind: DM, sender: this.me, conversation: roomId, id: messageId, at: now, room,
       ...(text !== undefined && { text }), ...(payload !== undefined && { payload }) };
-    const own = sealed({ text, payload }, this.me);
-    const recipients = room.members.filter(member => member !== this.me)
-      .map(recipient => [recipient, sealed({ ...value, recipient }, recipient)]);
+    const own = this.#crypto.sealLocal({ text, payload });
+    const recipients = room.members.filter(member => member !== this.me);
     this.transaction(() => {
       requireThat(this.#canQueue(recipients.length), 'rate_limited', 'Direct message outbox is full');
       requireThat(this.#messageRoom(), 'rate_limited', 'Direct message storage is full');
@@ -399,15 +419,16 @@ export class DirectMessages {
       requireThat(!row.request && !row.rejected, 'forbidden', 'Accept the conversation before sending');
       this.#insertMessage({ conversation: roomId, id: messageId, author: this.me, at: now, ciphertext: own, read: true });
       this.sql('UPDATE rocket_dm_conversations SET last_at=? WHERE id=?').run(now, roomId);
-      for (const [recipient, packet] of recipients) {
+      for (const recipient of recipients) {
+        this.#checkRecipient(recipient);
         this.sql('INSERT INTO rocket_dm_outbox(conversation,id,recipient,ciphertext,due) VALUES(?,?,?,?,?)')
-          .run(roomId, messageId, recipient, packet, now);
+          .run(roomId, messageId, recipient, this.#crypto.sealLocal({ ...value, recipient }), now);
       }
       onQueued?.({ conversation: roomId, id: messageId });
     });
     this.changed('dm');
     this.kick();
-    return { conversation: roomId, id: messageId, delivery: 'queued' };
+    return { conversation: roomId, id: messageId, encryption: this.#encryption(room), delivery: 'queued' };
   }
 
   edit({ conversation, id: target, text }) {
@@ -418,7 +439,7 @@ export class DirectMessages {
     const deleted = text === null;
     if (row.deleted) {
       requireThat(deleted, 'conflict', 'The message was deleted');
-      return { conversation, id: target, deleted: true };
+      return { conversation, id: target, encryption: this.#encryption(room), deleted: true };
     }
     const at = this.now();
     const originalAt = row.sent_at ?? row.ts;
@@ -441,7 +462,7 @@ export class DirectMessages {
     });
     this.changed('dm');
     this.kick();
-    return { conversation, id: target, ...(deleted ? { deleted: true } : { editedAt: iso(value.at) }) };
+    return { conversation, id: target, encryption: this.#encryption(room), ...(deleted ? { deleted: true } : { editedAt: iso(value.at) }) };
   }
 
   #dropQueuedEdits(conversation, target) {
@@ -450,21 +471,21 @@ export class DirectMessages {
 
   #applyChange(value, row, author, beforeWrite = () => true) {
     if (row.key !== author) return false;
-    const original = opened(row.ciphertext, this.#publicKey, this.#secretKey);
+    const original = this.#crypto.openLocal(row.ciphertext);
     if (!original || (row.sent_at ?? original.at ?? row.ts) !== value.originalAt) return false;
     if (row.deleted || value.kind === EDIT && (value.revision < row.edit_revision ||
         value.revision === row.edit_revision && value.id <= row.edit_event)) return true;
     const deleted = value.kind === DELETE;
     const body = deleted ? {} : { text: value.text, payload: original.payload };
     if (!packetFits(body) || !beforeWrite()) return false;
-    const ciphertext = sealed(body, this.me);
+    const ciphertext = this.#crypto.sealLocal(body);
     this.sql(`UPDATE rocket_dm_messages SET ciphertext=?,sent_at=?,edited_at=?,edit_revision=?,edit_event=?,deleted=?
       WHERE conversation=? AND id=?`).run(ciphertext, value.originalAt, deleted ? null : value.at,
       value.revision, value.id, +deleted, value.conversation, value.target);
     return true;
   }
 
-  #pendingChange(value, author, box) {
+  #pendingChange(value, author) {
     const { conversation, target, id, originalAt, at, revision, kind } = value;
     const prior = this.sql('SELECT 1 FROM rocket_dm_pending_changes WHERE conversation=? AND target=? AND author=?')
       .get(conversation, target, author);
@@ -474,7 +495,7 @@ export class DirectMessages {
       DO UPDATE SET id=excluded.id,original_at=excluded.original_at,at=excluded.at,revision=excluded.revision,
         deleted=excluded.deleted,ciphertext=excluded.ciphertext WHERE (excluded.deleted,excluded.revision,excluded.id)>
         (rocket_dm_pending_changes.deleted,rocket_dm_pending_changes.revision,rocket_dm_pending_changes.id)`)
-      .run(conversation, target, author, id, originalAt, at, revision, +(kind === DELETE), box);
+      .run(conversation, target, author, id, originalAt, at, revision, +(kind === DELETE), this.#crypto.sealLocal(value));
     return true;
   }
 
@@ -482,18 +503,18 @@ export class DirectMessages {
     const row = this.sql('DELETE FROM rocket_dm_pending_changes WHERE conversation=? AND target=? AND author=? RETURNING ciphertext')
       .get(conversation, id, author);
     if (!row) return;
-    const value = opened(row.ciphertext, this.#publicKey, this.#secretKey);
+    const value = this.#crypto.openLocal(row.ciphertext);
     if (value) this.#applyChange(value, this.#message(conversation, id), author);
   }
 
-  #receiveChange(value, box) {
+  #receiveChange(value) {
     const { conversation, target, sender } = value;
     const row = this.#row(conversation);
     const room = row && this.#room(row);
     if (row ? row.rejected || room?.creator || !this.#allowed(room, this.receiveBlocked) || !room.members.includes(sender) :
       conversationId(shape([sender, this.me])) !== conversation) return false;
     const original = this.#message(conversation, target);
-    return original ? this.#applyChange(value, original, sender) : this.#pendingChange(value, sender, box);
+    return original ? this.#applyChange(value, original, sender) : this.#pendingChange(value, sender);
   }
 
   #receiveRoster(value) {
@@ -512,7 +533,7 @@ export class DirectMessages {
       // An out-of-order removal can create a hidden record before the initial invitation.
       const request = previous.members.length ? row.request : !this.followed(sender);
       this.sql('UPDATE rocket_dm_conversations SET members=?,request=? WHERE id=?')
-        .run(sealed(room, this.me), +request, conversation);
+        .run(this.#crypto.sealLocal(room), +request, conversation);
     }
     return true;
   }
@@ -536,7 +557,7 @@ export class DirectMessages {
     if (!this.#canQueue(audience?.length) || !this.#canReceive(row, conversation)) return false;
     if (audience?.length && !packetFits({ ...value, joined: Number.MAX_SAFE_INTEGER })) return false;
     const { text, payload } = value;
-    this.#storeIncoming({ ...value, ciphertext: sealed({ text, payload }, this.me), audience });
+    this.#storeIncoming({ ...value, ciphertext: this.#crypto.sealLocal({ text, payload }), audience });
     if (audience?.length) this.#fanOut(value, audience);
     return true;
   }
@@ -549,7 +570,7 @@ export class DirectMessages {
       if (action === EDIT && (room.removed || joinedAt(room, this.me) !== joined)) return false;
       if (original) return this.#applyChange(change, original, author);
       if (room.removed || joinedAt(room, this.me) !== joined) return action === DELETE;
-      return this.#pendingChange(change, author, sealed(change, this.me));
+      return this.#pendingChange(change, author);
     }
     // A submission that precedes its original stays in the sender's outbox. The coordinator needs the original
     // audience before it can store the change and forward it atomically.
@@ -582,7 +603,7 @@ export class DirectMessages {
   }
 
   request({ conversation, accept }) {
-    const { row } = this.#get(conversation);
+    const { row, room } = this.#get(conversation);
     requireThat(row.request, 'conflict', 'Conversation is already accepted');
     this.transaction(() => {
       this.sql('UPDATE rocket_dm_conversations SET request=0,rejected=?,unread=CASE WHEN ? THEN unread ELSE 0 END WHERE id=?')
@@ -594,11 +615,11 @@ export class DirectMessages {
       }
     });
     this.changed('dm', 'notifications');
-    return { request: false };
+    return { request: false, encryption: this.#encryption(room) };
   }
 
   read({ conversation }) {
-    this.#get(conversation);
+    const { room } = this.#get(conversation);
     const marked = this.transaction(() => {
       const { changes } = this.sql('UPDATE rocket_dm_messages SET read=1 WHERE conversation=? AND read=0').run(conversation);
       this.sql('UPDATE rocket_dm_conversations SET unread=0 WHERE id=? AND unread<>0').run(conversation);
@@ -606,13 +627,13 @@ export class DirectMessages {
       return changes;
     });
     if (marked) this.changed('dm', 'notifications');
-    return { marked };
+    return { marked, encryption: this.#encryption(room) };
   }
 
   receive(envelope) {
     if (envelope.from === this.me || this.receiveBlocked(envelope.from) ||
       !fields(envelope.message, ['v', 't', 'box']) || envelope.message.t !== 'rocket_dm' || envelope.message.v !== 1) return;
-    const value = opened(envelope.message.box, this.#publicKey, this.#secretKey);
+    const value = this.#crypto.openWire(envelope.message.box);
     const now = this.now();
     if (!validMessage(value, envelope.from, this.me, now)) return;
     const { conversation, id: messageId, sender, room } = value;
@@ -625,7 +646,7 @@ export class DirectMessages {
       return;
     }
     if (value.kind === EDIT || value.kind === DELETE) {
-      if (this.#receiveChange(value, envelope.message.box)) {
+      if (this.#receiveChange(value)) {
         this.#ack(value);
         this.changed('dm');
       }
@@ -648,7 +669,8 @@ export class DirectMessages {
       if (!row && !this.#requestRoom() || !this.#canReceive(row, conversation)) return;
       this.transaction(() => {
         if (!row) this.#create(room, !this.followed(sender));
-        this.#storeIncoming({ ...value, author: sender, ciphertext: envelope.message.box });
+        const { text, payload } = value;
+        this.#storeIncoming({ ...value, author: sender, ciphertext: this.#crypto.sealLocal({ text, payload }) });
       });
       this.changed('dm', 'notifications');
     }
@@ -669,10 +691,11 @@ export class DirectMessages {
 
   async #flush() {
     if (!this.network.peerCount()) return;
+    if (Number.isFinite(this.#lastAnnouncement) && this.now() - this.#lastAnnouncement >= 60_000) this.announceKey();
     for (const [name, ack] of [...this.#acks].slice(0, 8)) {
       this.#acks.delete(name);
       try {
-        await this.network.sendDirect(ack.recipient, sealed(ack, ack.recipient), () => !this.blocked(ack.recipient));
+        await this.network.sendDirect(ack.recipient, () => this.#wire(ack, ack.recipient), () => !this.blocked(ack.recipient));
       } catch {
         // The next delivery retry produces another acknowledgement.
       }
@@ -696,12 +719,29 @@ export class DirectMessages {
     for (const row of pending) {
       if (this.blocked(row.recipient)) continue;
       try {
-        await this.network.sendDirect(row.recipient, row.ciphertext, () => !this.blocked(row.recipient) &&
+        await this.network.sendDirect(row.recipient, () => this.#queuedWire(row, dispatch), () => !this.blocked(row.recipient) &&
           !!this.sql(`SELECT 1 FROM ${table} WHERE conversation=? AND id=? AND recipient=?`).get(row.conversation, row.id, row.recipient));
       } catch {
         // The durable outbox owns retry timing.
       }
     }
+  }
+
+  #queuedWire({ conversation, id, recipient, ciphertext }, dispatch) {
+    if (ciphertext.startsWith(LOCAL_PREFIX)) {
+      const value = this.#crypto.openLocal(ciphertext);
+      return value && this.#wire(value, recipient);
+    }
+    // Pre-upgrade queues contain recipient-only boxes. The ordinary outbox can rebuild
+    // an unchanged original from its local copy. A pinned recipient must never get the old box.
+    if (!this.#pin(recipient)) return this.#pinsFull() ? null : ciphertext;
+    if (dispatch) return null;
+    const original = this.#message(conversation, id);
+    if (!original || original.edited_at !== null || original.deleted) return null;
+    const room = this.#room(this.#row(conversation));
+    const body = this.#crypto.openLocal(original.ciphertext);
+    return room && body && this.#wire({ kind: DM, conversation, id, sender: this.me, recipient,
+      at: original.sent_at ?? original.ts, room, text: body.text, payload: body.payload }, recipient);
   }
 
   expire(now) {
