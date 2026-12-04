@@ -5,7 +5,10 @@ import { html, Pop, Icon, toast } from '../lib/ui.js';
 import { shareInfo, imageText, hiddenPost } from '../lib/share-link.js';
 
 // Inside the AgentHub iframe the share sheet needs the frame's `web-share` permission; without it only Copy link shows.
-export const canWebShare = () => typeof navigator.share === 'function' && (document.featurePolicy?.allowsFeature?.('web-share') ?? true);
+export function canWebShare() {
+  if (typeof navigator.share !== 'function') return false;
+  try { const fp = document.featurePolicy; return fp?.features?.().includes('web-share') ? fp.allowsFeature('web-share') : true; } catch { return true; }
+}
 
 let filesOk = null;
 /** True when this browser can share an image file (asked once with an empty PNG). */
