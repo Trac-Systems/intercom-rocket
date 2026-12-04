@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
+import { shareInfo } from './share-link.js';
 import { ENVELOPE_ALLOWANCE } from '../packages/social/src/avatar.js';
 import { LANE_LIMITS } from '../packages/social/src/retention.js';
 import { firstHttpUrl, linkCardUrl, rocketPostIdentity } from '../packages/social/src/validate.js';
@@ -347,6 +348,27 @@ class RocketService extends EventEmitter {
     if (!words.length) return false;
     const body = normalized([post.untrustedText, post.untrustedOriginalText].filter(Boolean).join(' '));
     return words.some(word => body.includes(word));
+  }
+
+  // Agents get the same public link and snippet as the page's Share button (src/share-link.js rules).
+  shareLink({ kind, key, id }, caller) {
+    requireThat(kind === 'community' ? id : key && (kind === 'profile' || id), 'invalid_argument',
+      kind === 'community' ? 'A community needs its id' : kind === 'profile' ? 'A profile needs its key' : 'This needs key and id');
+    let item;
+    if (kind === 'post') item = this.getPost({ key, id });
+    else if (kind === 'profile') item = this.showAccount(this.social.profile(key));
+    else if (kind === 'community') {
+      const row = this.publicEvents.communityRow(id);
+      item = row && !this.blocked(row.key) ? this.publicEvents.communityView(row) : null;
+    }
+    else {
+      item = this.publicEvents.lists(this.callerId(caller), { key, limit: 200 }).items.find(l => l.id === id);
+      if (item) item = { ...item, handle: this.social.profile(item.key)?.handle };
+    }
+    requireThat(item, 'not_found', 'Nothing public with that reference is known on this node');
+    const info = shareInfo(kind, item);
+    requireThat(info, 'forbidden', 'Only public posts, profiles, communities and published lists can be shared');
+    return { url: info.url, text: info.text, line: info.line };
   }
 
   getPost(ref) {
@@ -856,6 +878,7 @@ class RocketService extends EventEmitter {
       lists: (args, caller) => data(local.lists(this.callerId(caller), args)),
       list_set: (args, caller) => local.setList(this.callerId(caller), args),
       communities: args => data(local.communities(args)),
+      share_link: (args, caller) => this.shareLink(args, caller),
       community_create: args => local.createCommunity(args),
       community_join: args => local.joinCommunity(args),
       community_moderate: args => local.moderate(args),

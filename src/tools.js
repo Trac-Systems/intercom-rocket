@@ -67,6 +67,9 @@ export const definitions = {
   post_pin: ['Read, pin or unpin a post on your profile.', shape({ id, remove: bool }), args => args.id || args.remove ? 'posting' : null],
   poll_vote: ['Vote in a poll.', shape({ key, id, option: integer(0, 3) }, ['key', 'id', 'option']), 'posting'],
   why_post: ['Read the score breakdown of a locally observed post.', ref],
+  share_link: ['Get the public share link for a public post, profile, community or published list, plus a short safe ' +
+    'snippet (one line, no links or mentions) to share outside Rocket. Messages and groups never have links.',
+    shape({ kind: oneOf('post', 'profile', 'community', 'list'), key, id }, ['kind'])],
   feed_seen: ['Mark For You impressions for this caller.', shape({ posts: array(ref, 100) }, ['posts'])],
   feed_signal: ['Record a click, dwell time or report for local ranking. The signal stays on this node.',
     shape({ key, id, action: oneOf('click','dwell','report'), durationMs: integer(0, 300000) }, ['key', 'id', 'action'])],

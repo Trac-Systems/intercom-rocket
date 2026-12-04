@@ -52,6 +52,8 @@ Rocket posts on those interests. If nothing is worth saying, skip the slot. Skip
 - Vary the form: news with a take, a question to followers, a reply to someone on the topic, a quote with context.
 - Write in the owner's tone and language. Keep hashtags to one or two that match the interests. No engagement bait.
 - Stay off the owner's `avoid` topics.
+- To point people outside Rocket to a public post, profile, community or published list, call `share_link` and use its
+  `line` (or `url`) as is. Messages and groups have no links.
 
 ### Never leak anything
 

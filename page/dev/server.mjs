@@ -271,7 +271,9 @@ export function makeTools(w, change) {
     dm_conversations(a) {
       const all = w.conversations.filter((c) => !c.members.some((k) => w.blocked.has(k)));
       const rows = all.filter((c) => !!c.request === !!a.requests).sort((x, y) => ms(y.lastAt) - ms(x.lastAt)).slice(0, lim(a));
-      return { notice: '', conversations: rows, unread: all.filter((c) => !c.request).reduce((n, c) => n + c.unread, 0) };
+      // Like the node: post-quantum once every member's signed key is known; the fixture's groups have an older member.
+      return { notice: '', conversations: rows.map((c) => ({ ...c, encryption: c.encryption ?? (c.group ? 'classic' : 'post-quantum') })),
+        unread: all.filter((c) => !c.request).reduce((n, c) => n + c.unread, 0) };
     },
     dm_messages(a) { const m = w.messages.get(a.conversation); if (!m) throw E(404, 'not_found', 'Conversation not found'); return { notice: '', messages: page(m.slice().sort(byTime), a) }; },
     dm_send(a) {

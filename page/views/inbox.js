@@ -251,7 +251,7 @@ function Conversation({ id, newKey, conv }) {
     <header class="chead"><div class="ch-row">
       <a class="iconbtn only-narrow" href="#/messages" aria-label="Back to messages"><${Icon} n="back"/></a>
       <${Avatar} p=${p} size=${32}/>
-      <div class="ch-t"><h1 class="h-sm">${title}</h1><div class="muted sm">${others.length === 1 ? at(p.handle, p.key) : others.length + 1 + ' people'}</div></div>
+      <div class="ch-t"><h1 class="h-sm">${title}</h1><div class="muted sm">${others.length === 1 ? at(p.handle, p.key) : others.length + 1 + ' people'}${conv?.encryption && html` · <${Encryption} mode=${conv.encryption}/>`}</div></div>
       <span class="grow"></span>
       ${others.length === 1 && html`<a class="iconbtn" href=${profileHref(others[0])} aria-label="Profile" data-tip="Profile"><${Icon} n="user"/></a>
         <button class="iconbtn" aria-label="Block" data-tip="Block" onClick=${() => setAsk(true)}><${Icon} n="block"/></button>`}
@@ -279,6 +279,14 @@ function Conversation({ id, newKey, conv }) {
     ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
       onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked').then((r) => { if (r) removed.author(others[0], true); })} onClose=${() => setAsk(false)}/>`}
   </div>`;
+}
+
+// Every message is end-to-end encrypted. Post-quantum = the hybrid X25519 + ML-KEM-768 key exchange is used with every
+// member; otherwise someone still runs an older Rocket and gets the classic encryption until they update.
+function Encryption({ mode }) {
+  const pq = mode === 'post-quantum';
+  return html`<span class="enc" tabindex="0" data-tip=${pq ? 'End-to-end encrypted and safe against future quantum computers'
+    : 'End-to-end encrypted. Becomes quantum-safe once everyone here runs the latest Rocket'}><${Icon} n="lock"/>${pq ? 'Quantum-safe' : 'Encrypted'}</span>`;
 }
 
 function Bubble({ d, mine, prev, group, gone }) {

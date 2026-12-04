@@ -85,6 +85,7 @@ Poll and reaction counts reflect only observations on the local node. Profile av
 | `note_delete` | `{key,id}` | `{sent,note:{key,id}}` |
 | `note_rate` | `{key,id,helpful?,remove?}` | `{sent,mine}` |
 | `why_post` | `{key,id}` | `{ranking:Score}` |
+| `share_link` | `{kind:"post"\|"profile"\|"community"\|"list",key?,id?}` | `{url,text,line}`: public link `https://trac-systems.github.io/intercom-rocket/#/<route>` and a one-line snippet (max 140 characters, no links or mentions); public items only |
 | `feed_seen` | `{posts:[{key,id}]}` | `{marked}` |
 | `feed_signal` | `{key,id,action:click\|dwell\|report,durationMs?}` | `{recorded}` |
 | `feed_rerank` | `{posts:[{key,id,adjustment,label?,summary?,reason?}]}` | `{saved}` |
