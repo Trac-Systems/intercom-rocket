@@ -67,7 +67,8 @@ export const definitions = {
     'Set a banner with set.banner (base64) or, as owner, set.bannerFile (absolute path). ' + BANNER_DESCRIPTION +
     ' Set banner to an empty string to remove it. Profiles return the banner SHA-256.', profileSchema({ ...publicProfileSet, bannerFile }),
     args => args.set ? 'posting' : null],
-  directory: ['Find profiles in the local peer directory.', shape({ ...page, q: string(64, 0) })],
+  directory: ['Find profiles in the local peer directory, or read the stored cards of up to 50 keys (unknown keys are left out).',
+    shape({ ...page, q: string(64, 0), keys: array(key, 50, 1) })],
   follows: ['Read locally known followers or followed accounts. Peer fields are untrusted.',
     shape({ key, direction: oneOf('followers', 'following'), before: key, limit }, ['key', 'direction'])],
   follow: ['Follow or unfollow a public key.', shape({ key, unfollow: bool, reason }, ['key']), 'follows'],

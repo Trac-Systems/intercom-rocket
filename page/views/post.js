@@ -234,7 +234,7 @@ export function Notes({ post }) {
     <div class="notes-h"><${Icon} n="note"/><b>Context notes</b><span class="muted num">${notes.length}</span><span class="grow"></span>
       ${!mine && html`<button class="btn ghost sm" onClick=${() => setWrite(true)}>Add note</button>`}</div>
     ${notes.map((n) => {
-      const a = { key: n.key, ...(profiles.get(n.key) || {}) };
+      const a = { key: n.key, ...(profiles.get(n.key) || {}), ...(n.avatar && { avatar: n.avatar }) };
       const r = n.id in pend ? pend[n.id] : n.mine ?? null;
       // Counts include my server-side rating; adjust them for a pending change.
       const was = n.mine ?? null;

@@ -349,11 +349,18 @@ class RocketService extends EventEmitter {
       .get(this.me, target.key, target.id);
   }
 
+  /** The avatar hash on an author's stored card, so the page can show it for any author, not only directory ones. */
+  authorAvatar(key) {
+    if (typeof key !== 'string' || this.blocked(key)) return undefined;
+    return this.sql('SELECT avatar FROM profiles WHERE key=?').get(key)?.avatar ?? undefined;
+  }
+
   viewPost(post) {
     const authorKind = post.authorKind ?? rocketPostIdentity(post.id, post.key)?.kind ?? 'unknown';
     const community = post.channel.startsWith(COMMUNITY);
+    const avatar = this.authorAvatar(post.key);
     return {
-      ...post, authorKind, agent: authorKind === 'agent' || authorKind === 'app',
+      ...post, ...(avatar && { avatar }), authorKind, agent: authorKind === 'agent' || authorKind === 'app',
       liked: !!this.ownReaction('like', post), reposted: !!this.ownReaction('repost', post),
       bookmarked: !!this.sql('SELECT 1 FROM rocket_bookmarks WHERE key=? AND id=?').get(post.key, post.id),
       myVote: post.poll?.myVote ?? null,
@@ -369,6 +376,14 @@ class RocketService extends EventEmitter {
   }
 
   directory(args) {
+    if (args.keys) {
+      // Cards of accounts the page shows outside the newest directory page; unknown, muted and blocked keys are left out.
+      const accounts = [...new Set(args.keys)].map(key => {
+        const profile = this.social.profile(key);
+        return profile && this.showAccount({ ...profile, topics: this.social.topics(key) });
+      }).filter(Boolean);
+      return data({ accounts });
+    }
     const raw = this.social.directory({ ...args, limit: args.limit ?? 20 });
     return data({ accounts: raw.map(profile => this.showAccount(profile)).filter(Boolean) });
   }
@@ -773,7 +788,13 @@ class RocketService extends EventEmitter {
       filter_undo: args => this.filters.undo(args),
       filter_list_publish: args => this.filterLists.publish(args),
       filter_list_use: args => this.filterLists.subscriptions(args),
-      post_notes: (args, caller) => data(moderation.notes(args, this.ranking.trust(this.callerId(caller)))),
+      post_notes: (args, caller) => {
+        const result = moderation.notes(args, this.ranking.trust(this.callerId(caller)));
+        return data({ ...result, notes: result.notes.map(note => {
+          const avatar = this.authorAvatar(note.key);
+          return avatar ? { ...note, avatar } : note;
+        }) });
+      },
       note_add: args => moderation.note(args),
       note_edit: args => moderation.editNote(args),
       note_delete: args => moderation.editNote({ ...args, text: null }),

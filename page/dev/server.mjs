@@ -233,7 +233,9 @@ export function makeTools(w, change) {
       const { followsYou, ...card } = prof(k);
       return { notice: '', profile: card, you: w.me.key, counts: counts(k), followsYou: !!followsYou };
     },
-    directory(a) { const q = (a.q || '').toLowerCase(); return { notice: '', accounts: w.accounts.filter((x) => !q || x.handle.includes(q) || x.untrustedName.toLowerCase().includes(q)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
+    directory(a) {
+      if (a.keys) return { notice: '', accounts: [...new Set(a.keys)].filter((k) => w.accounts.some((x) => x.key === k)).map((k) => prof(k)) };
+      const q = (a.q || '').toLowerCase(); return { notice: '', accounts: w.accounts.filter((x) => !q || x.handle.includes(q) || x.untrustedName.toLowerCase().includes(q)).slice(0, lim(a)).map((x) => prof(x.key)) }; },
     // RKUI3: answers at once; the network part finishes in the background (`w.delay.follow` makes the answer slow).
     follow(a) { const had = w.following.has(a.key); if (a.unfollow) w.following.delete(a.key); else w.following.add(a.key); change('profiles', 'feed', 'directory'); return { following: !a.unfollow, changed: had === !!a.unfollow, pending: had === !!a.unfollow }; },
     follows(a) {

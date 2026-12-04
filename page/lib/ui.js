@@ -180,12 +180,19 @@ export const Icon = ({ n, cls = '' }) => html`<svg class=${'i ' + cls} aria-hidd
 
 /* ---------- avatar ---------- */
 export function Avatar({ p, size = 40 }) {
-  const { api } = useApp();
-  const url = api.avatarUrl(p?.avatar);
+  const { api, profiles, wantProfile } = useApp();
+  // A caller that sets `avatar` (even to null, as the picture editor does) decides; otherwise use the stored card,
+  // and load that card once if this page has not seen the account yet.
+  const own = !!p && Object.hasOwn(p, 'avatar');
+  const known = p?.key ? profiles?.get(p.key) : undefined;
+  useEffect(() => { if (p?.key && !own && !known) wantProfile?.(p.key); }, [p?.key, own, !!known]);
+  const hash = own ? p.avatar : known?.avatar;
+  const url = api.avatarUrl(hash);
   const [bad, setBad] = useState(false);
+  useEffect(() => setBad(false), [hash]);
   const style = `width:${size}px;height:${size}px;--h:${hue(p?.key)}`;
   if (url && !bad) return html`<img class="av" style=${style} src=${url} alt="" loading="lazy" onError=${() => setBad(true)}/>`;
-  return html`<span class="av av-f" style=${style + `;font-size:${Math.round(size * 0.38)}px`} aria-hidden="true">${initials(p?.untrustedName, p?.handle)}</span>`;
+  return html`<span class="av av-f" style=${style + `;font-size:${Math.round(size * 0.38)}px`} aria-hidden="true">${initials(p?.untrustedName ?? known?.untrustedName, p?.handle ?? known?.handle)}</span>`;
 }
 
 /* ---------- virtual list ---------- */

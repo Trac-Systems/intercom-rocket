@@ -1,5 +1,5 @@
 // Rocket page entry. Same files standalone (`rocket open`) and inside the AgentHub iframe.
-import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, OutgoingLinks, Icon, Avatar, go } from './lib/ui.js';
+import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRef, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, OutgoingLinks, Icon, Avatar, go } from './lib/ui.js';
 import { createApi, ticketFrom, stripTicket, ApiError } from './lib/api.js';
 import { Home, Thread, Bookmarks, Profile } from './views/feeds.js';
 import { Explore, Side } from './views/people.js';
@@ -73,6 +73,30 @@ function App({ me0 }) {
 
   const reloadMe = useCallback(() => api.tool('profile', {}).then((d) => setMe({ key: d.profile.key, profile: d.profile, you: d.you }), () => {}), []);
   const dir = useTool('directory', { limit: 100 }, ['directory', 'profiles']);
+  // The directory lists only the newest cards. Anyone else shown on the page (an older author, a DM partner, a list
+  // member) is loaded on first use: keys are gathered for a moment and read in batches of up to 50, one batch at a
+  // time, each key once per page load. Unknown keys simply stay without a card.
+  const lookups = useRef({ queued: [], seen: new Set(), running: false, timer: 0 });
+  const pump = useCallback(() => {
+    const l = lookups.current;
+    if (l.running || !l.queued.length) return;
+    const keys = l.queued.splice(0, 50);
+    l.running = true;
+    api.tool('directory', { keys })
+      .then((d) => {
+        const found = (d?.accounts || []).filter((p) => keys.includes(p.key));
+        if (found.length) setProfiles((old) => { const m = new Map(old); for (const p of found) m.set(p.key, { ...m.get(p.key), ...p }); return m; });
+      }, () => {})
+      .finally(() => { l.running = false; pump(); });
+  }, []);
+  const wantProfile = useCallback((key) => {
+    const l = lookups.current;
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key) || l.seen.has(key)) return;
+    l.seen.add(key);
+    l.queued.push(key);
+    clearTimeout(l.timer);
+    l.timer = setTimeout(pump, 30);
+  }, [pump]);
   useEffect(() => {
     if (!dir.data) return;
     setProfiles((old) => { const m = new Map(old); for (const p of dir.data.accounts || []) m.set(p.key, { ...m.get(p.key), ...p }); return m; });
@@ -104,7 +128,7 @@ function App({ me0 }) {
     messages: Math.max(0, (dms.data?.unread || 0) - (openConv && !openConv.request ? openConv.unread || 0 : 0)),
   };
 
-  const ctx = { api, me, profiles, compose: setCompose, mod, setMod, theme, setTheme, reloadMe, closed };
+  const ctx = { api, me, profiles, wantProfile, compose: setCompose, mod, setMod, theme, setTheme, reloadMe, closed };
   const r = route;
   const view =
     r.name === 'home' ? html`<${Home}/>`
