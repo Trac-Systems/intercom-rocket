@@ -138,6 +138,35 @@ export function listening(n, locale) {
   return new Intl.NumberFormat(locale).format(c) + ' listening';
 }
 
+/**
+ * Listeners to show: never anyone on stage, each person once (the node's preview should already be clean; this keeps
+ * the room right if a stale preview arrives while roles change).
+ */
+export function listeners(relay) {
+  if (!relay) return [];
+  const on = new Set(stage(relay).map((p) => p.key));
+  const seen = new Set();
+  return (relay.listenersPreview || []).filter((p) => p?.key && !on.has(p.key) && !seen.has(p.key) && seen.add(p.key));
+}
+
+/**
+ * A Relay notification row (node `notifications`: `{id, kind, key, at, relay}`). Invite ids are
+ * `<relay>/relay_invite/<epoch>`; reminder ids end in `/live` or `/scheduled/<startsAt ISO>`.
+ * `relay` is the `relay_show` result (or null while loading); `gone` = the node no longer knows the Relay.
+ */
+export function relayNote(n, relay, { gone = false, now = Date.now() } = {}) {
+  const tail = String(n?.id || '').split('/relay_reminder/')[1] || '';
+  const type = n?.kind === 'relay_invite' ? 'invite' : tail === 'live' ? 'live' : tail.startsWith('scheduled/') ? 'scheduled' : 'reminder';
+  const fromId = type === 'scheduled' ? tail.slice('scheduled/'.length) : '';
+  const startsAt = fromId && Number.isFinite(Date.parse(fromId)) ? fromId : relay?.startsAt || null;
+  const state = gone ? 'gone' : relay?.state || (relay === null ? 'loading' : 'unknown');
+  const join = state === 'live' || state === 'reconnecting';
+  const closed = state === 'ended' || state === 'cancelled' || state === 'gone';
+  // "starts now" while the start is within 15 minutes and the Relay is still open; otherwise the local time.
+  const soon = !!startsAt && !closed && Math.abs(now - Date.parse(startsAt)) < 15 * MIN;
+  return { type, startsAt, state, join, closed, soon };
+}
+
 /** Everyone on stage in order: host, co-hosts, speakers, each with its role. */
 export function stage(relay) {
   if (!relay) return [];

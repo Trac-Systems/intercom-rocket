@@ -110,15 +110,26 @@ test('listener: keep a copy, request to speak, accepted, recorded mic confirm on
   await pg.locator('.rb.mic').click();
   await pg.getByRole('button', { name: 'Turn on mic' }).click();
   await pg.waitForSelector('.rb.mic.on');
+  // My mic state reaches the node through `relay_mute {id}` (no key = toggle my own mute).
+  const muteCalls = () => w.calls.filter(([op, a]) => op === 'relay_mute' && !a.key).length;
+  assert.ok(await until(() => !r.muted.has(w.me.key)));
   await pg.locator('.rb.mic').click();
   await pg.waitForSelector('.rb.mic:not(.on)');
+  assert.ok(await until(() => r.muted.has(w.me.key)), 'mic off = muted on the node');
+  const n = muteCalls();
   await pg.locator('.rb.mic').click();
   await pg.waitForSelector('.rb.mic.on');
+  assert.ok(await until(() => !r.muted.has(w.me.key)), 'mic on again = unmuted by the same toggle');
+  assert.equal(muteCalls(), n + 1);
   assert.equal(await pg.locator('dialog.small[open]').count(), 0, 'confirmed once for this Relay');
-  // A host mutes me: the mic goes off and I am told.
+  // A host mutes me: the mic goes off and I am told; turning it on again unmutes me with the toggle.
   dev.mute_me(ids.voice);
   await pg.waitForSelector('.rb.mic:not(.on)');
   await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent.includes('muted'));
+  await pg.locator('.rb.mic').click();
+  await pg.waitForSelector('.rb.mic.on');
+  assert.ok(await until(() => !r.muted.has(w.me.key)));
+  assert.ok(!w.calls.some(([op]) => op === 'relay_dev_mic'), 'no fixture-only mic tool');
   assert.deepEqual(pg.errors, []);
   await close();
 });
@@ -177,6 +188,34 @@ test('video room: grid with the active speaker large, camera frames drawn, my ca
   assert.ok(drawn, 'the fake frame is on the canvas');
   const main1 = await pg.getAttribute('.vt.main canvas', 'aria-label');
   assert.ok(await until(async () => (await pg.getAttribute('.vt.main canvas', 'aria-label')) !== main1, 9000), 'the large tile follows the speaker');
+  assert.deepEqual(pg.errors, []);
+  await close();
+});
+
+test('listeners: nobody on stage is listed as a listener; "You" once, in my role', async () => {
+  const { pg, ids, w, dev, close } = await fresh({ device: PHONE });
+  const names = async () => pg.locator('.lsn-row .lsn-i').allInnerTexts();
+  await join(pg, ids.video);
+  await pg.waitForSelector('.lsn-row');
+  const r = w.relays.get(ids.video);
+  const stageNames = [r.host, ...r.cohosts, ...r.speakers].map((k) => w.byKey.get(k).untrustedName);
+  let l = (await names()).map((x) => x.trim());
+  for (const n of stageNames) assert.ok(!l.includes(n), n + ' is on stage, not a listener');
+  assert.equal(l.filter((x) => x === 'You').length, 1, 'I am a listener here, once');
+  // Even if a node sends a stale preview with stage people in it, the room keeps them out.
+  w.relayStalePreview = true;
+  r.listeners.unshift(r.host, r.speakers[0]);
+  dev.touch(ids.video);
+  assert.ok(await until(async () => w.calls.filter(([op]) => op === 'relay_show').length > 0));
+  await pg.waitForTimeout(700);
+  l = (await names()).map((x) => x.trim());
+  for (const n of stageNames) assert.ok(!l.includes(n), n + ' is on stage, not a listener (stale preview)');
+  // The host makes me a speaker (the stale preview still lists me): I show once, on stage, as "You".
+  r.speakers.push(w.me.key);
+  dev.touch(ids.video);
+  await pg.waitForFunction(() => ![...document.querySelectorAll('.lsn-row .lsn-i')].some((e) => e.textContent.trim() === 'You'));
+  const youOnStage = await pg.locator('.vidgrid .vt, .vidgrid .vt.off').filter({ hasText: 'You' }).count();
+  assert.equal(youOnStage, 1, '"You" once, on stage');
   assert.deepEqual(pg.errors, []);
   await close();
 });
@@ -364,3 +403,57 @@ test('CSP: same-origin WebSocket allowed by connect-src, other origins refused',
   assert.ok(v.seen.some((x) => /127\.0\.0\.1:1|threw-other/.test(x)), 'another origin is refused: ' + v.seen.join(','));
   await close();
 });
+
+/** Scroll the (virtual) notifications list until a row with `text` is on screen. */
+async function noteRow(pg, text) {
+  for (let i = 0; i < 80; i++) {
+    const row = pg.locator('.rnote', { hasText: text });
+    if (await row.count()) { await row.first().scrollIntoViewIfNeeded(); return row.first(); }
+    await pg.mouse.wheel(0, 700); await pg.waitForTimeout(80);
+  }
+  throw new Error('no notification row: ' + text);
+}
+
+for (const [label, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
+  test(`notifications (${label}): Relay invites and reminders, Join only while live, closed and gone Relays`, async () => {
+    const { pg, ids, w, dev, close } = await fresh({ device, timezoneId: 'America/Los_Angeles' });
+    await go(pg, 'notifications');
+    const invite = await noteRow(pg, 'invited you to a private Relay');
+    assert.match(await invite.innerText(), /Inês Duarte invited you to a private Relay/);
+    assert.match(await invite.innerText(), /Crypto circle: X-Wing in practice/);
+    assert.ok(await invite.evaluate((el) => el.classList.contains('k-relay_invite')));
+    const live = await noteRow(pg, 'is live now');
+    assert.match(await live.innerText(), /Office hours: blind relays.* is live now/);
+    assert.equal(await live.getByRole('button', { name: 'Join' }).count(), 1);
+    const late = await noteRow(pg, 'Weekly node check-in');
+    assert.match(await late.innerText(), /Weekly node check-in starts now/);
+    assert.match(await late.innerText(), /Waiting for the host to start/);
+    assert.equal(await late.getByRole('button', { name: 'Join' }).count(), 0, 'a Relay that has not started has no Join');
+    // Join from the invite opens the private room.
+    await invite.getByRole('button', { name: 'Join' }).click();
+    await pg.waitForSelector('.room-d[open] .room-bar');
+    assert.match(await pg.locator('.room-d[open]').innerText(), /Crypto circle/);
+    await pg.getByRole('button', { name: 'Minimize' }).click();
+    await pg.waitForSelector('.dock');
+    // Further down: an ended Relay (scheduled-time reminder), a cancelled private Relay, a Relay the node no longer has.
+    const ended = await noteRow(pg, 'Local-first social');
+    const startedAt = w.relays.get(ids.ended).startedAt;
+    assert.ok((await ended.innerText()).includes('starts at ' + whenLabel(startedAt, { timeZone: 'America/Los_Angeles', locale: 'en-US' })), await ended.innerText());
+    assert.match(await ended.innerText(), /Ended/);
+    assert.equal(await ended.getByRole('button', { name: 'Join' }).count(), 0);
+    const cancelled = await noteRow(pg, 'Key ceremony dry run');
+    assert.match(await cancelled.innerText(), /Felix Brandt invited you to a private Relay[\s\S]*Key ceremony dry run[\s\S]*Cancelled/);
+    assert.equal(await cancelled.getByRole('button', { name: 'Join' }).count(), 0);
+    const gone = await noteRow(pg, 'This Relay is gone');
+    assert.match(await gone.innerText(), /Kofi Mensah invited you to a private Relay/);
+    assert.equal(await gone.getByRole('button', { name: 'Join' }).count(), 0);
+    // When the live Relay ends, its reminder drops Join (the `relays` area refreshes the cached row).
+    dev.end(ids.voice);
+    await pg.evaluate(() => scrollTo(0, 0));
+    const live2 = await noteRow(pg, 'is live now');
+    assert.ok(await until(async () => (await live2.getByRole('button', { name: 'Join' }).count()) === 0 && /Ended/.test(await live2.innerText())), await live2.innerText());
+    // The gone Relay answers 404 (not_found) to relay_show; the browser logs that. Nothing else may fail.
+    assert.deepEqual(pg.errors.filter((e) => !/status of 404/.test(e)), []);
+    await close();
+  });
+}

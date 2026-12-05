@@ -88,3 +88,30 @@ test('media errors have a plain fix, including AgentHub', () => {
   assert.match(mediaError('denied', 'camera').fix, /camera/);
   assert.ok(mediaError('weird').fix);
 });
+
+test('relayNote: invite / live / scheduled reminders, Join only while live, closed and gone Relays', async () => {
+  const { relayNote } = await import('../lib/relay-format.js');
+  const now = Date.parse('2026-12-06T04:05:00Z');
+  const live = { id: 'r1', state: 'live', startsAt: '2026-12-06T04:00:00Z' };
+  const inv = relayNote({ id: 'r1/relay_invite/3', kind: 'relay_invite' }, live, { now });
+  assert.deepEqual([inv.type, inv.join, inv.closed], ['invite', true, false]);
+  const rl = relayNote({ id: 'r1/relay_reminder/live', kind: 'relay_reminder' }, live, { now });
+  assert.equal(rl.type, 'live');
+  const sch = relayNote({ id: 'r1/relay_reminder/scheduled/2026-12-06T04:00:00.000Z', kind: 'relay_reminder' }, { ...live, state: 'scheduled' }, { now });
+  assert.deepEqual([sch.type, sch.startsAt, sch.soon, sch.join], ['scheduled', '2026-12-06T04:00:00.000Z', true, false]);
+  const old = relayNote({ id: 'r1/relay_reminder/scheduled/2026-12-06T01:00:00.000Z', kind: 'relay_reminder' }, { ...live, state: 'ended' }, { now });
+  assert.deepEqual([old.soon, old.closed, old.join, old.state], [false, true, false, 'ended']);
+  const gone = relayNote({ id: 'r9/relay_invite/1', kind: 'relay_invite' }, null, { gone: true, now });
+  assert.deepEqual([gone.state, gone.closed, gone.join], ['gone', true, false]);
+  assert.equal(relayNote({ id: 'r1/relay_invite/1', kind: 'relay_invite' }, { state: 'cancelled' }).join, false);
+  assert.equal(relayNote({ id: 'r1/relay_invite/1', kind: 'relay_invite' }, null).state, 'loading');
+});
+
+test('listeners: nobody on stage, each person once', async () => {
+  const { listeners } = await import('../lib/relay-format.js');
+  const r = { host: { key: 'h' }, cohosts: [{ key: 'c' }], speakers: [{ key: 's' }], me: { key: 'me', role: 'speaker' },
+    listenersPreview: [{ key: 'me' }, { key: 'h' }, { key: 'a' }, { key: 's' }, { key: 'c' }, { key: 'a' }, { key: 'b' }] };
+  assert.deepEqual(listeners({ ...r, speakers: [{ key: 's' }, { key: 'me' }] }).map((p) => p.key), ['a', 'b']);
+  assert.deepEqual(listeners(r).map((p) => p.key), ['me', 'a', 'b']);
+  assert.deepEqual(listeners(null), []);
+});

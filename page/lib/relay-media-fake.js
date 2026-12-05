@@ -173,8 +173,8 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
   async function setMic(on) {
     if (on && !granted.mic) await grant('mic');
     state.mic = !!on;
-    // The fixture keeps `me.muted` in step (the real engine tells the node over the room socket).
-    if (state.relayId) { lastMuted = !on; api.tool('relay_dev_mic', { id: state.relayId, on: !!on }).catch(() => {}); }
+    // The page keeps `me.muted` in step with `relay_mute {id}` (a toggle); my own change is not a host mute.
+    if (state.relayId) lastMuted = !on;
     if (state.relayId) emit('status', { state: state.status, latencyMs: 180, peers: 6, relayed: false });
   }
   async function setCamera(on) {

@@ -164,7 +164,18 @@ export async function setMic(on, { confirmed = false } = {}) {
   try {
     await engine.setMic(on);
     patch({ mic: !!engine.state.mic, mediaErr: null });
-  } catch (e) { patch({ mic: false, mediaErr: { code: e?.code || 'error', what: 'mic' } }); }
+  } catch (e) { patch({ mic: false, mediaErr: { code: e?.code || 'error', what: 'mic' } }); return; }
+  await syncMute(!!engine.state.mic);
+}
+
+/** `relay_mute {id}` without `key` toggles my own mute on the node: call it when the node's state differs. */
+async function syncMute(micOn) {
+  const r = S.relay;
+  if (!api || !r || !onStage(r) || !!r.me?.muted !== micOn) return;
+  try {
+    const d = await api.tool('relay_mute', { id: r.id });
+    if (S.id === r.id && d?.relay) patch({ relay: d.relay });
+  } catch { refresh(); }
 }
 export async function setCamera(on) {
   if (!engine || !S.relay) return;
