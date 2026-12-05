@@ -8,6 +8,9 @@ import { Lists, Communities } from './views/groups.js';
 import { Agent, Settings } from './views/agent.js';
 import { HoverCard, Follows } from './views/accounts.js';
 import { ComposeModal } from './views/post.js';
+import { RelayPage } from './views/relay.js';
+import { RelayHost } from './views/relay-room.js';
+import { Replay } from './views/relay-replay.js';
 import { at } from './lib/format.js';
 import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
 import { rememberRoute, takeRoute, noRoute, PENDING_MS } from './lib/pending.js';
@@ -146,8 +149,10 @@ function App({ me0 }) {
     : r.name === 'u' && (r.parts[2] === 'followers' || r.parts[2] === 'following') ? html`<${Follows} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} dir=${r.parts[2]}/>`
     : r.name === 'u' ? html`<${Profile} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : r.name === 'post' ? html`<${Thread} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} id=${r.parts[2]}/>`
+    : r.name === 'relay' && r.parts[2] === 'replay' ? html`<${Replay} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
+    : r.name === 'relay' ? html`<${RelayPage} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : html`<${Home}/>`;
-  const activeName = r.name === 'me' || ((r.name === 'p' || r.name === 'u') && r.parts[1] === me?.key) ? 'profile' : r.name === 'post' || r.name === 'p' || r.name === 'u' ? '' : r.name;
+  const activeName = r.name === 'me' || ((r.name === 'p' || r.name === 'u') && r.parts[1] === me?.key) ? 'profile' : r.name === 'post' || r.name === 'p' || r.name === 'u' || r.name === 'relay' ? '' : r.name;
   const wide = r.name === 'messages';
 
   const navItem = ([k, label, icon, href]) => html`<a key=${k} class=${'nav-i' + (activeName === k ? ' on' : '')} href=${'#/' + href} aria-current=${activeName === k ? 'page' : null}>
@@ -183,6 +188,7 @@ function App({ me0 }) {
       ${NAV.filter((n) => !BOTTOM.includes(n[0])).map(navItem)}</div></div>`}
     <button class="fab" aria-label="New post" onClick=${() => setCompose({ mode: 'post' })}><${Icon} n="feather"/></button>
     ${compose && html`<${ComposeModal} opts=${compose} onClose=${() => setCompose(null)}/>`}
+    <${RelayHost}/>
     <${HoverCard}/>
     <${OutgoingLinks}/>
     <${Toasts}/>

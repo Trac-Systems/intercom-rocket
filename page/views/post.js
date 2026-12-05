@@ -4,6 +4,7 @@ import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms
 import { firstUrl } from '../lib/accounts.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
 import { ShareButton } from './share.js';
+import { RelayCard, RelayButton } from './relay.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -477,7 +478,8 @@ export function Post({ post: p0, detail, line, under }) {
           ${post.editedAt && html`<span class="muted sm" data-tip=${'Edited ' + stamp(post.editedAt)} tabindex="0">· edited</span>`}
         </div>
         ${post.kind === 'reply' && post.parent && !detail && !line && post.parent.id !== under && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
-        ${post.untrustedText && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
+        ${post.untrustedText && !post.relay && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
+        ${post.relay?.id && html`<${RelayCard} post=${post}/>`}
         ${post.card && html`<${LinkCard} card=${post.card}/>`}
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}
@@ -553,6 +555,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
         <div class="cbar">
           <${EmojiButton} onPick=${(e) => insert(e)}/>
           ${mode === 'post' && !poll && html`<button class="iconbtn sm" aria-label="Add poll" data-tip="Poll" onClick=${() => setPoll({ options: ['', ''], hours: 24 })}><${Icon} n="poll"/></button>`}
+          ${mode === 'post' && !community && !poll && html`<${RelayButton} onBefore=${inline ? null : onDone}/>`}
           ${mode === 'edit' && html`<span class="info" tabindex="0" data-tip="Edits are signed and allowed for one hour after posting. Nodes that saw the original may keep it."><${Icon} n="info"/></span>`}
           <span class="grow"></span>
           <span class=${'left num' + (left < 0 ? ' over' : left < 40 ? ' warn' : '')} aria-live="polite">${left < 60 ? left : ''}</span>

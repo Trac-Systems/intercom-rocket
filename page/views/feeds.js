@@ -7,6 +7,7 @@ import { FollowButton, FollowsYou, Counts } from './accounts.js';
 import { at, shortKey, stamp } from '../lib/format.js';
 import { profileOf } from '../lib/accounts.js';
 import { ShareButton, copyText } from './share.js';
+import { LiveBar } from './relay.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
@@ -66,7 +67,7 @@ export function Home() {
   return html`<${Head} title="Home" tabs=${html`<div class="tabs" role="tablist" aria-label="Timeline">${TABS.map(([k, l]) =>
       html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => pick(k)}>${l}</button>`)}</div>`}/>
     <${Feed} key=${tab} args=${{ scope: tab }} empty=${empty} label=${TABS.find((t) => t[0] === tab)[1]}
-      top=${html`<div class="hide-phone"><${Composer} inline/></div>`}/>`;
+      top=${html`<${LiveBar}/><div class="hide-phone"><${Composer} inline/></div>`}/>`;
 }
 
 /** Sticky column header with optional back button and tabs. */

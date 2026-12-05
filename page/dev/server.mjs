@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fixture server for the Rocket page: serves page/ and a fake /api/v1 shaped like docs/API.md.
-// Dev and tests only. Usage: node dev/server.mjs [--port 59950] [--live] [--banner]  (--banner: node with banner support)
+// Dev and tests only. Usage: node dev/server.mjs [--port 59950] [--live] [--banner] [--quiet-relays]  (--banner: node with banner
+// support; --quiet-relays: no scripted Relay activity)
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
@@ -8,6 +9,7 @@ import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createWorld } from './fixtures.mjs';
 import { sha256 } from './avatars.mjs';
+import { addRelays } from './relays.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
@@ -458,7 +460,7 @@ export function makeTools(w, change) {
   return T;
 }
 
-export function startServer({ port = 59950, live = false, now, banner = false } = {}) {
+export function startServer({ port = 59950, live = false, now, banner = false, relays = true, relayAuto = false, realMedia = false } = {}) {
   const w = createWorld({ now });
   const tickets = new Set(), sessions = new Set(), streams = new Set();
   let revision = 1;
@@ -470,6 +472,10 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
   // Banner support is off like on Rocket 0.1.7; `--banner` or `world.bannerSupport = {room}` turns on the B1 shape.
   w.bannerSupport = banner ? { room: 64 * 1024 } : null;
   const T = makeTools(w, change);
+  // Relays (contract docs/RELAYS-CONTRACT.md): tools + the fake media engine's event feed; `relays: false` = a node
+  // without Relays (tools answer 404, like Rocket 0.1.15).
+  const R = relays ? addRelays(w, change) : null;
+  if (R) { Object.assign(T, R.tools); w.relayAuto = relayAuto; }
   // Only `profile` carries a real schema here (the page reads `set.banner` from it); others accept any object.
   const schemaOf = (name) => name !== 'profile' ? { type: 'object' } : { type: 'object', properties: { key: { type: 'string' }, handle: { type: 'string' }, set: { type: 'object', properties: {
     handle: { type: 'string' }, name: { type: 'string' }, bio: { type: 'string' }, links: { type: 'array' }, topics: { type: 'array' },
@@ -493,7 +499,7 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(`<!doctype html><meta charset="utf-8"><title>Hub</title><body style="margin:0;background:#0B0B0C;padding:16px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;gap:10px">
 <div style="height:96px;flex:none;border-bottom:1px solid #2A2A2E"></div>
-<iframe src="/#ticket=${newTicket()}" title="Rocket dashboard" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
+<iframe src="/#ticket=${newTicket()}" title="Rocket dashboard" allow="${url.searchParams.get('allow') ? 'microphone; camera; autoplay; fullscreen' : "microphone 'none'; camera 'none'"}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
  style="width:100%;flex:1;min-height:420px;border:1px solid #2A2A2E;border-radius:14px"></iframe></body>`);
       }
       if (p.startsWith('/api/v1/')) {
@@ -535,7 +541,9 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
         }
         throw E(404, 'not_found', 'Unknown route');
       }
-      const file = p === '/' ? '/index.html' : normalize(p);
+      // The fixture picks the fake media engine: lib/relay-media.js is served from lib/relay-media-fake.js (same
+      // interface, contract §4) unless `realMedia` asks for the real engine.
+      const file = p === '/' ? '/index.html' : p === '/lib/relay-media.js' && !realMedia ? '/lib/relay-media-fake.js' : normalize(p);
       if (!PUBLIC.test(file) || !SERVED.has(extname(file)) || file.includes('..')) { res.writeHead(404); return res.end('not found'); }
       const data = await readFile(join(ROOT, file));
       res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
@@ -550,13 +558,13 @@ export function startServer({ port = 59950, live = false, now, banner = false } 
   if (live) timer = setInterval(() => { const a = w.accounts[1 + Math.floor(Math.random() * (w.accounts.length - 1))]; w.mk(a, Date.now(), { untrustedText: 'Live fixture post ' + new Date().toLocaleTimeString() + ' #rocket' }); change('feed'); }, 20000);
 
   return new Promise((ok) => server.listen(port, '127.0.0.1', () => ok({
-    port: server.address().port, world: w, newTicket, change,
-    close: () => { clearInterval(timer); for (const s of streams) s.end(); server.closeAllConnections?.(); return new Promise((r) => server.close(r)); },
+    port: server.address().port, world: w, newTicket, change, relayDev: R?.dev,
+    close: () => { clearInterval(timer); R?.dev.stopAuto(); for (const s of streams) s.end(); server.closeAllConnections?.(); return new Promise((r) => server.close(r)); },
   })));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
-  const s = await startServer({ port: +arg('--port', 59950), live: process.argv.includes('--live'), banner: process.argv.includes('--banner') });
+  const s = await startServer({ port: +arg('--port', 59950), live: process.argv.includes('--live'), banner: process.argv.includes('--banner'), relayAuto: !process.argv.includes('--quiet-relays') });
   console.log(`Rocket fixture: http://127.0.0.1:${s.port}/#ticket=${s.newTicket()}`);
 }

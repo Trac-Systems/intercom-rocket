@@ -12,7 +12,9 @@ const lum = (hex) => { const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 
 const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
 
 const PAIRS = [['ink', 'bg', 7], ['ink', 'surface', 7], ['muted', 'bg', 4.5], ['muted', 'surface', 4.5], ['faint', 'bg', 4.5], ['faint', 'surface', 4.5],
-  ['accent', 'bg', 4.5], ['accent', 'surface', 4.5], ['agent', 'surface', 4.5], ['ok', 'bg', 4.5], ['bad', 'bg', 4.5], ['info', 'bg', 4.5], ['warn', 'bg', 4.5]];
+  ['accent', 'bg', 4.5], ['accent', 'surface', 4.5], ['agent', 'surface', 4.5], ['ok', 'bg', 4.5], ['bad', 'bg', 4.5], ['info', 'bg', 4.5], ['warn', 'bg', 4.5],
+  // Relays: speaking ring (non-text, WCAG 1.4.11 3:1), REC and the encrypted line on cards and sheets.
+  ['ring', 'bg', 3], ['ring', 'surface', 3], ['bad', 'surface', 4.5], ['ok', 'surface', 4.5], ['accent', 'surface-2', 4.5]];
 
 for (const [name, t] of [['dark', dark], ['light', light]]) {
   test(`contrast in ${name} theme`, () => {

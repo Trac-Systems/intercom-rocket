@@ -1,0 +1,418 @@
+// Relays: the room sheet (voice and video), host controls, people, comments, private info, the dock (mini player)
+// and local reminders. One Relay at a time (relay-store.js).
+import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
+import { ago, count, at } from '../lib/format.js';
+import { REACTIONS, ROLE_LABEL, stage, canModerate, onStage, listening, mediaError, loudest, whenLabel } from '../lib/relay-format.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec } from './relay-store.js';
+import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
+import { Rich } from './post.js';
+import { ShareButton } from './share.js';
+
+const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p?.key));
+
+/** Mounted once by the app: room sheet or dock, start sheet, reminders. */
+export function RelayHost() {
+  const { api } = useApp();
+  const s = useSession();
+  useAreas(['relays'], () => { if (session().id) refresh(); });
+  useReminders();
+  return html`<${Fragment}>
+    ${s.id && s.open && html`<${Room} key=${s.id}/>`}
+    ${s.id && !s.open && html`<${Dock}/>`}
+    ${s.start && html`<${RelayStartModal} onClose=${() => patch({ start: null })}/>`}
+  <//>`;
+}
+
+/* ---------- room ---------- */
+function Room() {
+  const { api, me } = useApp();
+  const s = useSession();
+  const d = useRef(null);
+  const r = s.relay;
+  useEffect(() => {
+    const el = d.current;
+    const prev = /** @type {HTMLElement} */ (document.activeElement);
+    el.showModal();
+    el.querySelector('.room-h .iconbtn')?.focus();
+    return () => { if (el.open) el.close(); if (prev?.isConnected) prev.focus?.(); };
+  }, []);
+  const minimize = () => patch({ open: false });
+  const [ask, setAsk] = useState(null);
+  const mod = canModerate(r);
+  const role = r?.me?.role;
+  const live = s.status === 'live' || s.status === 'reconnecting';
+  const panel = s.panel;
+  return html`<dialog class=${'room-d' + (panel === 'comments' ? ' with-panel' : '')} ref=${d} aria-labelledby="room-title"
+      onCancel=${(e) => { e.preventDefault(); minimize(); }}>
+    <div class="room">
+      <section class="room-main">
+        <header class="room-h">
+          <button class="iconbtn" aria-label="Minimize" data-tip="Minimize" onClick=${minimize}><${Icon} n="down"/></button>
+          <div class="rh-mid">${r && html`<${RelayBadges} relay=${r} live=${live && !s.ended}/>`}${r && html`<span class="muted sm num rh-count">${listening(r.listenerCount)}</span>`}</div>
+          ${r && html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
+            ${r.audience === 'private' && html`<button role="menuitem" onClick=${() => { close(false); setAsk('info'); }}><${Icon} n="lock"/>Encryption and limits</button>`}
+            <button role="menuitem" onClick=${() => { close(false); patch({ panel: 'people' }); }}><${Icon} n="users"/>People</button>
+            <button role="menuitem" onClick=${() => { close(false); minimize(); go('settings/relays'); }}><${Icon} n="settings"/>Relay settings</button>
+          </div>`}<//>`}
+        </header>
+        ${r ? html`<h2 id="room-title" class="room-t">${r.title}</h2>` : html`<h2 id="room-title" class="room-t muted">Relay</h2>`}
+        ${r?.audience === 'private' && html`<button class="e2e" onClick=${() => setAsk('info')}><${Icon} n="lock"/>End-to-end encrypted · post-quantum<${Icon} n="info"/></button>`}
+        <${RoomState} s=${s}/>
+        ${r && !s.ended && html`<${Fragment}>
+          ${s.mediaErr && html`<${MediaError} err=${s.mediaErr}/>`}
+          ${r.record && role !== 'host' && html`<div class="keep"><div><b>Keep a copy</b><span class="muted sm"> (helps others replay)</span>
+              <div class="muted sm">Saved on your node under your storage cap. You can delete your copy; copies other people keep cannot be deleted.</div></div>
+            <${Switch} on=${!!r.me?.keeping} label="Keep a copy (helps others replay)" onChange=${(on) => act(() => api.tool('relay_keep', { id: r.id, on }), on ? 'Keeping a copy' : 'Not keeping a copy').then(refresh)}/></div>`}
+          ${mod && r.requests?.length > 0 && html`<button class="reqbar" onClick=${() => patch({ panel: 'people', peopleTab: 'requests' })}>
+            <${Faces} people=${r.requests} size=${22} max=${3}/><b>${r.requests.length} ${r.requests.length === 1 ? 'request' : 'requests'} to speak</b><span class="grow"></span><span class="lnk">Review</span></button>`}
+          <div class="room-body">
+            ${r.kind === 'video' ? html`<${VideoGrid} r=${r}/>` : html`<${VoiceGrid} r=${r}/>`}
+            <${Listeners} r=${r}/>
+          </div>
+          <${LaneBursts} r=${r}/>
+          <${Bar} r=${r} onEnd=${() => setAsk('end')}/>
+        <//>`}
+      </section>
+      ${panel === 'comments' && r && html`<${Comments} r=${r}/>`}
+    </div>
+    ${panel === 'people' && r && html`<${People} r=${r} onClose=${() => patch({ panel: null, peopleTab: null })}/>`}
+    ${ask === 'info' && r && html`<${PrivateInfo} r=${r} onClose=${() => setAsk(null)}/>`}
+    ${ask === 'end' && r && html`<${Confirm} title="End this Relay?" action="End Relay" danger onClose=${() => setAsk(null)}
+      body=${'Everyone leaves the room and it can’t be restarted.' + (r.record ? ' The recording stays available from people who keep a copy.' : '')}
+      onYes=${() => act(() => api.tool('relay_end', { id: r.id }), 'Relay ended').then((x) => { if (x) { patch({ ended: true, status: 'ended', mic: false }); refresh(); } })}/>`}
+    ${s.confirmRec && html`<${Modal} title="This Relay is recorded" cls="small" onClose=${() => patch({ confirmRec: false })}>
+      <p>This Relay is recorded. Copies other people keep cannot be deleted.</p>
+      <div class="row end gap"><button class="btn ghost" onClick=${() => patch({ confirmRec: false })}>Not now</button>
+        <button class="btn primary" onClick=${() => { rememberRec(r.id); patch({ confirmRec: false }); setMic(true, { confirmed: true }); }}>Turn on mic</button></div>
+    <//>`}
+  </dialog>`;
+}
+
+function RoomState({ s }) {
+  const { api } = useApp();
+  if (s.status === 'unavailable') return html`<div class="room-msg" role="alert"><b>Relays aren’t available on this node yet</b><span class="muted">Update Rocket to join Relays.</span>
+    <button class="btn ghost sm" onClick=${leaveRelay}>Close</button></div>`;
+  if (s.status === 'failed') return html`<div class="room-msg" role="alert"><b>Couldn’t join this Relay</b><span class="muted">${s.error?.message || 'Try again in a moment.'}</span>
+    <div class="row gap"><button class="btn ghost sm" onClick=${leaveRelay}>Close</button></div></div>`;
+  if (s.ended) {
+    const rec = s.relay?.recording;
+    return html`<div class="room-msg ended" role="status"><b>This Relay has ended</b>
+      <span class="muted">${rec?.available ? 'The recording is ready. People who keep a copy help others replay it.' : s.relay?.record ? 'The recording will be ready in a moment.' : 'It wasn’t recorded.'}</span>
+      <div class="row gap">${rec?.available && html`<button class="btn primary sm" onClick=${() => { const id = s.id; leaveRelay(); go('relay/' + encodeURIComponent(id) + '/replay'); }}><${Icon} n="play"/>Play recording</button>`}
+        <button class="btn ghost sm" onClick=${leaveRelay}>Close</button></div></div>`;
+  }
+  if (!s.relay || s.status === 'connecting') return html`<div class="room-msg" role="status" aria-live="polite"><${Loading}/><span class="muted">Connecting…</span></div>`;
+  if (s.status === 'reconnecting') return html`<div class="room-note" role="status"><${Icon} n="clock"/>Reconnecting… audio continues when the connection is back.</div>`;
+  return null;
+}
+
+function MediaError({ err }) {
+  const m = mediaError(err.code, err.what === 'camera' ? 'camera' : 'microphone');
+  return html`<div class=${'merr' + (err.code === 'frame_blocked' ? ' hub' : '')} role="alert">
+    <${Icon} n=${err.what === 'camera' ? 'videooff' : 'micoff'}/>
+    <div class="grow"><b>${m.title}</b><div class="sm">${m.fix}</div></div>
+    <div class="merr-b"><button class="btn sm ghost" onClick=${() => (err.what === 'camera' ? setCamera(true) : setMic(true, { confirmed: true }))}>Try again</button>
+      <button class="iconbtn" aria-label="Dismiss" onClick=${() => patch({ mediaErr: null })}><${Icon} n="x"/></button></div>
+  </div>`;
+}
+
+/* ---------- stage ---------- */
+function VoiceGrid({ r }) {
+  const people = stage(r);
+  return html`<div class="vgrid" role="list" aria-label="Speakers">${people.map((p) => html`<${Tile} key=${p.key} r=${r} p=${p}/>`)}</div>`;
+}
+
+function Tile({ r, p, size = 64 }) {
+  const { me } = useApp();
+  const s = useSession();
+  const ring = useLevelRef(p.key);
+  const mine = p.key === me?.key;
+  const muted = mine ? !s.mic : !!p.muted;
+  return html`<div class="rtile" role="listitem">
+    <div class="t-ring" ref=${ring}>
+      <${PersonMenu} r=${r} p=${p} label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}${muted ? ', muted' : ''}`}>
+        <${Avatar} p=${p} size=${size}/>
+      <//>
+      ${muted && html`<span class="t-mute" aria-hidden="true"><${Icon} n="micoff"/></span>`}
+      <${TileBursts} k=${p.key}/>
+    </div>
+    <span class="t-name clamp">${mine ? 'You' : nameOf(p)}${p.authorKind === 'agent' ? '' : ''}</span>
+    <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>
+  </div>`;
+}
+
+function VideoGrid({ r }) {
+  const { me } = useApp();
+  const s = useSession();
+  const speaking = useSpeaking();
+  const people = stage(r);
+  const camOn = (p) => (p.key === me?.key ? s.camera : !!p.camera);
+  const cams = people.filter(camOn).map((p) => p.key);
+  const [active, setActive] = useState(null);
+  useEffect(() => {
+    const k = loudest(currentLevels(), cams);
+    if (k && k !== active) setActive(k);
+    else if (!cams.includes(active)) setActive(cams[0] || null);
+  }, [speaking.join(','), cams.join(',')]);
+  return html`<div class=${'vidgrid' + (active ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => camOn(p)
+    ? html`<${VideoTile} key=${p.key} r=${r} p=${p} main=${p.key === active}/>`
+    : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${48}/></div>`)}</div>`;
+}
+
+function VideoTile({ r, p, main }) {
+  const { me } = useApp();
+  const s = useSession();
+  const c = useRef(null);
+  const ring = useLevelRef(p.key);
+  useEffect(() => { const e = getEngine(); e?.attachVideo(p.key, c.current); return () => e?.attachVideo(p.key, null); }, [p.key]);
+  const mine = p.key === me?.key;
+  const muted = mine ? !s.mic : !!p.muted;
+  return html`<div class=${'vt' + (main ? ' main' : '')} role="listitem" ref=${ring}>
+    <canvas ref=${c} aria-label=${'Video of ' + nameOf(p)} role="img"></canvas>
+    <div class="vt-cap"><${PersonMenu} r=${r} p=${p} cls="vt-name" label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}`}><span class="clamp">${mine ? 'You' : nameOf(p)}</span><//>
+      <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>${muted && html`<${Icon} n="micoff"/>`}</div>
+    <${TileBursts} k=${p.key}/>
+  </div>`;
+}
+
+/** Listener avatars under the stage. */
+function Listeners({ r }) {
+  const { me } = useApp();
+  const more = Math.max(0, (r.listenerCount || 0) - (r.listenersPreview || []).length);
+  return html`<div class="lsn">
+    <div class="lsn-h"><b>Listeners</b><span class="muted sm num">${count(r.listenerCount) || '0'}</span></div>
+    ${(r.listenersPreview || []).length ? html`<div class="lsn-row" role="list" aria-label="Listeners">${r.listenersPreview.map((p) => html`<div class="lsn-i" role="listitem" key=${p.key}>
+        <${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} label=${nameOf(p) + ', listener'}><${Avatar} p=${p} size=${40}/><//>
+        <span class="sm clamp">${p.key === me?.key ? 'You' : nameOf(p)}</span></div>`)}
+      ${more > 0 && html`<button class="lsn-more" onClick=${() => patch({ panel: 'people', peopleTab: 'listeners' })} aria-label=${'Show listeners, ' + count(more) + ' more'}>+${count(more)}</button>`}</div>`
+      : html`<p class="muted sm">No listeners yet. Share the Relay to invite people.</p>`}
+  </div>`;
+}
+
+/** Click an avatar: profile, and host controls for hosts and co-hosts. */
+function PersonMenu({ r, p, label, children, cls = 't-av' }) {
+  const { api, me } = useApp();
+  const [ask, setAsk] = useState(null);
+  const myRole = r.me?.role;
+  const mod = canModerate(r);
+  const self = p.key === me?.key;
+  const tool = (op, args, ok) => act(() => api.tool(op, { id: r.id, ...args }), ok).then((x) => { if (x) refresh(); return x; });
+  const items = (close) => {
+    const out = [html`<button role="menuitem" onClick=${() => { close(false); patch({ open: false }); go('p/' + p.key); }}><${Icon} n="user"/>View profile</button>`];
+    if (mod && !self && p.role !== 'host') {
+      if (p.role === 'listener') out.push(html`<button role="menuitem" onClick=${() => { close(); tool('relay_role', { key: p.key, role: 'speaker' }, 'Invited to speak'); }}><${Icon} n="mic"/>Invite to speak</button>`);
+      if (p.role === 'speaker' && myRole === 'host') out.push(html`<button role="menuitem" disabled=${(r.cohosts || []).length >= 2} onClick=${() => { close(); tool('relay_role', { key: p.key, role: 'cohost' }, 'Made co-host'); }}><${Icon} n="shield"/>Make co-host</button>`);
+      if (p.role === 'cohost' && myRole === 'host') out.push(html`<button role="menuitem" onClick=${() => { close(); tool('relay_role', { key: p.key, role: 'speaker' }, 'Now a speaker'); }}><${Icon} n="mic"/>Make speaker</button>`);
+      if ((p.role === 'speaker' || p.role === 'cohost') && !(p.role === 'cohost' && myRole !== 'host')) {
+        if (!p.muted) out.push(html`<button role="menuitem" onClick=${() => { close(); tool('relay_mute', { key: p.key }, 'Muted ' + nameOf(p)); }}><${Icon} n="micoff"/>Mute</button>`);
+        out.push(html`<button role="menuitem" onClick=${() => { close(); tool('relay_role', { key: p.key, role: 'listener' }, 'Moved to listeners'); }}><${Icon} n="down"/>Back to listener</button>`);
+      }
+      if (!(p.role === 'cohost' && myRole !== 'host')) out.push(html`<button role="menuitem" class="danger" onClick=${() => { close(false); setAsk('remove'); }}><${Icon} n="block"/>Remove from Relay</button>`);
+    }
+    return out;
+  };
+  return html`<${Fragment}>
+    <${Pop} label=${label} cls=${cls} btn=${children}>${(close) => html`<div class="menu" role="menu">${items(close)}</div>`}<//>
+    ${ask === 'remove' && html`<${RemoveAsk} r=${r} p=${p} onClose=${() => setAsk(null)} onYes=${(block) => tool('relay_remove', { key: p.key, block }, block ? 'Removed and blocked from this Relay' : 'Removed')}/>`}
+  <//>`;
+}
+
+function RemoveAsk({ r, p, onClose, onYes }) {
+  const [block, setBlock] = useState(true);
+  return html`<${Modal} title=${'Remove ' + nameOf(p) + '?'} cls="small" onClose=${onClose}>
+    <p class="muted">They leave this Relay now.</p>
+    <label class="checkrow"><input type="checkbox" checked=${block} onChange=${(e) => setBlock(e.target.checked)}/> Also block them from rejoining this Relay</label>
+    <div class="row end gap"><button class="btn ghost" onClick=${onClose}>Cancel</button><button class="btn danger" onClick=${() => { onYes(block); onClose(); }}>Remove</button></div>
+  <//>`;
+}
+
+/* ---------- reactions ---------- */
+function TileBursts({ k }) {
+  const s = useSession();
+  const mine = s.bursts.filter((b) => b.key === k);
+  return mine.length ? html`<span class="bursts" aria-hidden="true">${mine.map((b, i) => html`<span key=${b.id} class="burst" style=${`--i:${i % 4}`}>${b.emoji}</span>`)}</span>` : null;
+}
+/** Reactions from listeners (not on stage) rise from the corner. */
+function LaneBursts({ r }) {
+  const s = useSession();
+  const onStageKeys = new Set(stage(r).map((p) => p.key));
+  const lane = s.bursts.filter((b) => !onStageKeys.has(b.key));
+  return html`<div class="lane" aria-hidden="true">${lane.map((b, i) => html`<span key=${b.id} class="burst" style=${`--i:${i % 5}`}>${b.emoji}</span>`)}</div>`;
+}
+
+/* ---------- bottom bar ---------- */
+function Bar({ r, onEnd }) {
+  const { api } = useApp();
+  const s = useSession();
+  const role = r.me?.role;
+  const speaker = onStage(r);
+  const pending = canModerate(r) ? (r.requests || []).length : 0;
+  const share = r.post && r.audience === 'public' ? { key: r.post.key, id: r.post.id, channel: 'soc/u/' + r.post.key, untrustedText: r.title, handle: r.host?.handle } : null;
+  const req = (on) => act(() => api.tool('relay_request', { id: r.id, on }), on ? 'Request sent' : 'Request cancelled').then(refresh);
+  return html`<footer class="room-bar">
+    ${speaker && html`<button class=${'rb mic' + (s.mic ? ' on' : '')} aria-pressed=${s.mic} onClick=${() => setMic(!s.mic)} aria-label=${s.mic ? 'Turn microphone off' : 'Turn microphone on'}>
+      <${Icon} n=${s.mic ? 'mic' : 'micoff'}/><span class="rb-l">${s.mic ? 'Mic on' : 'Mic off'}</span></button>`}
+    ${speaker && r.kind === 'video' && html`<button class=${'rb' + (s.camera ? ' on' : '')} aria-pressed=${s.camera} onClick=${() => setCamera(!s.camera)} aria-label=${s.camera ? 'Turn camera off' : 'Turn camera on'}>
+      <${Icon} n=${s.camera ? 'video' : 'videooff'}/><span class="rb-l">Camera</span></button>`}
+    ${role === 'listener' && html`<button class=${'rb req' + (r.me.requested ? ' on' : '')} aria-pressed=${!!r.me.requested} onClick=${() => req(!r.me.requested)}>
+      <${Icon} n="hand"/><span class="rb-l">${r.me.requested ? 'Cancel request' : 'Request to speak'}</span></button>`}
+    <span class="grow"></span>
+    <button class="rb icon" aria-label=${'People' + (pending ? `, ${pending} requests` : '')} data-tip="People" onClick=${() => patch({ panel: 'people', peopleTab: pending ? 'requests' : null })}>
+      <${Icon} n="users"/>${pending > 0 && html`<span class="nbadge">${pending}</span>`}</button>
+    <${Pop} label="React" tip="React" cls="rb icon" btn=${html`<${Icon} n="smile"/>`}>${(close) => html`<div class="reacts" role="menu">${REACTIONS.map((e) => html`<button role="menuitem" key=${e} aria-label=${'React ' + e}
+      onClick=${() => { act(() => api.tool('relay_react', { id: r.id, emoji: e })); close(false); }}>${e}</button>`)}</div>`}<//>
+    <button class=${'rb icon' + (s.panel === 'comments' ? ' on' : '')} aria-pressed=${s.panel === 'comments'} aria-label="Comments" data-tip="Comments"
+      onClick=${() => patch({ panel: s.panel === 'comments' ? null : 'comments' })}><${Icon} n="reply"/></button>
+    ${share && html`<${ShareButton} kind="post" item=${share} cls="rb icon"/>`}
+    ${role === 'host' ? html`<button class="btn danger sm rb-end" onClick=${onEnd}>End</button>`
+      : html`<button class="btn ghost sm rb-leave" onClick=${leaveRelay}>Leave</button>`}
+  </footer>`;
+}
+
+/* ---------- people ---------- */
+function People({ r, onClose }) {
+  const { api, me } = useApp();
+  const s = useSession();
+  const mod = canModerate(r);
+  const [tab, setTab] = useState(s.peopleTab || (mod && r.requests?.length ? 'requests' : 'speakers'));
+  const [inv, setInv] = useState(null);
+  const tabs = [...(mod ? [['requests', 'Requests' + (r.requests?.length ? ` (${r.requests.length})` : '')]] : []), ['speakers', 'Speakers'], ['listeners', 'Listeners']];
+  const answer = (k, accept) => act(() => api.tool('relay_answer', { id: r.id, key: k, accept }), accept ? 'Now a speaker' : 'Declined').then(refresh);
+  const row = (p, right) => html`<div class="prow" key=${p.key}><${Avatar} p=${p} size=${40}/>
+    <div class="grow"><b class="clamp">${p.key === me?.key ? 'You' : nameOf(p)}</b><span class="muted sm clamp">${at(p.handle, p.key)}${p.role ? ' · ' + ROLE_LABEL[p.role] : ''}</span></div>${right}</div>`;
+  return html`<${Modal} title="People" onClose=${onClose} cls="relay-people"
+      action=${r.me?.role === 'host' && html`<button class="btn ghost sm" onClick=${() => setInv(inv ? null : [])}>${inv ? 'Done' : 'Invite'}</button>`}>
+    ${inv && html`<div class="inv-box"><${InvitePicker} chosen=${inv} onChange=${setInv} exclude=${me?.key} label=${r.audience === 'private' ? 'Invite members (sealed invite)' : 'Invite people to listen'}/>
+      <div class="row end"><button class="btn primary sm" disabled=${!inv.length} onClick=${() => act(() => api.tool('relay_invite', { id: r.id, keys: inv }), inv.length === 1 ? 'Invite sent' : inv.length + ' invites sent').then((x) => { if (x) { setInv(null); refresh(); } })}>Send invites</button></div></div>`}
+    <div class="tabs" role="tablist" aria-label="People">${tabs.map(([k, l]) => html`<button role="tab" key=${k} aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>
+    <div class="plist">
+      ${tab === 'requests' && ((r.requests || []).length ? r.requests.map((p) => row(p, html`<div class="row gap-s">
+          <button class="btn ghost sm" onClick=${() => answer(p.key, false)} aria-label=${'Decline ' + nameOf(p)}>Decline</button>
+          <button class="btn primary sm" onClick=${() => answer(p.key, true)} aria-label=${'Accept ' + nameOf(p)}>Accept</button></div>`))
+        : html`<p class="muted pad">No requests right now. ${r.speakRequests === 'everyone' ? 'Everyone can ask to speak.' : r.speakRequests === 'following' ? 'People you follow can ask to speak.' : 'Only people you invite can speak.'}</p>`)}
+      ${tab === 'speakers' && stage(r).map((p) => row(p, html`<${PersonMenu} r=${r} p=${p} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
+      ${tab === 'listeners' && html`${(r.listenersPreview || []).map((p) => row({ ...p, role: 'listener' }, html`<${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
+        ${r.listenerCount > (r.listenersPreview || []).length && html`<p class="muted sm pad">and ${count(r.listenerCount - (r.listenersPreview || []).length)} more listening</p>`}`}
+    </div>
+    ${r.audience === 'private' && r.private && html`<p class="muted sm pad"><${Icon} n="lock"/> ${r.private.memberCount} members can join this private Relay.</p>`}
+  <//>`;
+}
+
+/* ---------- comments ---------- */
+function Comments({ r }) {
+  const { api, me } = useApp();
+  const s = useSession();
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const list = useRef(null);
+  const priv = r.audience === 'private';
+  useEffect(() => {
+    if (s.comments) return;
+    api.tool('relay_comments', { id: r.id, limit: 100 }).then((d) => { if (session().id === r.id) patch({ comments: d.comments || [] }); }, () => patch({ comments: [] }));
+  }, [r.id]);
+  useEffect(() => { const el = list.current; if (el) el.scrollTop = el.scrollHeight; }, [s.comments?.length]);
+  useEffect(() => { document.getElementById('rc-ta')?.focus(); }, []);
+  const send = async (e) => {
+    e?.preventDefault();
+    const t = text.trim(); if (!t || busy) return;
+    setBusy(true);
+    const d = await act(() => api.tool('relay_comment', { id: r.id, text: t }));
+    setBusy(false);
+    if (d?.comment) { setText(''); const c = session().comments || []; if (!c.some((x) => x.id === d.comment.id)) patch({ comments: [...c, d.comment] }); }
+  };
+  const mod = canModerate(r);
+  const pinned = new Set((r.pinned || []).map((p) => p.key + '/' + p.id));
+  const pin = (c, on) => act(() => api.tool('relay_pin', { id: r.id, post: c.post, on }), on ? 'Pinned' : 'Unpinned').then(refresh);
+  const rows = s.comments || [];
+  const pins = rows.filter((c) => c.post && pinned.has(c.post.key + '/' + c.post.id));
+  return html`<aside class="rcom" aria-label="Comments">
+    <div class="rcom-h"><b>Comments</b><span class="grow"></span><button class="iconbtn" aria-label="Close comments" onClick=${() => patch({ panel: null })}><${Icon} n="x"/></button></div>
+    ${priv ? html`<div class="rcom-note"><${Icon} n="lock"/>Only members see these comments.${r.record ? ' They are part of the recording.' : ''}</div>`
+      : html`<div class="rcom-note muted">Public replies to the Relay post.${r.allowAgentComments ? '' : ' Agent comments are off.'}</div>`}
+    ${pins.length > 0 && html`<div class="rcom-pins">${pins.map((c) => html`<div class="rcom-pin" key=${'pin' + c.id}><span class="muted sm"><${Icon} n="pin"/>Pinned</span><${CommentRow} c=${c}/></div>`)}</div>`}
+    <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
+      ${s.comments === null ? html`<${Loading}/>` : rows.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
+          right=${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
+            onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}/>`)
+        : html`<div class="rcom-empty"><b>No comments yet</b><span class="muted sm">Say something. ${priv ? 'Only members will see it.' : 'It posts as a public reply.'}</span></div>`}
+    </div>
+    <form class="rcom-f" onSubmit=${send}>
+      <label class="sr" for="rc-ta">Write a comment</label>
+      <textarea id="rc-ta" rows="1" maxlength="1000" placeholder=${priv ? 'Comment for members' : 'Add a comment'} value=${text}
+        onInput=${(e) => setText(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey) send(e); }}></textarea>
+      <button class="iconbtn" aria-label="Send comment" disabled=${!text.trim() || busy}><${Icon} n="send"/></button>
+    </form>
+  </aside>`;
+}
+
+export function CommentRow({ c, right, time }) {
+  return html`<div class="crow2">
+    <${Avatar} p=${{ key: c.key, handle: c.handle, untrustedName: c.author }} size=${28}/>
+    <div class="grow"><div class="ch2"><b class="clamp">${c.author || at(c.handle, c.key)}</b>
+      ${c.authorKind === 'agent' && html`<span class="badge agent" data-tip="Written by an agent" tabindex="0">Agent</span>`}
+      <span class="muted sm">${time || ago(c.at)}</span></div>
+      <div class="ctext"><${Rich} text=${c.text}/></div></div>${right}
+  </div>`;
+}
+
+/* ---------- private info ---------- */
+function PrivateInfo({ r, onClose }) {
+  return html`<${Modal} title="Private Relay" cls="small relay-info" onClose=${onClose}>
+    <p class="e2e big"><${Icon} n="lock"/>End-to-end encrypted · post-quantum</p>
+    <ul class="info-l">
+      <li>Only people the host invited can find this Relay, join it and read its comments.</li>
+      <li>Voice, video and comments are encrypted with a key only members have. The key is delivered with post-quantum encryption (ML-KEM-768 with X25519) and is replaced when someone leaves or is removed.</li>
+    </ul>
+    <h3 class="sect-s">What it doesn’t hide</h3>
+    <ul class="info-l">
+      <li>Signatures are classic (Ed25519), not post-quantum.</li>
+      <li>People your node connects to directly can see your IP address and that you are in this Relay.</li>
+      <li>Members hear and see everything. They could record it with other tools${r.record ? ', and copies kept of the host’s recording cannot be deleted' : ''}.</li>
+    </ul>
+    ${r.private && html`<p class="muted sm">${r.private.memberCount} members · key version ${r.private.epoch}</p>`}
+    <div class="row end"><button class="btn primary" onClick=${onClose}>Got it</button></div>
+  <//>`;
+}
+
+/* ---------- dock ---------- */
+function Dock() {
+  const { me } = useApp();
+  const s = useSession();
+  const speaking = useSpeaking();
+  const r = s.relay;
+  const people = r ? stage(r) : [];
+  const talking = people.filter((p) => speaking.includes(p.key));
+  const shown = talking.length ? talking : people.slice(0, 1);
+  const line = s.ended ? 'Ended' : s.status === 'connecting' ? 'Connecting…' : s.status === 'reconnecting' ? 'Reconnecting…' : talking.length ? nameOf(talking[0]) + ' is speaking' : r ? listening(r.listenerCount) : '';
+  return html`<div class="dock" role="region" aria-label="Relay player">
+    <button class="dock-open" onClick=${() => patch({ open: true })} aria-label=${'Open Relay: ' + (r?.title || '')}>
+      <span class=${'dock-faces' + (talking.length ? ' speaking' : '')}><${Faces} people=${shown} size=${32} max=${3}/></span>
+      <span class="grow"><b class="clamp">${r?.title || 'Relay'}</b><span class="muted sm clamp">${!s.ended && (s.status === 'live') && html`<span class="rdot" aria-hidden="true"></span>`}${line}</span></span>
+    </button>
+    ${r && onStage(r) && !s.ended && html`<button class=${'iconbtn dock-mic' + (s.mic ? ' on' : '')} aria-pressed=${s.mic} aria-label=${s.mic ? 'Turn microphone off' : 'Turn microphone on'} onClick=${() => { if (r.record && !s.mic) patch({ open: true }); setMic(!s.mic); }}><${Icon} n=${s.mic ? 'mic' : 'micoff'}/></button>`}
+    <button class="iconbtn" aria-label="Leave Relay" data-tip=${r?.me?.role === 'host' ? 'Leave (the Relay keeps going until you end it)' : 'Leave'} onClick=${leaveRelay}><${Icon} n="x"/></button>
+  </div>`;
+}
+
+/* ---------- reminders ---------- */
+/** Local reminders: a toast (and a browser notification when allowed) when a Relay I set a reminder for starts. */
+function useReminders() {
+  const { api } = useApp();
+  const seen = useRef(new Set());
+  useEffect(() => {
+    let stop = false;
+    const check = async () => {
+      if (stop || document.hidden) return;
+      let rows = [];
+      try { rows = (await api.tool('relay_list', { scope: 'live', limit: 50 })).relays || []; } catch { return; }
+      for (const r of rows) {
+        if (!r.reminder || seen.current.has(r.id)) continue;
+        seen.current.add(r.id);
+        toast(`${r.title} is live`);
+        try { if (typeof Notification === 'function' && Notification.permission === 'granted') new Notification('Relay is live', { body: r.title, tag: r.id }); } catch { /* */ }
+      }
+    };
+    const t = setInterval(check, 30000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
+}
