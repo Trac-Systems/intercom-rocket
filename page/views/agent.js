@@ -3,6 +3,7 @@ import { EditProfileInline } from './profile-edit.js';
 import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { PostingNudge, PostingSettings } from './posting.js';
+import { RelaySettings } from './relay-replay.js';
 import { Rich, Quoted, nameOf } from './post.js';
 import { ago, stamp, at, shortKey } from '../lib/format.js';
 
@@ -56,13 +57,13 @@ function Act({ x }) {
 }
 
 /* ---------- settings ---------- */
-const SECTIONS = [['agents', 'Agents and apps'], ['feed', 'Feed'], ['profile', 'Profile'], ['display', 'Display']];
+const SECTIONS = [['agents', 'Agents and apps'], ['feed', 'Feed'], ['profile', 'Profile'], ['relays', 'Relays'], ['display', 'Display']];
 
 export function Settings({ parts }) {
   const sec = parts[1] || 'agents';
   return html`<${Head} title="Settings"
       tabs=${html`<div class="tabs" role="tablist" aria-label="Settings">${SECTIONS.map(([k, l]) => html`<a role="tab" aria-selected=${sec === k} class=${sec === k ? 'on' : ''} href=${'#/settings/' + k}>${l}</a>`)}</div>`}/>
-    <div class="settings">${sec === 'feed' ? html`<${FeedSettings}/>` : sec === 'profile' ? html`<${ProfileSettings}/>` : sec === 'display' ? html`<${Display}/>` : html`<${Owner}/>`}</div>`;
+    <div class="settings">${sec === 'feed' ? html`<${FeedSettings}/>` : sec === 'profile' ? html`<${ProfileSettings}/>` : sec === 'display' ? html`<${Display}/>` : sec === 'relays' ? html`<${RelaySettings}/>` : html`<${Owner}/>`}</div>`;
 }
 
 /* owner controls */

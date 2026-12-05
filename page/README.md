@@ -45,6 +45,19 @@ them equal: edit `src/` and copy). A public route that arrives without a session
 (`lib/pending.js`) and opened after the AgentHub ticket; private routes are never kept.
 `node e2e/share-shots.mjs <dir>` takes the Share screenshots; `node e2e/site-og.mjs` renders `site/og.png`.
 
+## Relays
+
+Live voice and video rooms (`views/relay*.js`, spec `../docs/RELAYS-SPEC.md`, interfaces `../docs/RELAYS-CONTRACT.md`).
+The page talks to the media engine only through `lib/relay-media.js` (contract §4). The fixture server serves
+`lib/relay-media-fake.js` under that name: scripted speaking levels, gradient video frames, room events from the
+fixture-only `relay_dev_events` tool. Dev switch in `localStorage['rocket.relayFake']` (JSON): `{"mic": "denied" |
+"nodevice" | "insecure" | "frame_blocked", "camera": …, "join": "error", "replay": "error", "replaySpeed": 200}`.
+`/dev/hub` frames Rocket like today's AgentHub (no microphone grant: `frame_blocked`); `/dev/hub?allow=1` adds
+`allow="microphone; camera; autoplay; fullscreen"`. `npm run dev` scripts some room activity (`--quiet-relays` turns it
+off). Times are ISO UTC on the wire and shown with `Intl.DateTimeFormat(undefined, …)` (`lib/relay-format.js`). A node
+without `relay_*` tools in `GET /tools` gets no Relay calls and no Relay button.
+`node e2e/relay-shots.mjs [dir] [filter]` takes every Relay surface; `e2e/relay.e2e.mjs` holds the flows.
+
 ## API notes
 
 Checked against RK1's `src/` and two real daemons on a private DHT (main f6e2b40, 2026-11-30); the fixture (`dev/`)
