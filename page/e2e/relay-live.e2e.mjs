@@ -51,8 +51,9 @@ async function openRoom(pg, id) {
   await pg.waitForSelector('.room-d[open] .room-bar', { timeout: 20000 });
 }
 
-const speaking = (pg, name) => pg.waitForFunction(n => [...document.querySelectorAll('.room-d .rtile, .replay .rtile')]
-  .some(t => t.textContent.includes(n) && t.querySelector('.t-ring.speaking')), name, { timeout: 30000 });
+// Voice tiles ring the avatar; video tiles mark the whole tile.
+const speaking = (pg, name) => pg.waitForFunction(n => [...document.querySelectorAll('.room-d .rtile, .room-d .vt, .replay .rtile')]
+  .some(t => t.textContent.includes(n) && (t.querySelector('.t-ring.speaking') || t.classList.contains('speaking'))), name, { timeout: 30000 });
 
 async function people(env) {
   const [a, b, c] = [await env.node('host'), await env.node('guest'), await env.node('third')];
@@ -147,4 +148,109 @@ test('public recorded voice Relay across three nodes: speak, listen, request, co
   await speaking(pc, 'hostess').catch(() => {}); // rings follow replay levels when the player reports them
 
   for (const pg of [pa, pb, pc]) assert.deepEqual(pg.errors, []);
+});
+
+const videoDrawn = (pg, name) => pg.waitForFunction(n => {
+  const c = document.querySelector(`.room-d canvas[aria-label="Video of ${n}"]`);
+  if (!c || !c.width) return false;
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let lit = 0;
+  for (let i = 0; i < d.length; i += 400) if (d[i] + d[i + 1] + d[i + 2] > 40) lit++;
+  return lit > 20;
+}, name, { timeout: 40000 });
+
+test('private recorded video Relay: invite notification, camera across nodes, sealed comments, outsider kept out, removal re-keys', { timeout: 400000 }, async t => {
+  const env = await fixture(t, { dhtPort: DHT + 40, name: 'relay-live-p' });
+  const [a, b, c] = await people(env);
+  const [pa, pb] = [await web(t, a, 'host', HTTP + 10), await web(t, b, 'guest', HTTP + 11)];
+
+  const { relay } = await tool(a, 'relay_start', { title: 'Private e2e video', kind: 'video', audience: 'private', record: true, invite: [b.publicKey] });
+  assert.equal(relay.audience, 'private');
+  await openRoom(pa, relay.id);
+  await pa.locator('.rb.mic').click();
+  await pa.getByRole('button', { name: 'Turn on mic' }).click();
+  await pa.waitForSelector('.rb.mic.on');
+  await pa.getByRole('button', { name: 'Turn camera on' }).click();
+  await pa.waitForSelector('[aria-label="Turn camera off"]');
+
+  // The invitee gets a sealed invite as a notification and joins from it.
+  await until(async () => (await tool(b, 'notifications', {})).items?.some?.(n => n.kind === 'relay_invite') ||
+    JSON.stringify(await tool(b, 'notifications', {})).includes('relay_invite'), { timeout: 60000 });
+  await go(pb, 'notifications');
+  const row = pb.locator('.k-relay_invite').first();
+  await row.waitFor({ timeout: 20000 });
+  await row.getByRole('button', { name: 'Join' }).click();
+  await pb.waitForSelector('.room-d[open] .room-bar', { timeout: 30000 });
+  await speaking(pb, 'hostess');
+  await videoDrawn(pb, 'hostess');
+
+  // An outsider learns nothing and cannot join.
+  const outside = await callTool(c.extension, { kind: 'owner' }, 'relay_join', { id: relay.id });
+  assert.equal(outside.ok, false, 'a node without the invite cannot join');
+  const outsideShow = await callTool(c.extension, { kind: 'owner' }, 'relay_show', { id: relay.id });
+  assert.equal(outsideShow.ok, false, 'a node without the invite cannot read the Relay');
+
+  // Private comments: members only, never a public post.
+  await pb.getByRole('button', { name: 'Comments', exact: true }).click();
+  await pb.fill('#rc-ta', 'Sealed hello from the guest');
+  await pb.keyboard.press('Enter');
+  await until(async () => (await tool(a, 'relay_comments', { id: relay.id })).comments?.some(x => JSON.stringify(x).includes('Sealed hello from the guest')), { timeout: 30000 });
+  for (const n of [a, b, c]) {
+    const feed = await tool(n, 'feed_read', { scope: 'latest' });
+    assert.ok(!JSON.stringify(feed).includes('Sealed hello'), 'private comments never reach a public feed');
+  }
+  await new Promise(r => setTimeout(r, 8000)); // recorded chunks
+
+  // Removing the guest closes their room and rotates the key.
+  const before = (await tool(a, 'relay_show', { id: relay.id })).relay.private.epoch;
+  await tool(a, 'relay_remove', { id: relay.id, key: b.publicKey });
+  await until(async () => (await tool(a, 'relay_show', { id: relay.id })).relay.private.epoch > before, { timeout: 30000 });
+  await until(async () => { const r = await callTool(b.extension, { kind: 'owner' }, 'relay_show', { id: relay.id }); return !r.ok || r.data.relay.me.removed; }, { timeout: 30000 });
+
+  await pa.getByRole('button', { name: 'End', exact: true }).click();
+  await pa.getByRole('button', { name: 'End Relay' }).click();
+  await pa.waitForSelector('.room-msg.ended', { timeout: 20000 });
+
+  // The host replays the sealed recording straight from the ended room.
+  await pa.getByRole('button', { name: 'Play recording' }).click();
+  await pa.waitForSelector('.replay', { timeout: 20000 });
+  await pa.locator('.rp-play:not([disabled])').click({ timeout: 30000 });
+  await pa.waitForFunction(() => Number(document.querySelector('.rp-range')?.value) >= 2000, null, { timeout: 30000 });
+  for (const pg of [pa, pb]) assert.deepEqual(pg.errors, []);
+});
+
+test('reminder card: an agent schedules in UTC, the page shows the reader\'s local time; reminders are local', { timeout: 120000 }, async t => {
+  const env = await fixture(t, { name: 'relay-live-tz' });
+  const a = await env.node('solo');
+  await tool(a, 'owner_settings', { set: { agents: { [AGENT.id]: { posting: true, replies: true } } } });
+  const startsAt = new Date(Math.ceil((Date.now() + 3 * 3600_000) / 3600_000) * 3600_000).toISOString();
+  const made = await callTool(a.extension, AGENT, 'relay_schedule', { title: 'Agent scheduled check-in', kind: 'voice', startsAt });
+  assert.equal(made.ok, true, made.error?.message);
+  const { relay } = made.data;
+  assert.equal(relay.startsAt, startsAt, 'stored as the same UTC instant');
+  assert.match(relay.startsAt, /Z$/);
+  const agentPrivate = await callTool(a.extension, AGENT, 'relay_schedule', { title: 'Nope', kind: 'voice', audience: 'private', startsAt });
+  assert.equal(agentPrivate.ok, false, 'agents schedule public Relays only');
+
+  for (const timezoneId of ['Asia/Tokyo', 'America/Los_Angeles']) {
+    const dataDir = mkdtempSync(join(scratch, 'tz-http-'));
+    const http = await serve(a.extension, { port: 0, dataDir });
+    t.after(() => http.close());
+    const base = `http://127.0.0.1:${http.port}/`;
+    const token = readFileSync(join(dataDir, 'owner-token'), 'utf8').trim();
+    const res = await fetch(base + 'api/v1/ticket', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: '{}' });
+    const context = await browser.newContext({ ...DESKTOP, locale: 'en-US', timezoneId });
+    t.after(() => context.close().catch(() => {}));
+    const pg = await context.newPage();
+    await pg.goto((await res.json()).data.url);
+    await pg.waitForSelector('.app');
+    await go(pg, 'relay/' + relay.id);
+    const expected = await pg.evaluate(iso => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(iso)), startsAt);
+    const card = await pg.locator('.rcard').first().innerText();
+    assert.ok(card.includes(expected), `${timezoneId}: card shows ${expected}: ${card}`);
+    await pg.getByRole('button', { name: /Set reminder/ }).click();
+    await until(async () => (await tool(a, 'relay_show', { id: relay.id })).relay.reminder === true, { timeout: 5000 });
+    await pg.getByRole('button', { name: /Reminder set/ }).click();
+    await until(async () => (await tool(a, 'relay_show', { id: relay.id })).relay.reminder === false, { timeout: 5000 });
+  }
 });
