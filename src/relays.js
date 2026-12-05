@@ -225,13 +225,18 @@ export class Relays {
     const reminder = !!this.sql('SELECT 1 FROM rocket_relay_reminders WHERE relay=?').get(id);
     const role = room?.role(this.me) ?? (meta.root === this.me ? 'host' : 'none');
     const recording = record && this.recordings.view(data);
+    // People on stage carry their mute mark and whether their camera is sending (signed presence from their node).
+    const onStage = member => ({ ...this.#person(member), muted: data.muted.includes(member),
+      camera: !!(member === this.me ? room?.media?.camera : room?.presence.get(member)?.media?.camera) });
+    const moderator = role === 'host' || role === 'cohost';
     return {
-      id, title, kind, audience, state, host: this.#person(meta.root), cohosts: data.cohosts.map(member => this.#person(member)),
-      speakers: data.speakers.map(member => this.#person(member)), listenerCount: listeners.length,
+      id, title, kind, audience, state, host: onStage(meta.root), cohosts: data.cohosts.map(onStage),
+      speakers: data.speakers.map(onStage), listenerCount: listeners.length,
+      ...(moderator && { requests: data.requests.map(member => this.#person(member)) }),
       listenersPreview: listeners.slice(0, 12).map(member => this.#person(member)), ...(startsAt && { startsAt }),
       ...(startedAt && { startedAt }), ...(endedAt && { endedAt }), record, allowAgentComments, speakRequests,
       ...(post && { post }), pinned: data.pinned, reminder, reminderCount: 0,
-      me: { role, requested: data.requests.includes(this.me), muted: data.muted.includes(this.me), camera: false,
+      me: { key: this.me, role, requested: data.requests.includes(this.me), muted: data.muted.includes(this.me), camera: false,
         invited: meta.root === this.me || !!data.invitedMe || data.members.includes(this.me) || data.invited.includes(this.me),
         keeping: !!recording?.kept, removed: !!data.removed || data.blocked.includes(this.me) },
       ...(recording && { recording }),

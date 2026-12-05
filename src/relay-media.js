@@ -552,6 +552,7 @@ class MediaRoom extends EventEmitter {
     // The browser is on this node. Keep a malformed timestamp from shifting the recording timeline.
     if (Math.abs(((now >>> 0) - frame.tsMs) | 0) > 2500) frame.tsMs = now >>> 0;
     frame.seq = this.seq++;
+    if (frame.layer !== AUDIO) this.cameraSeen(now);
     const plain = encodeFrame(frame);
     if (this.private) {
       const key = this.room.mediaKey();
@@ -564,6 +565,21 @@ class MediaRoom extends EventEmitter {
       else this.batchTimer ??= setTimeout(() => this.flushBatch(), BATCH_MS).unref();
     }
     return true;
+  }
+
+  /** Tell the room (signed presence) whether this node's camera is sending, so other pages show the video tile. */
+  cameraSeen(now) {
+    this.cameraAt = now;
+    if (!this.cameraOn) this.setCamera(true);
+    this.cameraTimer ??= setInterval(() => {
+      if (Date.now() - this.cameraAt > 2500) this.setCamera(false);
+    }, 1000).unref();
+  }
+
+  setCamera(on) {
+    this.cameraOn = on;
+    if (!on) { clearInterval(this.cameraTimer); this.cameraTimer = undefined; }
+    try { this.room.setPresence?.({ ...(this.room.media ?? {}), camera: on }); } catch (error) { this.media.log(error); }
   }
 
   flushBatch() {
@@ -737,6 +753,7 @@ class MediaRoom extends EventEmitter {
     this.closed = true;
     this.flushBatch();
     clearInterval(this.timer);
+    clearInterval(this.cameraTimer);
     clearTimeout(this.treeTimer);
     for (const [name, listener] of [['control', this.onControl], ['roles', this.onRoles], ['epoch', this.onEpoch],
       ['ended', this.onEnded], ['event', this.onRoomEvent], ['left', this.onLeft]]) this.room.off(name, listener);
