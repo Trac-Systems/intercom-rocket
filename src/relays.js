@@ -28,6 +28,9 @@ const COMMENT_FIRST_PAGE = [Number.MAX_SAFE_INTEGER, ''];
 const timingDefaults = {
   tick: 1000, presence: 5000, missed: 17000, reconnect: 180000, publicHeartbeat: 60000,
   publicExpiry: 135000, command: 7000,
+  // Private Relays send no public status. Members learn the end through the sealed outbox, so a live private Relay
+  // stays joinable for invitees; this bound only covers a host that disappeared without ending it.
+  privateExpiry: 12 * 3600_000,
 };
 
 const emptyBody = meta => ({
@@ -192,7 +195,9 @@ export class Relays {
   }
 
   #catalogDeadline(data, at = data.touched) {
-    return (data.statusAt ?? at) + (data.meta.state === 'reconnecting' ? 0 : this.timing.publicExpiry);
+    if (data.meta.state === 'reconnecting') return data.statusAt ?? at;
+    const expiry = data.meta.audience === 'private' && data.secret ? this.timing.privateExpiry : this.timing.publicExpiry;
+    return (data.statusAt ?? at) + expiry;
   }
 
   #currentState(data, room) {
