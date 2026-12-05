@@ -4,10 +4,18 @@
 import { html, Pop, Icon, toast } from '../lib/ui.js';
 import { shareInfo, imageText, hiddenPost } from '../lib/share-link.js';
 
-// Inside the AgentHub iframe the share sheet needs the frame's `web-share` permission; without it only Copy link shows.
+// Inside a frame (AgentHub shows Rocket in one) the share sheet needs the frame's `web-share` permission, and most
+// browsers can't tell us whether it was granted. So in a frame Share via… only shows when the browser says it is
+// allowed; otherwise Copy link. If a browser still refuses the sheet, the option goes away for this page.
+const framed = (() => { try { return window.self !== window.top; } catch { return true; } })();
+let shareRefused = false;
 export function canWebShare() {
-  if (typeof navigator.share !== 'function') return false;
-  try { const fp = document.featurePolicy; return fp?.features?.().includes('web-share') ? fp.allowsFeature('web-share') : true; } catch { return true; }
+  if (typeof navigator.share !== 'function' || shareRefused) return false;
+  try {
+    const fp = document.featurePolicy;
+    if (fp?.features?.().includes('web-share')) return fp.allowsFeature('web-share');
+  } catch { /* unknown */ }
+  return !framed;
 }
 
 let filesOk = null;
@@ -34,15 +42,20 @@ export async function copyText(text) {
   return ok;
 }
 
+// Copy link copies only the link (like X). The short snippet travels with Share via… and with agents' share_link.
 export async function copyLink(info) {
-  toast((await copyText(info.line)) ? 'Copied to clipboard' : 'Could not copy the link');
+  toast((await copyText(info.url)) ? 'Link copied' : 'Could not copy the link');
 }
 
 /** Opens the system share sheet. Must run straight from the click: the picture is made synchronously. */
 export function shareVia(info, file) {
   const data = { title: info.title, text: info.text || info.title, url: info.url };
   try { if (file && navigator.canShare?.({ ...data, files: [file] })) data.files = [file]; } catch { /* share without it */ }
-  return navigator.share(data).catch((e) => { if (e?.name !== 'AbortError') toast('Could not open sharing'); });
+  return navigator.share(data).catch((e) => {
+    if (e?.name === 'AbortError') return;
+    if (e?.name === 'NotAllowedError') { shareRefused = true; toast('Sharing is not available here. Use Copy link.'); return; }
+    toast('Could not open sharing');
+  });
 }
 
 /** Menu entries `[label, icon, fn]` for an item; empty for anything that is not public. */

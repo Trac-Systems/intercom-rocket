@@ -35,9 +35,10 @@ shapes with realistic data and serves `/dev/hub`, an AgentHub-like sandboxed ifr
 
 ## Share and deep links
 
-Posts (menu), profiles, communities and published lists (header) have Share: **Copy link** copies one line,
-`"<text…>" — @handle <link>`, and **Share … via…** (when Web Share is available) opens the system sheet, for posts with a
-picture drawn locally (`views/share.js`). Links point at the static link page (`../site/`, GitHub Pages) with the
+Posts (action row), profiles, communities and published lists (header) have Share: **Copy link** copies only the link,
+and **Share … via…** opens the system sheet with the short snippet `"<text…>" — @handle` and the link, for posts with a
+picture drawn locally (`views/share.js`). Inside a frame (AgentHub) the sheet only shows when the browser says the frame
+may use it; otherwise Copy link only. Links point at the static link page (`../site/`, GitHub Pages) with the
 Rocket route in the fragment; it hands the route to `http://127.0.0.1:7421/#/<route>`. Link and snippet rules live in
 `lib/share-link.js`, a byte-identical copy of `../src/share-link.js` (also `../site/share-link.js`; a root test keeps
 them equal: edit `src/` and copy). A public route that arrives without a session is kept for 10 minutes

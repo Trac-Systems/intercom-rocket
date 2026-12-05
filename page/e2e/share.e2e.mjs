@@ -64,19 +64,16 @@ async function page({ webShare = false, device = DESKTOP, route = '' } = {}) {
   return pg;
 }
 
-test('post menu: Copy link copies the public link and snippet; a toast confirms', async () => {
+test('post menu: Copy link copies only the public link; a toast confirms', async () => {
   const p = publicPost();
   const pg = await page({ route: `post/${p.key}/${encodeURIComponent(p.id)}` });
   await pg.waitForSelector('.post');
   await pg.locator('.post').first().locator('[aria-label="Share"]').click();
   assert.equal(await pg.getByRole('menuitem', { name: /Share post via/ }).count(), 0, 'no Web Share here');
   await pg.getByRole('menuitem', { name: 'Copy link' }).click();
-  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Copied to clipboard');
+  await pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Link copied');
   const [line] = await pg.evaluate(() => window.__copied);
-  const url = SITE + '#/post/' + p.key + '/' + p.id;
-  assert.ok(line.endsWith(' ' + url), line);
-  assert.match(line, /^".+" — @[a-z0-9_]+ https:/);
-  assert.ok(!/\n/.test(line));
+  assert.equal(line, SITE + '#/post/' + p.key + '/' + p.id);
   assert.deepEqual(pg.errors, []);
   await pg.context().close();
 });
@@ -147,9 +144,7 @@ test('Share on profile, community and published list headers', async () => {
     await pg.getByRole('menuitem', { name: 'Copy link' }).click();
     await pg.waitForFunction((n) => window.__copied.length === n, cases.indexOf(cases.find((c) => c[0] === route)) + 1);
     const line = (await pg.evaluate(() => window.__copied)).at(-1);
-    assert.ok(line.endsWith(' ' + url) || line === url, route + ': ' + line);
-    assert.match(line, re, route);
-    assert.ok(!/[\n‪-‮⁦-⁩​-‍]/.test(line));
+    assert.equal(line, url, route);
   }
   assert.deepEqual(pg.errors, []);
   await pg.context().close();
@@ -294,6 +289,8 @@ test('inside an AgentHub-like iframe Copy link and Copy public key still reach t
     src="${env.base}#ticket=${env.server.newTicket()}"></iframe>`));
   await new Promise((ok) => host.listen(7486, '127.0.0.1', ok));
   const ctx = await env.browser.newContext({ ...DESKTOP });
+  // Like desktop Chrome/Safari: a share function exists, but a frame without web-share is refused.
+  await ctx.addInitScript(() => { navigator.share = async () => { throw new DOMException('Permission denied', 'NotAllowedError'); }; });
   try {
     await ctx.grantPermissions(['clipboard-read'], { origin: 'http://127.0.0.1:7486' });
     const pg = await ctx.newPage();
@@ -305,9 +302,10 @@ test('inside an AgentHub-like iframe Copy link and Copy public key still reach t
     await frame.evaluate((r) => { location.hash = '#/' + r; }, `post/${p.key}/${encodeURIComponent(p.id)}`);
     await frame.waitForSelector('.post');
     await frame.locator('.post').first().locator('[aria-label="Share"]').click();
+    assert.equal(await frame.getByRole('menuitem', { name: /Share post via/ }).count(), 0, 'no share sheet offered inside the frame');
     await frame.getByRole('menuitem', { name: 'Copy link' }).click();
-    await frame.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Copied to clipboard');
-    assert.ok((await read()).endsWith(SITE + '#/post/' + p.key + '/' + p.id));
+    await frame.waitForFunction(() => document.querySelector('.toast.on')?.textContent === 'Link copied');
+    assert.equal(await read(), SITE + '#/post/' + p.key + '/' + p.id);
     const prof = W().accounts.find((a) => a.handle === 'mara');
     await frame.evaluate((r) => { location.hash = '#/' + r; }, 'p/' + prof.key);
     await frame.locator('.keychip').first().click();
