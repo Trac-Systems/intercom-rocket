@@ -17,6 +17,7 @@ import { UNTRUSTED, key } from './shared.js';
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const help = `rocket start [--data DIR] [--port PORT]
 rocket stop | status | open | mcp | verify | version
+rocket relay [--data DIR] [--swarm-port PORT]   run only a blind relay (no node) sized for Relay audio and video
 rocket key info --data DIR --key signing|swarm [--file FILE] --json
 rocket key import --file GATOR_EXPORT [--replace]
 rocket access grant|revoke agent|app NAME
@@ -69,6 +70,27 @@ export async function main(argv) {
   }
   if (values.key !== undefined) throw new Error('Use --key with rocket key info');
   switch (command) {
+    case 'relay': {
+      // Relay-only: forwards end-to-end encrypted links for peers that cannot connect directly; runs until stopped.
+      const { startRelayOnly } = await import('../packages/net/src/relay-only.js');
+      const swarmPort = port(values['swarm-port']);
+      const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
+      const relay = await startRelayOnly({ dataDir, port: swarmPort, bootstrap });
+      const bound = relay.port();
+      console.log('Blind relay ' + relay.key + ' is serving on UDP port ' + bound +
+        (swarmPort !== undefined && bound !== swarmPort ? ' (asked for ' + swarmPort + ', which was taken)' : '') + '.');
+      const timer = setInterval(() => {
+        const s = relay.stats();
+        console.log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
+          `rejected=${s.sessions_rejected ?? 0} rate_limited=${s.rate_limited ?? 0}`);
+      }, 10 * 60_000);
+      timer.unref();
+      await new Promise(resolve => { process.once('SIGINT', resolve); process.once('SIGTERM', resolve); });
+      clearInterval(timer);
+      await relay.close();
+      console.log('Blind relay stopped.');
+      return;
+    }
     case 'start': {
       const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
       const blindRelays = values['blind-relay']?.flatMap(item => item.split(','));
