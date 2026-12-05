@@ -55,4 +55,5 @@ verified local checkpoint.
 
 The original recording host signs the log. On host loss, the verified portion remains available from
 nodes that have it. The new room root does not append to that recording. An archive can contain
-epochs a player lacks when it joined later or missed a key rotation while offline.
+epochs a player lacks when it joined later or missed a key rotation while offline. The item stream marks those ranges
+with a `gap` timeline event and continues with available frames.

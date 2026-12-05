@@ -421,7 +421,7 @@ export const rocketMigrations = [{
         relay TEXT PRIMARY KEY REFERENCES rocket_relays(id) ON DELETE CASCADE,
         owned INTEGER NOT NULL DEFAULT 0, kept INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
         duration INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0, final INTEGER NOT NULL DEFAULT 0,
-        stored INTEGER NOT NULL DEFAULT 0
+        stored INTEGER NOT NULL DEFAULT 0, reserved INTEGER NOT NULL DEFAULT 0
       ) WITHOUT ROWID;
       CREATE TABLE rocket_relay_heads (
         relay TEXT NOT NULL REFERENCES rocket_relay_recordings(relay) ON DELETE CASCADE,

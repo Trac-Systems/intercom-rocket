@@ -19,7 +19,6 @@ const MAX_RELAYS = 2048;
 const MAX_AUTHOR = 24;
 const MAX_REMINDERS = 512;
 const MAX_WAITING_COMMANDS = 16;
-const MAX_ROOM_AGE = DAY;
 const CHANNEL_RETRY_MS = 1000;
 const COMMENT_WAIT_MS = 6000;
 const COMMENT_WATCH_LIMIT = 2;
@@ -539,7 +538,8 @@ export class Relays {
     data.removed = true;
     data.invitedMe = false;
     data.secret = undefined;
-    if (!this.recordings.retained(data.meta.id)) data.recordKeys = undefined;
+    if (this.recordings.retained(data.meta.id)) this.recordings.releaseReservation(data.meta.id);
+    else data.recordKeys = undefined;
     data.members = [];
     data.memberEpochs = [];
   }
@@ -1458,14 +1458,8 @@ export class Relays {
         }
         for (const [member, ejected] of room.ejected ?? []) if (now - ejected >= this.timing.missed) room.ejected.delete(member);
         if (room.joined && room.isHost) {
-          if (now - Date.parse(data.meta.startedAt) >= MAX_ROOM_AGE) await this.#finish(room.data, 'ended');
-          else {
-            if (now - (room.lastState ?? -Infinity) >= this.timing.presence) this.#broadcastState(room);
-            if (now - (room.lastPublished ?? -Infinity) >= this.timing.publicHeartbeat) {
-              room.lastPublished = now;
-              this.#publish(room.data);
-            }
-          }
+          if (now - (room.lastState ?? -Infinity) >= this.timing.presence) this.#broadcastState(room);
+          if (now - (room.lastPublished ?? -Infinity) >= this.timing.publicHeartbeat) this.#publish(room.data);
         } else if (now - room.lastRoot >= this.timing.missed) await this.#lost(room);
       }
     }

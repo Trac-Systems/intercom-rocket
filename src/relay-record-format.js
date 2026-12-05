@@ -53,6 +53,8 @@ export function packChunk(parts, length, data, epoch, index) {
   return wrap(data, epoch, index, 'chunk', Buffer.concat(parts, length));
 }
 
+export function chunkEpoch(chunk, data) { return readPrefix(chunk, data)?.epoch; }
+
 export function unpackChunk(chunk, data, index) {
   const parsed = unwrap(chunk, data, index, 'chunk');
   if (!parsed) return null;

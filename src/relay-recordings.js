@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RecordingNetwork, PIECE_BYTES } from './relay-record-network.js';
 import { active, readJson, serial, signValue, uint, verifyValue } from './relay-wire.js';
-import { FRAME_HEADER, MAX_CHUNK, MAX_FRAME, packChunk, packRecipe, restoreRecipe, unpackChunk } from './relay-record-format.js';
+import { FRAME_HEADER, MAX_CHUNK, MAX_FRAME, chunkEpoch, packChunk, packRecipe, restoreRecipe, unpackChunk } from './relay-record-format.js';
 import { digest, fields, key, requireThat } from './shared.js';
 
 export const DEFAULT_RECORD_CAP = 2 * 1024 ** 3;
@@ -74,6 +74,7 @@ export class RelayRecordings {
 
   #record(id) { return this.sql('SELECT * FROM rocket_relay_recordings WHERE relay=?').get(id); }
   retained(id) { return !!this.#record(id)?.kept; }
+  releaseReservation(id) { this.sql('UPDATE rocket_relay_recordings SET reserved=0 WHERE relay=?').run(id); }
 
   #head(id, seq) {
     const row = seq === undefined ? this.sql('SELECT body FROM rocket_relay_heads WHERE relay=? ORDER BY seq DESC LIMIT 1').get(id) :
@@ -129,7 +130,7 @@ export class RelayRecordings {
     if (head?.final) return;
     const now = this.now();
     const writer = {
-      id: meta.id, parts: [], size: 0, epoch: meta.epoch, chunkAt: now, headAt: now, pending: [],
+      id: meta.id, parts: [], size: 0, epoch: meta.epoch, chunkAt: now, headAt: now, end: this.#record(meta.id).duration, pending: [],
       sink: { write: frame => this.#write(meta.id, frame) },
     };
     this.#writers.set(meta.id, writer);
@@ -167,8 +168,9 @@ export class RelayRecordings {
   }
 
   event(data, event) {
-    if (!this.#writers.has(data.meta.id)) return;
-    const atMs = Math.max(0, this.now() - Date.parse(data.meta.startedAt));
+    const writer = this.#writers.get(data.meta.id);
+    if (!writer) return;
+    const atMs = Math.max(writer.end, this.now() - Date.parse(data.meta.startedAt));
     this.#append(data, 1, Buffer.from(serial({ ...event, atMs })));
   }
 
@@ -193,7 +195,7 @@ export class RelayRecordings {
 
   #chunk(data, writer) {
     const now = this.now();
-    const end = Math.max(0, now - Date.parse(data.meta.startedAt));
+    const end = writer.end = Math.max(writer.end, now - Date.parse(data.meta.startedAt));
     const { id } = data.meta;
     let stored = true;
     if (writer.size) {
@@ -223,13 +225,24 @@ export class RelayRecordings {
     return this.sql(statement).get().bytes;
   }
 
+  #reserved() {
+    return this.sql('SELECT coalesce(sum(max(stored,reserved)),0) AS bytes FROM rocket_relay_recordings WHERE kept=1').get().bytes;
+  }
+
+  #fits(row, added) {
+    if (!row.kept) return true;
+    const committed = Math.max(row.stored, row.reserved);
+    const extra = Math.max(0, row.stored + added - committed);
+    return this.#reserved() + extra <= this.settings({}).capBytes;
+  }
+
   #saveChunk(id, index, hash, chunk, owned) {
     const row = this.#record(id);
     if (!row || (owned ? !row.owned : !row.kept)) return false;
     const old = this.sql('SELECT hash,size FROM rocket_relay_chunks WHERE relay=? AND idx=?').get(id, index);
     if (old && old.hash !== hash) return false;
     const delta = chunk.length - (old?.size ?? 0);
-    if (owned && this.#used('owned') + delta > HOST_CAP || row.kept && this.#used('kept') + delta > this.settings({}).capBytes) return false;
+    if (owned && this.#used('owned') + delta > HOST_CAP || !this.#fits(row, delta)) return false;
     const path = this.#path(id, index, hash);
     if (old && this.#readChunk(id, index, hash, chunk.length)) return true;
     mkdirSync(join(this.dir, id), { recursive: true, mode: 0o700 });
@@ -286,8 +299,9 @@ export class RelayRecordings {
     const duration = head.entries.at(-1)?.[2] ?? row.duration;
     this.relays.service.store.transaction(() => {
       this.sql('INSERT INTO rocket_relay_heads VALUES(?,?,?)').run(id, head.seq, serial(head));
-      this.sql('UPDATE rocket_relay_recordings SET bytes=?,duration=?,count=?,final=? WHERE relay=?')
-        .run(bytes, duration, head.count, +head.final, id);
+      this.sql(`UPDATE rocket_relay_recordings SET bytes=?,duration=?,count=?,final=?,
+        reserved=CASE WHEN ? THEN 0 ELSE reserved END WHERE relay=?`)
+        .run(bytes, duration, head.count, +head.final, +head.final, id);
     });
     this.net.update(data, { serve: head.count > 0 });
     this.net.announce(data);
@@ -303,12 +317,12 @@ export class RelayRecordings {
 
   view(data) {
     const row = this.#record(data.meta.id);
-    const current = data.meta.recording;
+    const current = data.removed ? undefined : data.meta.recording;
     const count = Math.max(row?.count ?? 0, current?.count ?? 0);
     return {
       available: count > 0, durationMs: Math.max(row?.duration ?? 0, current?.durationMs ?? 0),
       bytes: Math.max(row?.bytes ?? 0, current?.bytes ?? 0),
-      seeders: this.net.peers(data) + (row?.count && (row.owned || row.kept) ? 1 : 0),
+      seeders: (data.removed ? 0 : this.net.peers(data)) + (row?.count && (row.owned || row.kept) ? 1 : 0),
       kept: !!row?.kept, ...(row?.kept && { progress: count ? Math.min(1, row.count / count) : 0 }),
     };
   }
@@ -323,14 +337,14 @@ export class RelayRecordings {
     if (on) {
       if (row?.kept) return;
       const desired = Math.max(data.meta.recording?.bytes ?? 0, row?.stored ?? 0);
-      requireThat(this.#used('kept') + Math.max(1, desired) <= this.settings({}).capBytes, 'conflict', 'Relay recording storage cap reached');
+      requireThat(this.#reserved() + Math.max(1, desired) <= this.settings({}).capBytes, 'conflict', 'Relay recording storage cap reached');
       requireThat(!this.sql('SELECT 1 FROM rocket_relay_recordings WHERE kept=1 LIMIT 1 OFFSET ?').get(MAX_KEPT - 1),
         'conflict', 'Kept Relay recording limit reached');
-      this.sql(`INSERT INTO rocket_relay_recordings(relay,kept) VALUES(?,1) ON CONFLICT(relay)
-        DO UPDATE SET kept=1`).run(id);
+      this.sql(`INSERT INTO rocket_relay_recordings(relay,kept,reserved) VALUES(?,1,?) ON CONFLICT(relay)
+        DO UPDATE SET kept=1,reserved=excluded.reserved`).run(id, desired);
       this.observe(data);
     } else if (row?.owned) {
-      this.sql('UPDATE rocket_relay_recordings SET kept=0 WHERE relay=?').run(id);
+      this.sql('UPDATE rocket_relay_recordings SET kept=0,reserved=0 WHERE relay=?').run(id);
     } else if (row) this.prune(id);
   }
 
@@ -347,7 +361,7 @@ export class RelayRecordings {
     const result = { ...SETTINGS, ...(row && readJson(row.body)) };
     if (set) {
       requireThat(set.capBytes === undefined || uint(set.capBytes, MAX_RECORD_CAP), 'invalid_argument', 'Invalid Relay storage cap');
-      requireThat(set.capBytes === undefined || set.capBytes >= this.#used('kept'), 'conflict',
+      requireThat(set.capBytes === undefined || set.capBytes >= this.#reserved(), 'conflict',
         'Delete kept recordings before setting this storage cap');
       Object.assign(result, set);
       this.sql('INSERT INTO rocket_relay_settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(serial(result));
@@ -425,10 +439,11 @@ export class RelayRecordings {
     const head = await this.#nextHead(data, previous, false);
     if (!head || this.#closed || !this.#record(id)?.kept) return;
     for (const [offset, entry] of head.entries.entries()) {
-      if (this.#closed || !this.#record(id)?.kept || this.relays.row(id)?.removed) return;
+      const row = this.#record(id);
+      if (this.#closed || !row?.kept || this.relays.row(id)?.removed) return;
       const index = prior(previous).count + offset;
       const [hash, size] = entry;
-      if (this.#used('kept') + size > this.settings({}).capBytes && !this.#readChunk(id, index, hash, size)) return;
+      if (!this.#fits(row, size) && !this.#readChunk(id, index, hash, size)) return;
       const chunk = await this.#takeChunk(data, index, entry, true);
       if (!chunk || !this.#saveChunk(id, index, hash, chunk, false)) return;
     }
@@ -483,7 +498,14 @@ export class RelayRecordings {
         const index = prior(previous).count + offset;
         const chunk = data.removed ? this.#readChunk(data.meta.id, index, entry[0], entry[1]) : await this.#takeChunk(data, index, entry);
         requireThat(chunk, 'conflict', 'Relay recording chunk is missing or damaged');
-        const items = unpackChunk(chunk, this.relays.row(data.meta.id) ?? data, index);
+        const current = this.relays.row(data.meta.id) ?? data;
+        const epoch = chunkEpoch(chunk, current);
+        if (epoch && !current.recordKeys?.[epoch]) {
+          const atMs = offset ? head.entries[offset - 1][2] : prior(previous).entries.at(-1)?.[2] ?? 0;
+          yield { event: { type: 'gap', atMs, untilMs: entry[2] }, epoch };
+          continue;
+        }
+        const items = unpackChunk(chunk, current, index);
         requireThat(items, 'conflict', 'Relay recording chunk could not be opened');
         yield* items;
       }

@@ -242,5 +242,5 @@ with a `relay` ID. A local reminder creates a `relay_reminder` notification at t
 live. `reminderCount` is currently zero because reminders stay local.
 
 `relay_keep` requires a recording Relay. The default kept-copy cap is 2,147,483,648 bytes. The node returns
-`409 conflict` when a known recording would exceed that cap or if the new cap is lower than the bytes already kept.
+`409 conflict` when a known recording would exceed that cap or if the new cap is lower than the space already in use or reserved for keeps.
 Remove a keep with `on:false`. Copies held by other nodes continue seeding independently.
