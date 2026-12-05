@@ -335,3 +335,40 @@ test('a cohost takes over as root and establishes a new media path', async t => 
   await waitFor(() => frames.length === 1);
   assert.equal(frames[0].payload[0], 9);
 });
+
+test('Relay presence repairs an assignment the downstream forwarder missed', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const root = net.add(bus, 'host');
+  const listeners = Array.from({ length: 10 }, () => net.add(bus, 'listener'));
+  let missing;
+  bus.drop = ({ type, body }, from, recipient) => {
+    if (missing || type !== 'media_assign' || from !== root.room.me) return false;
+    missing = body.edges?.find(edge => edge.parent === recipient && recipient !== root.room.me);
+    return !!missing;
+  };
+  for (const node of [root, ...listeners]) enter(node);
+  await waitFor(() => missing);
+  const child = listeners.find(node => node.room.me === missing.key);
+  const parent = listeners.find(node => node.room.me === missing.parent);
+  await waitFor(() => child.plane.parent === parent.room.me && parent.plane.links.get(child.room.me)?.active, 4000);
+  assert.equal(parent.plane.edges.get(child.room.me).parent, parent.room.me);
+  const byKey = new Map([root, ...listeners].map(node => [node.room.me, node]));
+  await waitFor(() => {
+    const seen = new Set();
+    let node = child;
+    while (node !== root) {
+      if (seen.has(node) || !node.plane.parent) return false;
+      seen.add(node);
+      const upstream = byKey.get(node.plane.parent);
+      if (!upstream?.plane.links.get(node.room.me)?.active) return false;
+      node = upstream;
+    }
+    return true;
+  }, 4000);
+  const frame = [];
+  child.plane.on('frame', value => frame.push(decodeFrame(value)));
+  assert.ok(root.plane.publish(wire(12)));
+  await waitFor(() => frame.length === 1);
+  assert.equal(frame[0].payload[0], 12);
+});

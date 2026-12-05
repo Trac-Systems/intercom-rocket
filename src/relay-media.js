@@ -46,6 +46,7 @@ function control(plane, type, value, to) {
 class MediaRoom extends EventEmitter {
   members = new Map();
   edges = new Map();
+  edgeRevisions = new Map();
   links = new Map();
   paired = new Map();
   leases = new Set();
@@ -94,6 +95,7 @@ class MediaRoom extends EventEmitter {
     this.timer = setInterval(() => this.tick(), 50).unref();
     this.announceAt = 0;
     this.probeAt = Date.now();
+    this.joinedAt = this.probeAt;
     this.rootChanged();
     this.announce({ want: true });
     if (this.root) this.scheduleTree();
@@ -137,7 +139,11 @@ class MediaRoom extends EventEmitter {
       upKbps: this.observedKbps ?? 0, uploadLimited: this.uploadLimited === true, natOpen: !this.relayed,
       instance: this.prefix.toString('hex'), caps: { protocol: 1, audio: true, video: room.kind === 'video' } };
     this.members.set(room.me, { ...value, at: Date.now() });
-    if (!to) this.announceAt = Date.now() + PRESENCE_MS + Math.random() * 8000;
+    if (!to) {
+      const now = Date.now();
+      const awaitingAssignment = !this.root && extra.want && now - this.joinedAt < 5000;
+      this.announceAt = now + (awaitingAssignment ? 800 + Math.random() * 500 : PRESENCE_MS + Math.random() * 8000);
+    }
     control(this, 'media_hello', { media: value, ...extra }, to);
   }
 
@@ -147,6 +153,7 @@ class MediaRoom extends EventEmitter {
     this.rootKey = next;
     if (this.root) this.relayed = false;
     this.edges.clear();
+    this.edgeRevisions.clear();
     this.revision = 0;
     this.parent = null;
     this.failedParent = null;
@@ -193,7 +200,9 @@ class MediaRoom extends EventEmitter {
         }
         if (want === true && edge && (!before || Date.now() - (before.resend ?? 0) > 500)) {
           next.resend = Date.now();
-          this.sendEdge(from, edge, from);
+          for (const recipient of [from, edge.parent, edge.standby]) {
+            if (recipient && recipient !== this.room.me) this.sendEdge(from, edge, recipient);
+          }
           this.sendSlots(from);
         }
         next.resend ??= before?.resend;
@@ -311,8 +320,10 @@ class MediaRoom extends EventEmitter {
     }
     if (!isKey(key) || parent !== null && !isKey(parent) || standby !== null && !isKey(standby) ||
         parent === key || standby === key || parent && parent === standby) return;
+    if ((this.edgeRevisions.get(key) ?? 0) >= revision) return;
+    this.edgeRevisions.set(key, revision);
+    if (this.edgeRevisions.size > MAX_MEMBERS) this.edgeRevisions.delete(this.edgeRevisions.keys().next().value);
     const before = this.edges.get(key);
-    if (before && before.revision >= revision) return;
     const me = this.room.me;
     if (key !== me && parent !== me && standby !== me && !before) return;
     if (Array.isArray(body.peers) && body.peers.length <= 3) {
@@ -324,7 +335,7 @@ class MediaRoom extends EventEmitter {
         }
       }
     }
-    if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby, revision });
+    if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby });
     else this.edges.delete(key);
     if (key === me && before?.parent !== parent) this.failedParent = null;
     this.sync();
@@ -657,7 +668,10 @@ class MediaRoom extends EventEmitter {
     if (this.closed) return;
     const edge = this.edges.get(this.room.me);
     while (this.future.length && now - this.future[0].at > 500) this.futureBytes -= this.future.shift().wire.length;
-    if (now >= this.announceAt) this.announce({ want: !this.root && (!edge?.parent || !this.slotsReceived) });
+    if (now >= this.announceAt) {
+      const want = !this.root && (!this.links.get(edge?.parent)?.ready || !this.slotsReceived);
+      this.announce({ want });
+    }
     if (this.checkpoint.length && now >= (this.checkpointAt ?? 0)) {
       this.checkpointAt = now + 1000;
       const proofs = this.checkpoint.splice(0);

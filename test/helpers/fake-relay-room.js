@@ -62,7 +62,9 @@ class FakeRelayRoom extends EventEmitter {
       if (!sodium.crypto_sign_verify_detached(signature, message, from)) return;
       const control = JSON.parse(message);
       for (const [key, room] of this.bus.rooms) {
-        if (key !== this.me && (!to || to === key)) room.emit('control', control.type, control.body, this.me);
+        if (key !== this.me && (!to || to === key) && !this.bus.drop?.(control, this.me, key)) {
+          room.emit('control', control.type, control.body, this.me);
+        }
       }
     });
   }
