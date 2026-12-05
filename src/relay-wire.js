@@ -14,7 +14,7 @@ export const mediaTypes = ['media_hello', 'media_assign', 'media_sig', 'media_ke
 export const MAX_MEMBERS = 100;
 export const MAX_REQUESTS = 64;
 export const MAX_BLOCKS = 100;
-export const MAX_EPOCH = 4096;
+export const MAX_EPOCH = 512;
 export const MAX_TERMS = 5;
 export const MAX_CONTROL = 32 * 1024;
 export const MAX_PRESENCE = 512;
@@ -46,9 +46,12 @@ export function relayChannel(meta, secret) {
 const NONCE = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 const TAG = sodium.crypto_aead_xchacha20poly1305_ietf_ABYTES;
 
-export function seal(plain, secret, aad) {
+export function seal(plain, secret, aad, nonce) {
   const packet = Buffer.alloc(NONCE + TAG + plain.length);
-  sodium.randombytes_buf(packet.subarray(0, NONCE));
+  if (nonce) {
+    if (nonce.length !== NONCE) throw new RangeError('Invalid Relay nonce');
+    nonce.copy(packet);
+  } else sodium.randombytes_buf(packet.subarray(0, NONCE));
   sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(packet.subarray(NONCE), plain, Buffer.from(aad), null,
     packet.subarray(0, NONCE), secret);
   return packet;
@@ -134,9 +137,11 @@ export const freshRevision = (old, meta) => !old || (
 );
 
 export function validSnapshot(body, now) {
-  if (!fields(body, ['meta', 'cohosts', 'speakers', 'muted', 'members', 'invited', 'blocked', 'requests', 'pinned', 'next']) ||
+  if (!fields(body, ['meta', 'cohosts', 'speakers', 'muted', 'members', 'memberEpochs', 'invited', 'blocked', 'requests', 'pinned', 'next']) ||
       !validMeta(body.meta, now) || !keys(body.cohosts, 2) || !keys(body.speakers, 13) ||
-      !keys(body.muted, 16) || !keys(body.members, MAX_MEMBERS) || !keys(body.invited, MAX_MEMBERS) ||
+      !keys(body.muted, 16) || !keys(body.members, MAX_MEMBERS) || !Array.isArray(body.memberEpochs) ||
+      body.memberEpochs.length !== body.members.length || !body.memberEpochs.every(epoch => uint(epoch, body.meta.epoch) && epoch > 0) ||
+      !keys(body.invited, MAX_MEMBERS) ||
       !keys(body.blocked, MAX_BLOCKS) || !keys(body.requests, MAX_REQUESTS) ||
       !Array.isArray(body.pinned) || body.pinned.length > 3 || !body.pinned.every(ref)) return false;
   const stage = [body.meta.root, ...body.cohosts, ...body.speakers];

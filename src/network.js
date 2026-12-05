@@ -55,13 +55,14 @@ export class RocketNetwork {
         ['list', 'filter_list_details', 'community', 'community_state'].includes(envelope.message.kind);
       if (envelope.ts > now + 300_000 || !metadata && envelope.ts < now - 30 * DAY) return;
       const cap = this.#policy(channel).maxReceiveBytes;
-      if (Buffer.byteLength(JSON.stringify(envelope)) > cap) return;
+      const size = Buffer.byteLength(JSON.stringify(envelope));
+      if (size > cap) return;
       if (envelope.from === social.publicKey) return this.receive(channel, envelope);
-      if (!this.#admit(channel, envelope.from, now, relayStatus)) return;
+      if (!this.#admit(channel, envelope.from, now, relayStatus, size)) return;
       if (relay) return this.receive(channel, envelope);
       if ((channel === PUBLIC || channel.startsWith(COMMUNITY)) && envelope.message.t === 'rocket_want' && envelope.message.v === 1) {
         if (channel === PUBLIC) {
-          publicWant();
+          publicWant(envelope.from);
           this.#scheduleReplay();
         }
         else if (envelope.message.since === undefined) this.#answerCommunity(channel, now);
@@ -122,23 +123,25 @@ export class RocketNetwork {
       powDifficulty: isDirect ? pow.reply : pow.public };
   }
 
-  #admit(channel, author, now, relayStatus) {
+  #admit(channel, author, now, relayStatus, size) {
     const room = channel.startsWith(RELAY_PREFIX);
     const kind = room ? channel : relayStatus ? 'relay-status' : channel === this.inbox ? 'direct' : 'public';
     const window = Math.floor(now / (room ? 1_000 : 60_000));
     let counter = this.#rate.get(kind);
     if (counter?.window !== window) {
-      counter = { window, n: 0 };
+      counter = { window, n: 0, bytes: 0 };
       this.#rate.set(kind, counter);
       this.#byAuthor.set(kind, new Map());
     }
     const authors = this.#byAuthor.get(kind);
-    const seen = authors.get(author) ?? 0;
+    const seen = authors.get(author) ?? { n: 0, bytes: 0 };
     const total = room ? 768 : 300;
     const perAuthor = room ? 24 : relayStatus ? 20 : kind === 'direct' ? 24 : 40;
-    if (counter.n >= total || seen >= perAuthor) return false;
+    if (counter.n >= total || seen.n >= perAuthor ||
+        room && (counter.bytes + size > 512 * 1024 || seen.bytes + size > 96 * 1024)) return false;
     counter.n++;
-    authors.set(author, seen + 1);
+    counter.bytes += size;
+    authors.set(author, { n: seen.n + 1, bytes: seen.bytes + size });
     return true;
   }
 
