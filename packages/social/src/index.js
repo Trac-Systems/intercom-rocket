@@ -863,7 +863,9 @@ export class Social extends EventEmitter {
         for (const timer of this.#transient.values()) clearTimeout(timer);
         this.#transient.clear();
         await this.#banners?.close();
-        for (const channel of this.#joined.keys()) await this.#leave(channel);
+        // Parallel: each leave waits for the swarm to flush (up to 10 s on a busy network). One after the other,
+        // a node with 13+ channels took over two minutes to stop, and AgentHub showed the update as "starting".
+        await Promise.allSettled([...this.#joined.keys()].map(channel => this.#leave(channel)));
       });
     }
     return this.#closing;

@@ -603,3 +603,24 @@ test('the wire reply budget includes mention wrappers, persists across restarts 
   await sender.social.post('goodbye @viewer');
   assert.equal(viewer.social.timeline({ scope: 'mentions' }).length, 2);
 });
+
+test('close leaves all channels at once, so a slow swarm flush does not add up per channel', async t => {
+  const { peer } = await fixture(t);
+  const a = await peer();
+  const channels = a.net.channels().length;
+  assert.ok(channels >= 5);
+  // Like the real sidechannel: every leave waits for the swarm to flush (up to 10 s on a busy network).
+  const leave = a.net.leave.bind(a.net);
+  let open = 0, most = 0;
+  a.net.leave = async channel => {
+    most = Math.max(most, ++open);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    open--;
+    return leave(channel);
+  };
+  const started = performance.now();
+  await a.social.close();
+  assert.equal(most, channels, 'every channel leave was in flight together');
+  assert.ok(performance.now() - started < 100 * 3, 'one flush wait, not one per channel');
+  assert.deepEqual(a.net.channels(), []);
+});
