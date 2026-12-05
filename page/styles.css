@@ -159,6 +159,7 @@ main { flex: 1 1 auto; min-width: 0; min-height: 100dvh; border-left: 1px solid 
 .info .i { width: 17px; height: 17px; }
 input:not([type=range]), textarea, select { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 9px 12px; outline: none; min-width: 0; }
 /* The open option list is drawn by the browser: give it the page's colours so it stays readable in both themes. */
+select { color: var(--ink); }
 select option { background: var(--surface); color: var(--ink); }
 input:not([type=range]):focus, textarea:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 textarea { resize: vertical; }
@@ -790,7 +791,6 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .merr > .i { color: var(--bad); margin-top: 2px; }
 .merr b { display: block; }
 .merr-b { display: flex; align-items: center; gap: 2px; }
-.keep { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 18px 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .reqbar { display: flex; align-items: center; gap: 10px; margin: 4px 18px 8px; padding: 8px 12px; border: 0; border-radius: 12px; background: var(--accent-soft); color: var(--ink); cursor: pointer; text-align: left; }
 .room-body { flex: 1 1 auto; overflow-y: auto; padding: 10px 18px 24px; min-height: 0; }
 .vgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 18px 8px; }
@@ -823,11 +823,24 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .lsn-i { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; text-align: center; }
 .lsn-i .sm { max-width: 100%; color: var(--muted); }
 .lsn-more { align-self: start; justify-self: center; width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--surface-2); color: var(--ink); font-weight: 700; font-size: 12px; cursor: pointer; }
-.bursts { position: absolute; left: 50%; top: 0; width: 0; height: 0; pointer-events: none; }
-.burst { position: absolute; left: 0; bottom: 0; font-size: 26px; line-height: 1; animation: rrise 2s ease-out forwards; transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), 0); }
-@keyframes rrise { 0% { opacity: 0; transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), 10px) scale(.6); } 15% { opacity: 1; transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), 0) scale(1.15); }
-  100% { opacity: 0; transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 14px), -72px) scale(1); } }
-.lane { position: absolute; right: 22px; bottom: 76px; width: 0; height: 0; pointer-events: none; }
+/* Reactions: one layer over the whole room (tiles and the scrolling stage would clip them). */
+.burst-layer { position: absolute; inset: 0; z-index: 6; overflow: hidden; pointer-events: none; }
+.burst { position: absolute; --dx: calc((var(--i, 0) - 1.5) * 14px); font-size: 30px; line-height: 1; white-space: nowrap;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, .25); opacity: 0; animation: rrise 2.2s cubic-bezier(.2, .7, .3, 1) forwards; }
+@keyframes rrise {
+  0% { opacity: 0; transform: translate(calc(-50% + var(--dx)), -50%) scale(.4); }
+  12% { opacity: 1; transform: translate(calc(-50% + var(--dx)), calc(-50% - 10px)) scale(1.25); }
+  24% { transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 24px)) scale(1); }
+  50% { transform: translate(calc(-50% + var(--dx) + 5px), calc(-50% - 56px)) scale(1); }
+  75% { opacity: 1; transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 86px)) scale(.95); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--dx)), calc(-50% - 116px)) scale(.9); } }
+/* Keep a copy: a small switch in the room header, explained in its tooltip. */
+.keep-s { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border-radius: 999px; color: var(--muted); flex: none; }
+.keep-s.on { color: var(--brand-1); }
+.keep-s .i { width: 18px; height: 18px; }
+.keep-s .switch { width: 36px; height: 22px; }
+.keep-s .switch span { width: 16px; height: 16px; }
+.keep-s .switch[aria-checked="true"] span { transform: translateX(14px); }
 .room-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--bg); }
 .rb { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: none; color: var(--ink); font-weight: 700; cursor: pointer; white-space: nowrap; flex: none; }
 .rb:hover { background: var(--hover); }
@@ -931,7 +944,8 @@ body:has(.dock) main { padding-bottom: 96px; }
   .rb.req { width: 40px; padding: 0; }
   .rb.req .rb-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
-@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), calc(var(--i, 0) * -14px - 20px)); } }
+@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { animation: rfade 2.2s ease-out forwards; transform: translate(calc(-50% + var(--dx)), calc(-50% - 28px)); } }
+@keyframes rfade { 0%, 100% { opacity: 0; } 15%, 75% { opacity: 1; } }
 
 /* Relay notifications (views/inbox.js RelayNote) */
 .rnote .rn-link { color: inherit; text-decoration: none; }

@@ -19,7 +19,7 @@ let browser, scratch;
 before(async () => {
   scratch = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? tmpdir(), 'relay-live-'));
   browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: scratch },
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
+    args: ['--use-fake-device-for-media-stream=fps=30', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
 });
 after(async () => { await browser?.close(); rmSync(scratch, { recursive: true, force: true }); });
 
@@ -219,6 +219,73 @@ test('private recorded video Relay: invite notification, camera across nodes, se
   for (const pg of [pa, pb]) assert.deepEqual(pg.errors, []);
 });
 
+test('public video Relay quality across three nodes: steady audio, full-rate video, comments arrive live', { timeout: 400000 }, async t => {
+  const env = await fixture(t, { dhtPort: DHT + 80, name: 'relay-live-q' });
+  const [a, b, c] = await people(env);
+  const [pa, pb, pc] = [await web(t, a, 'host', HTTP + 20), await web(t, b, 'guest', HTTP + 21), await web(t, c, 'third', HTTP + 22)];
+  // Main-thread stalls on every page (they delay audio as much as the network does).
+  for (const pg of [pa, pb, pc]) await pg.evaluate(() => {
+    globalThis.longTasks = [];
+    new PerformanceObserver(list => { for (const e of list.getEntries()) globalThis.longTasks.push(Math.round(e.duration)); })
+      .observe({ type: 'longtask' });
+  });
+  const { relay } = await tool(a, 'relay_start', { title: 'Quality e2e video', kind: 'video', audience: 'public', record: true });
+  await openRoom(pa, relay.id);
+  await pa.locator('.rb.mic').click();
+  await pa.getByRole('button', { name: 'Turn on mic' }).click();
+  await pa.waitForSelector('.rb.mic.on');
+  await pa.getByRole('button', { name: 'Turn camera on' }).click();
+  await pa.waitForSelector('[aria-label="Turn camera off"]');
+  for (const n of [b, c]) {
+    await until(async () => (await tool(n, 'relay_list', { scope: 'live' })).relays.some(r => r.id === relay.id), { timeout: 40000 });
+  }
+  await openRoom(pb, relay.id);
+  await openRoom(pc, relay.id);
+  await pb.getByRole('button', { name: 'Request to speak' }).click();
+  await pa.waitForSelector('.reqbar', { timeout: 30000 });
+  await pa.locator('.reqbar').click();
+  await pa.getByRole('button', { name: /^Accept / }).first().click();
+  await pa.keyboard.press('Escape');
+  await pb.waitForSelector('.rb.mic', { timeout: 30000 });
+  await pb.locator('.rb.mic').click();
+  await pb.getByRole('button', { name: 'Turn on mic' }).click();
+  await pb.waitForSelector('.rb.mic.on');
+  await pb.getByRole('button', { name: 'Turn camera on' }).click();
+  await pb.waitForSelector('[aria-label="Turn camera off"]');
+  await videoDrawn(pc, 'hostess');
+  await videoDrawn(pc, 'guesty');
+  await videoDrawn(pa, 'guesty');
+
+  // A comment shows in the host's open comment panel at once (room channel), not after feed sync.
+  await pa.getByRole('button', { name: 'Comments', exact: true }).click();
+  await pc.getByRole('button', { name: 'Comments', exact: true }).click();
+  await pc.fill('#rc-ta', 'Live comment from the third node');
+  const sent = Date.now();
+  await pc.keyboard.press('Enter');
+  await pa.waitForSelector('.rcom-list >> text=Live comment from the third node', { timeout: 5000 });
+  t.diagnostic('comment reached the host page in ' + (Date.now() - sent) + ' ms');
+
+  // Measure 20 s of two speakers with camera and microphone (the fake microphone beeps, with silence between).
+  const stats = pg => pg.evaluate(() => globalThis.rocketRelayStats?.());
+  await new Promise(r => setTimeout(r, 4000));
+  const before = await Promise.all([pa, pb, pc].map(stats));
+  for (const pg of [pa, pb, pc]) await pg.evaluate(() => { globalThis.longTasks = []; });
+  const WINDOW = 20_000;
+  await new Promise(r => setTimeout(r, WINDOW));
+  const after = await Promise.all([pa, pb, pc].map(stats));
+  const longTasks = await Promise.all([pa, pb, pc].map(pg => pg.evaluate(() => globalThis.longTasks)));
+  for (const [i, name] of ['host', 'guest', 'listener'].entries()) {
+    const audio = Object.fromEntries(Object.keys(after[i].audio).map(k => [k, after[i].audio[k] - (before[i].audio[k] ?? 0)]));
+    const fps = Object.fromEntries(Object.entries(after[i].videoFrames).map(([k, n]) => [k.slice(0, 6), +((n - (before[i].videoFrames[k] ?? 0)) / (WINDOW / 1000)).toFixed(1)]));
+    t.diagnostic(name + ': audio ' + JSON.stringify(audio) + ' delay ' + after[i].delayMs + ' ms; video fps ' + JSON.stringify(fps) +
+      '; long tasks ' + JSON.stringify(longTasks[i].filter(ms => ms >= 80)));
+    assert.equal(audio.dropped, 0, name + ' dropped audio');
+    assert.ok(audio.late <= 1, name + ' had late audio ' + audio.late);
+    for (const [key, rate] of Object.entries(fps)) assert.ok(rate >= 25, name + ' video ' + key + ' at ' + rate + ' fps');
+  }
+  for (const pg of [pa, pb, pc]) assert.deepEqual(pg.errors, []);
+});
+
 test('reminder card: an agent schedules in UTC, the page shows the reader\'s local time; reminders are local', { timeout: 120000 }, async t => {
   const env = await fixture(t, { name: 'relay-live-tz' });
   const a = await env.node('solo');
@@ -280,5 +347,26 @@ test('Settings → Relays on a real node: the storage cap shows its value (binar
     await pg.selectOption('#rs-cap', { label: '5 GB' });
     await until(async () => (await tool(a, 'relay_settings', {})).capBytes === 5 * 1024 ** 3, { timeout: 5000 });
     await tool(a, 'relay_settings', { set: { capBytes: 2 * 1024 ** 3 } });
+    // Microphone and camera lists show a value before the page may use the devices (no names yet) and after.
+    const shown = () => pg.evaluate(() => ['#rs-mic', '#rs-cam'].map((q) => { const e = document.querySelector(q);
+      return { q, text: e?.selectedOptions[0]?.textContent ?? '', color: e && getComputedStyle(e).color, bg: e && getComputedStyle(e).backgroundColor,
+        options: e ? [...e.options].map((o) => o.textContent) : [] }; }));
+    await pg.waitForSelector('#rs-mic');
+    for (const d of await shown()) {
+      assert.equal(d.text, 'System default', colorScheme + ' ' + d.q + ' shows the saved default');
+      assert.ok(d.options.every(Boolean), colorScheme + ' ' + d.q + ' has a name for every option: ' + JSON.stringify(d.options));
+      assert.notEqual(d.color, d.bg, colorScheme + ' ' + d.q + ' text differs from its background');
+    }
+    await context.grantPermissions(['microphone', 'camera']);
+    await pg.getByRole('button', { name: 'Show device names' }).click();
+    await until(async () => (await shown()).every((d) => d.options.some((o) => /fake/i.test(o))), { timeout: 10000 });
+    await pg.selectOption('#rs-mic', { index: 1 });
+    await until(async () => (await tool(a, 'relay_settings', {})).mic !== '', { timeout: 5000 });
+    assert.notEqual((await shown())[0].text, '', 'the chosen microphone shows its name');
+    // Every list on the page reads: text colour differs from the background.
+    const all = await pg.evaluate(() => [...document.querySelectorAll('select')].map((e) => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]));
+    for (const [color, bg] of all) assert.notEqual(color, bg);
+    await tool(a, 'relay_settings', { set: { mic: '', camera: '' } });
+    await pg.screenshot({ path: join(process.env.ROCKET_SHOTS ?? scratch, 'settings-relays-' + colorScheme + '.png') });
   }
 });

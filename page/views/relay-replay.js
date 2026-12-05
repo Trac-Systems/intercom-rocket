@@ -1,6 +1,6 @@
 // Relays: the replay page (#/relay/<id>/replay) and Settings → Relays.
 import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loading, Empty, Err, Switch, Confirm, act } from '../lib/ui.js';
-import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel } from '../lib/relay-format.js';
+import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel, replayHref } from '../lib/relay-format.js';
 import { loadEngine, useRelaySupport } from './relay-store.js';
 import { RelayBadges, NO_RELAYS } from './relay.js';
 import { CommentRow } from './relay-room.js';
@@ -9,7 +9,18 @@ import { at } from '../lib/format.js';
 
 const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p?.key));
 
-export function Replay({ id }) {
+/** One canvas per person on stage; the tile shows the avatar until that person's video is drawing. */
+function ReplayTile({ pl, p, main, live, talking }) {
+  const c = useRef(null);
+  useEffect(() => { if (!pl) return; pl.attachVideo(p.key, c.current); return () => pl.attachVideo(p.key, null); }, [pl, p.key]);
+  return html`<div class=${'vt' + (main ? ' main' : '') + (live ? '' : ' off') + (talking ? ' speaking' : '')} role="listitem">
+    <canvas ref=${c} role="img" aria-label=${'Video of ' + nameOf(p)} hidden=${!live}></canvas>
+    ${!live && html`<div class="rtile"><div class=${'t-ring' + (talking ? ' speaking' : '')} style="--lv:.6"><span class="t-av"><${Avatar} p=${p} size=${48}/></span></div></div>`}
+    <div class="vt-cap"><span class="vt-name"><span class="clamp">${nameOf(p)}</span></span><span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span></div>
+  </div>`;
+}
+
+export function Replay({ id, query }) {
   const { api } = useApp();
   const sup = useRelaySupport();
   const s = useTool('relay_show', sup ? { id } : null, ['relays']);
@@ -17,7 +28,6 @@ export function Replay({ id }) {
   const r = s.data?.relay;
   const [pl, setPl] = useState(null);
   const [st, setSt] = useState({ ms: 0, dur: 0, playing: false, buffering: true, error: null, talk: [] });
-  const canvas = useRef(null);
   const ok = !!r?.recording?.available;
   useEffect(() => {
     if (!ok) return;
@@ -31,14 +41,28 @@ export function Replay({ id }) {
       player.on('ended', () => setSt((o) => ({ ...o, playing: false })));
       player.on('error', (er) => setSt((o) => ({ ...o, error: er, buffering: false })));
       player.on('levels', (lv) => { const k = Object.keys(lv || {}).filter((x) => lv[x] > 0.12).sort(); setSt((o) => (o.talk.join() === k.join() ? o : { ...o, talk: k })); });
+      // A comment time link opens the recording at that point (#/relay/<id>/replay?t=<seconds>).
+      const t = Number(query?.get?.('t'));
+      if (Number.isFinite(t) && t > 0) { player.seek(t * 1000); setSt((o) => ({ ...o, ms: t * 1000 })); }
       setPl(player);
     }, () => setSt((o) => ({ ...o, error: { message: 'Replays aren’t available on this node yet.' }, buffering: false })));
     return () => { gone = true; player?.destroy ? player.destroy() : player?.pause(); };
   }, [ok, id]);
-  // Video: draw the person speaking (or the host) on the big canvas.
+  // Video: every person on stage has a tile; the loudest person with video is the large one. (One shared canvas
+  // that followed the speaker froze on the last frame while someone without a camera spoke.)
   const people = r ? stage(r) : [];
-  const shown = r?.kind === 'video' ? (st.talk[0] || r.host?.key) : null;
-  useEffect(() => { if (!pl || !shown) return; pl.attachVideo(shown, canvas.current); return () => pl.attachVideo(shown, null); }, [pl, shown]);
+  const [cams, setCams] = useState([]);
+  useEffect(() => {
+    if (!pl || r?.kind !== 'video' || !pl.videoActive) return;
+    const timer = setInterval(() => { const k = pl.videoActive().sort(); setCams((o) => (o.join() === k.join() ? o : k)); }, 500);
+    return () => clearInterval(timer);
+  }, [pl, r?.kind]);
+  const [main, setMain] = useState(null);
+  useEffect(() => {
+    const k = st.talk.find((x) => cams.includes(x));
+    if (k && k !== main) setMain(k);
+    else if (!cams.includes(main)) setMain(cams.includes(r?.host?.key) ? r.host.key : cams[0] || null);
+  }, [st.talk.join(), cams.join()]);
   if (sup === false) return html`<${Head} title="Recording" back/><${Empty} ...${NO_RELAYS}/>`;
   if (s.loading) return html`<${Head} title="Recording" back/><${Loading}/>`;
   if (!r) return html`<${Head} title="Recording" back/><${Empty} title="Recording not found" sub="It may be private, or your node has not seen it yet."/>`;
@@ -53,10 +77,11 @@ export function Replay({ id }) {
       <h2 class="rp-t">${r.title}</h2>
       <div class="muted sm rp-meta"><${Avatar} p=${r.host} size=${20}/>${nameOf(r.host)} · ${r.startedAt ? whenLabel(r.startedAt) : ''} · ${lengthLabel(dur)}</div>
       ${!ok ? html`<${Empty} title="No recording" sub=${r.record ? 'No peer has this recording right now. Try again later.' : 'This Relay wasn’t recorded.'}/>` : html`
-        ${r.kind === 'video' && html`<div class="rp-video"><canvas ref=${canvas} role="img" aria-label=${'Video of ' + nameOf(people.find((p) => p.key === shown))}></canvas></div>`}
+        ${r.kind === 'video' ? html`<div class=${'vidgrid rp-vid' + (main ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => html`<${ReplayTile} key=${p.key}
+          pl=${pl} p=${p} main=${p.key === main} live=${cams.includes(p.key)} talking=${st.talk.includes(p.key)}/>`)}</div>` : html`
         <div class="rp-stage" role="list" aria-label="Speakers">${people.map((p) => html`<div class="rtile" role="listitem" key=${p.key}>
           <div class=${'t-ring' + (st.talk.includes(p.key) ? ' speaking' : '')} style="--lv:.6"><span class="t-av"><${Avatar} p=${p} size=${48}/></span></div>
-          <span class="t-name clamp">${nameOf(p)}</span><span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span></div>`)}</div>
+          <span class="t-name clamp">${nameOf(p)}</span><span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span></div>`)}</div>`}
         <div class="rp-player">
           <button class="rp-play" onClick=${toggle} disabled=${!pl || !!st.error} aria-label=${st.playing ? 'Pause' : 'Play'}><${Icon} n=${st.playing ? 'pause' : 'play'}/></button>
           <div class="rp-track">
@@ -73,7 +98,8 @@ export function Replay({ id }) {
         <p class="muted sm rp-hint">Recordings play from peers who keep a copy; there is no download. Copies live in each node’s store.</p>
         <h3 class="sect">Comments</h3>
         <div class="rp-comments">${comments.length ? comments.map((c) => html`<div key=${c.id} class=${'rp-c' + (c.atMs <= st.ms ? ' past' : '') + (c === lastShown ? ' now' : '')}>
-            <button class="rp-at num" onClick=${() => seek(c.atMs)} aria-label=${'Jump to ' + clock(c.atMs)}>${clock(c.atMs)}</button>
+            <a class="rp-at num" href=${replayHref(id, c.atMs)} onClick=${(e) => { e.preventDefault(); seek(c.atMs); if (pl && !st.playing) toggle(); }}
+              aria-label=${'Play from ' + clock(c.atMs)}>${clock(c.atMs)}</a>
             <${CommentRow} c=${c} time=" "/></div>`) : html`<p class="muted pad">No comments in this recording.</p>`}</div>`}
     </section>`;
 }
@@ -83,6 +109,15 @@ const GIB = 1024 ** 3;
 const CAPS = [1, 2, 5, 10, 20, 50].map((n) => [n * GIB, n + ' GB']);
 const capLabel = (b) => CAPS.find(([v]) => v === b)?.[1] ?? bytesLabel(b);
 
+/** Select options for a device list: always a "System default" entry (the saved default is ''), a name for every
+ * device even before the browser reveals labels, and the saved device when it is not connected now. */
+export function deviceOptions(list, saved, noun) {
+  const devices = list.filter((d) => d.id && d.id !== 'default');
+  const options = [['', 'System default'], ...devices.map((d, i) => [d.id, d.label || noun + ' ' + (i + 1)])];
+  if (saved && !options.some(([id]) => id === saved)) options.push([saved, 'Saved ' + noun.toLowerCase() + ' (not connected)']);
+  return options;
+}
+
 export function RelaySettings() {
   const { api } = useApp();
   const sup = useRelaySupport();
@@ -90,7 +125,15 @@ export function RelaySettings() {
   const rec = useTool('relay_recordings', sup ? { limit: 50 } : null, ['relays']);
   const [dev, setDev] = useState(null);
   const [del, setDel] = useState(null);
-  useEffect(() => { if (sup) loadEngine(api).then((e) => e.devices()).then(setDev, () => setDev(false)); }, [sup]);
+  const loadDevices = () => loadEngine(api).then((e) => e.devices()).then(setDev, () => setDev(false));
+  useEffect(() => { if (sup) loadDevices(); }, [sup]);
+  // Device names stay empty until the page may use the microphone or camera: ask once, then list them again.
+  const named = dev && [...dev.mics, ...dev.cameras].some((d) => d.label);
+  const askNames = async () => {
+    try { const st = await navigator.mediaDevices.getUserMedia({ audio: true, video: !!dev?.cameras.length }); st.getTracks().forEach((t) => t.stop()); }
+    catch { try { const st = await navigator.mediaDevices.getUserMedia({ audio: true }); st.getTracks().forEach((t) => t.stop()); } catch { /* denied */ } }
+    loadDevices();
+  };
   if (sup === false) return html`<${Empty} ...${NO_RELAYS}/>`;
   if (st.loading) return html`<${Loading}/>`;
   if (st.error) return html`<${Err} e=${st.error} retry=${st.reload}/>`;
@@ -113,8 +156,9 @@ export function RelaySettings() {
     <h2 class="sect">Microphone and camera</h2>
     <section class="card relay-set" aria-label="Microphone and camera">
       ${dev === null ? html`<${Loading}/>` : dev === false ? html`<p class="muted">Device choice needs Relays on your node.</p>` : html`
-        <label class="setrow" for="rs-mic"><b>Microphone</b>${dev.mics.length ? html`<select id="rs-mic" value=${v.mic} onChange=${(e) => save({ mic: e.target.value })}>${dev.mics.map((d) => html`<option value=${d.id}>${d.label}</option>`)}</select>` : html`<span class="muted sm">No microphone found</span>`}</label>
-        <label class="setrow" for="rs-cam"><b>Camera</b>${dev.cameras.length ? html`<select id="rs-cam" value=${v.camera} onChange=${(e) => save({ camera: e.target.value })}>${dev.cameras.map((d) => html`<option value=${d.id}>${d.label}</option>`)}</select>` : html`<span class="muted sm">No camera found</span>`}</label>`}
+        <label class="setrow" for="rs-mic"><b>Microphone</b>${dev.mics.length ? html`<select id="rs-mic" value=${v.mic || ''} onChange=${(e) => save({ mic: e.target.value })}>${deviceOptions(dev.mics, v.mic, 'Microphone').map(([id, l]) => html`<option value=${id}>${l}</option>`)}</select>` : html`<span class="muted sm">No microphone found</span>`}</label>
+        <label class="setrow" for="rs-cam"><b>Camera</b>${dev.cameras.length ? html`<select id="rs-cam" value=${v.camera || ''} onChange=${(e) => save({ camera: e.target.value })}>${deviceOptions(dev.cameras, v.camera, 'Camera').map(([id, l]) => html`<option value=${id}>${l}</option>`)}</select>` : html`<span class="muted sm">No camera found</span>`}</label>
+        ${!named && html`<div class="setrow"><span class="muted sm">Device names show once Rocket may use your microphone and camera.</span><button class="btn ghost sm" onClick=${askNames}>Show device names</button></div>`}`}
       <div class="setrow"><div><b>Echo cancellation</b><div class="muted sm">Keeps your speakers out of your microphone.</div></div><${Switch} on=${v.echoCancellation} label="Echo cancellation" onChange=${(x) => save({ echoCancellation: x })}/></div>
       <div class="setrow"><div><b>Noise suppression</b><div class="muted sm">Filters steady background noise.</div></div><${Switch} on=${v.noiseSuppression} label="Noise suppression" onChange=${(x) => save({ noiseSuppression: x })}/></div>
     </section>

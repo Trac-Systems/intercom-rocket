@@ -84,7 +84,9 @@ test('mix worklet caps speakers at sixteen, buffers audio, and reports speaking 
   assert.ok(output.every(sample => sample === 0));
   test.advance(5760);
   mix.process([], [[output]]);
-  assert.ok(output.every(sample => sample > 0.59 && sample < 0.61));
+  // The first 2 ms fade in (no click at a speaker's first packet), then full level.
+  assert.ok(output.subarray(96).every(sample => sample > 0.59 && sample < 0.61));
+  assert.ok(output[0] === 0 && output[48] > 0 && output[48] < 0.59);
   for (let i = 0; i < 40; i++) {
     output.fill(0);
     test.advance(128);
@@ -97,4 +99,87 @@ test('mix worklet caps speakers at sixteen, buffers audio, and reports speaking 
   assert.equal(mix.streams.size, 15);
   mix.port.onmessage({ data: { reset: true } });
   assert.equal(mix.streams.size, 0);
+});
+
+/** Run the mixer like an AudioWorklet: deliver packets at their arrival frames and render 128-frame quanta. */
+function playout({ target = 80, packets, until }) {
+  const test = worklets();
+  const mix = test.create('mix');
+  mix.port.onmessage({ data: { target } });
+  const out = [];
+  const queue = packets.slice().sort((a, b) => a.arrive - b.arrive);
+  let frame = 0;
+  while (frame < until) {
+    while (queue.length && queue[0].arrive <= frame) {
+      const { tsMs, samples } = queue.shift();
+      mix.port.onmessage({ data: { key: 'a', tsMs, samples } });
+    }
+    const output = new Float32Array(128);
+    mix.process([], [[output]]);
+    out.push(output);
+    test.advance(128);
+    frame += 128;
+  }
+  const all = new Float32Array(out.length * 128);
+  out.forEach((chunk, i) => all.set(chunk, i * 128));
+  const stats = mix.messages.at(-1)?.stats;
+  return { all, stats, mix };
+}
+const tone = (k, level = 0.3) => Float32Array.from({ length: 960 }, (_, i) => level * Math.sin((k * 960 + i) * 2 * Math.PI * 300 / 48000));
+/** Frames of silence inside the played span (after the first sound until the last). */
+function holes(all) {
+  let first = all.findIndex(v => v !== 0), last = all.length - 1;
+  while (last > 0 && all[last] === 0) last--;
+  let silent = 0;
+  for (let i = first; i <= last; i++) if (all[i] === 0 && all[i - 1] === 0 && all[i + 1] === 0) silent++;
+  return silent;
+}
+
+test('mix worklet plays 20 ms packets back to back despite whole-millisecond timestamps and arrival jitter', () => {
+  // Sender timestamps carry a fractional start (rounded to whole ms) and arrive in 90 ms batches with 0-40 ms jitter.
+  const packets = [];
+  for (let k = 0; k < 150; k++) {
+    const tsMs = Math.round(1000.6 + k * 20) >>> 0;
+    const batch = Math.floor(k / 4);
+    const arrive = Math.round((batch * 80 + 90 + ((batch * 37) % 41)) * 48);
+    packets.push({ tsMs, arrive, samples: tone(k) });
+  }
+  const { all, stats } = playout({ packets, until: 48 * 3600 });
+  assert.equal(holes(all), 0, 'no silence inside continuous speech');
+  assert.equal(stats.late, 0);
+  assert.equal(stats.dropped, 0);
+});
+
+test('mix worklet moves the playout point once for a late burst instead of dropping speech', () => {
+  const packets = [];
+  for (let k = 0; k < 200; k++) {
+    // A 400 ms network stall at packet 60: everything after it arrives 400 ms later than before.
+    const arrive = (100 + k * 20 + (k >= 60 ? 400 : 0)) * 48;
+    packets.push({ tsMs: 5000 + k * 20, arrive, samples: tone(k) });
+  }
+  const { all, stats, mix } = playout({ packets, until: 48 * 5200 });
+  assert.equal(stats.dropped, 0, 'no packet dropped');
+  assert.ok(stats.late >= 1 && stats.late <= 2, 'one move of the playout point, got ' + stats.late);
+  // All 200 packets played: total non-silent samples cover them.
+  let sound = 0;
+  for (const v of all) if (v !== 0) sound++;
+  assert.ok(sound > 199 * 960 * 0.98, 'played ' + sound + ' samples');
+  // The buffer adapted: later jitter is covered.
+  assert.ok(mix.streams.get('a').need >= 80);
+});
+
+test('mix worklet removes spare delay by skipping silent packets only', () => {
+  const packets = [];
+  let last = 0;
+  for (let k = 0; k < 400; k++) {
+    // First 2 s arrive with heavy jitter (buffer grows), then smooth; speech every other second, silence between.
+    // A reliable stream delivers in order: a packet never arrives before the one sent ahead of it.
+    const jitter = k < 100 ? (k % 5) * 60 : 0;
+    const speaking = Math.floor(k / 50) % 2 === 0;
+    last = Math.max(last, (100 + k * 20 + jitter) * 48);
+    packets.push({ tsMs: 9000 + k * 20, arrive: last, samples: speaking ? tone(k) : new Float32Array(960) });
+  }
+  const { stats } = playout({ packets, until: 48 * 8400 });
+  assert.ok(stats.trimmed > 0, 'trimmed silent packets');
+  assert.equal(stats.dropped, 0);
 });

@@ -978,6 +978,7 @@ export class Relays {
       }
     }
     if (!room.presence.has(from)) return;
+    if (type === 'comment_live' && room.audience === 'public' && data.meta.post) return this.#receiveLiveComment(room, body, from);
     if (type === 'reaction' && emojis.includes(body.emoji) &&
         this.#limit(room, 'react/' + from, 2, 1000) && this.#limit(room, 'react/all', 256, 1000)) {
       this.#emit(room, 'reaction', { key: from, emoji: body.emoji });
@@ -1300,7 +1301,15 @@ export class Relays {
     if (caller.kind !== 'owner') this.service.permit(caller, 'replies');
     if (data.meta.post) {
       const { post } = await this.service.publish({ parent: data.meta.post, text, card: false }, caller);
-      return { comment: this.#publicComment(data, this.service.viewPost(this.service.getPost(post))) };
+      const comment = this.#publicComment(data, this.service.viewPost(this.service.getPost(post)));
+      // The reply reaches feeds through normal sync, which can take minutes for people who do not follow the
+      // author. Everyone in the room sees it at once through the room channel.
+      const room = this.roomFor(id);
+      if (room?.joined && !room.awaitingEpoch && this.#limit(room, 'comment/' + this.me, 12, 60_000)) {
+        this.#send(room, 'comment_live', { id: comment.id, text: comment.text, at: comment.at,
+          ...(comment.authorKind && { authorKind: comment.authorKind }) });
+      }
+      return { comment };
     }
     requireThat(active(this.#currentState(data)), 'conflict', 'Private Relay comments are sent while the room is live');
     const room = this.roomFor(id);
@@ -1344,6 +1353,21 @@ export class Relays {
         this.#storeComment(room.data, wire, author, room, true);
     }
     room.commentCursor = body.next;
+  }
+
+  /** A public comment announced in the room by its author. The signed reply post follows through feed sync and
+   * has the same id, so pages show it once. */
+  #receiveLiveComment(room, body, from) {
+    const { data } = room;
+    if (!fields(body, ['id', 'text', 'at', 'authorKind']) || typeof body.id !== 'string' || !body.id || body.id.length > 128 ||
+        !short(body.text, 500) || typeof body.at !== 'string' || !Number.isFinite(Date.parse(body.at)) ||
+        body.authorKind !== undefined && !['owner', 'agent'].includes(body.authorKind)) return;
+    if (body.authorKind === 'agent' && !data.meta.allowAgentComments) return;
+    if (!this.#limit(room, 'comment/' + from, 12, 60_000) || !this.#limit(room, 'comment/all', 64, 1000)) return;
+    const at = Math.min(Date.parse(body.at), this.now());
+    this.#emit(room, 'comment', { comment: { relay: data.meta.id, id: body.id, ...this.#person(from),
+      ...(body.authorKind && { authorKind: body.authorKind }), at: iso(at), text: body.text,
+      atMs: this.#offset(data, at), post: { key: from, id: body.id } } });
   }
 
   async #commentWhileViewing(data, wire) {
@@ -1434,6 +1458,9 @@ export class Relays {
       this.#change('feed');
       return;
     }
+    // The host may be unreachable only because this node lost its connections: look up the room's peers again
+    // (rate-limited by the transport) instead of waiting for the swarm's 10-minute refresh.
+    this.transport.reconnect?.();
     if (room.lostRootAt === undefined) {
       room.lostRootAt = this.now();
       room.emit('roles');
@@ -1462,6 +1489,7 @@ export class Relays {
         }
         for (const [member, presence] of [...room.presence].sort(comparePresence)) {
           if (member === this.me || now - presence.at < this.timing.missed) continue;
+          this.transport.reconnect?.();
           this.#forgetPresence(room, member);
           if (room.isHost && (room.audience === 'private' || data.cohosts.includes(member) || data.speakers.includes(member) || data.requests.includes(member)))
             await this.#remove(room, member, false, true);

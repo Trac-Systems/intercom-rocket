@@ -235,6 +235,7 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
       pause() { playing = false; stop(); pemit('levels', {}); },
       seek(ms) { pos = Math.max(0, Math.min(duration || ms, ms)); pemit('time', { ms: pos, durationMs: duration }); },
       attachVideo(key, canvas) { if (canvas) replayCanvases.set(key, canvas); else replayCanvases.delete(key); ensureDraw(); },
+      videoActive() { return playing && replayRelay?.kind === 'video' ? [...replayCanvases.keys()] : []; },
       destroy() { gone = true; stop(); playing = false; replayCanvases.clear(); ensureDraw(); pl.clear(); },
     };
   }

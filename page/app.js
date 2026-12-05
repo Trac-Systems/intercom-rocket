@@ -149,7 +149,7 @@ function App({ me0 }) {
     : r.name === 'u' && (r.parts[2] === 'followers' || r.parts[2] === 'following') ? html`<${Follows} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} dir=${r.parts[2]}/>`
     : r.name === 'u' ? html`<${Profile} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : r.name === 'post' ? html`<${Thread} key=${r.parts[1] + r.parts[2]} keyHex=${r.parts[1]} id=${r.parts[2]}/>`
-    : r.name === 'relay' && r.parts[2] === 'replay' ? html`<${Replay} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
+    : r.name === 'relay' && r.parts[2] === 'replay' ? html`<${Replay} key=${r.parts[1] + (r.query.get('t') || '')} id=${r.parts[1] || ''} query=${r.query}/>`
     : r.name === 'relay' ? html`<${RelayPage} key=${r.parts[1]} id=${r.parts[1] || ''}/>`
     : html`<${Home}/>`;
   const activeName = r.name === 'me' || ((r.name === 'p' || r.name === 'u') && r.parts[1] === me?.key) ? 'profile' : r.name === 'post' || r.name === 'p' || r.name === 'u' || r.name === 'relay' ? '' : r.name;

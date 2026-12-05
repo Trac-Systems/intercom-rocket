@@ -116,6 +116,11 @@ const SURFACES = [
     await pg.fill('#rs-title', 'Relays Q&A with the Rocket team (moved)'); await pg.fill('#rs-time', '21:30'); }],
   ['edit-sheet-error', async (pg, env) => { await scheduleOwn(pg, env); await pg.getByRole('button', { name: 'Edit' }).click(); await pg.waitForSelector('dialog.relay-start[open] .rs-ro');
     await pg.fill('#rs-date', '2027-03-14'); await pg.fill('#rs-time', '02:30'); await pg.waitForSelector('.rs-err'); }],
+  ['room-video-reactions', async (pg, env) => { await join(pg, env.ids.video); await pg.waitForTimeout(600); const d = env.server.relayDev;
+    const stageKeys = await pg.evaluate(() => [...document.querySelectorAll('.room-d [data-rk]')].map((e) => e.dataset.rk));
+    for (const [i, e] of ['🔥', '👏', '💜', '😂'].entries()) d.react(env.ids.video, stageKeys[i % stageKeys.length], e);
+    d.react(env.ids.video, 'hugo', '🙏'); await pg.waitForTimeout(650); }],
+  ['room-keep-tip', async (pg, env) => { await join(pg, env.ids.voice); await pg.locator('.room-d .keep-s').hover(); await pg.waitForSelector('#tip.on'); await pg.waitForTimeout(400); }],
   ['room-tooltip', async (pg, env) => { await join(pg, env.ids.voice); await pg.locator('.room-d[open] [data-tip="Comments"]').hover(); await pg.waitForSelector('#tip.on'); await pg.waitForTimeout(400); }],
   ['dock', async (pg, env) => { await join(pg, env.ids.voice); await pg.getByRole('button', { name: 'Minimize' }).click(); await go(pg, 'p/@mara'); await pg.waitForSelector('.dock'); await pg.waitForTimeout(300); }],
   ['replay', async (pg, env) => { await fake(pg, { replaySpeed: 400 }); await go(pg, 'relay/' + env.ids.ended + '/replay'); await pg.getByRole('button', { name: 'Play' }).click(); await pg.waitForTimeout(1600); await pg.getByRole('button', { name: 'Pause' }).click(); }],

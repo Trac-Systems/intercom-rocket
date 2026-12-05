@@ -214,6 +214,9 @@ export class SidechannelTransport extends EventEmitter {
       this.#relay = new BlindRelay(peer, { ...relayOptions, relays: relayKeys(relays).filter(k => k !== self) });
       this.#relay.setRelays(defaults);
     }
+    // Hyperswarm looks up topic peers again only every 10 minutes and HyperDHT refreshes only its own announcements
+    // on a network change: after Wi-Fi switches or sleep, look the peers up again at once.
+    this.#swarm.dht?.on?.('network-change', () => this.reconnect());
     this.#swarm.on('connection', stream => {
       stream.userData = Protomux.from(stream);
       stream.once('close', () => this.emit('peer', this.peerCount()));
@@ -311,6 +314,20 @@ export class SidechannelTransport extends EventEmitter {
 
   peerCount() {
     return this.#closing ? 0 : this.#swarm.connections.size;
+  }
+
+  #reconnectAt = 0;
+
+  /** Look up the peers of every joined topic now instead of at the next 10-minute refresh. Call after a network
+   * outage (lost room host, missing media parent). At most once per 10 seconds. @returns {boolean} started */
+  reconnect() {
+    const now = Date.now();
+    if (this.#closing || now - this.#reconnectAt < 10_000) return false;
+    this.#reconnectAt = now;
+    for (const discovery of this.#swarm.topics?.() ?? []) {
+      Promise.resolve().then(() => discovery.refresh()).catch(() => {});
+    }
+    return true;
   }
 
   /** Sign a domain-separated application message without exposing the identity secret. */

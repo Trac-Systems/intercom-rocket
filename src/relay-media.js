@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import { RelayLink, LINK_TIMEOUT } from './relay-media-link.js';
+import { RelayLink, LINK_TIMEOUT, OPEN_TIMEOUT } from './relay-media-link.js';
 import { assignTree, maxFanout, startFanout } from './relay-media-tree.js';
 import {
   AUDIO, HIGH, LOW, KEY, MAX_FRAME_BYTES, MAX_STREAMS, MAX_BATCH, PROTOCOL, STREAM_MAP,
@@ -349,7 +349,7 @@ class MediaRoom extends EventEmitter {
     const id = channelId(this.room.id, key);
     if (!old?.equals(id)) {
       if (old) stream.userData.unpair({ protocol: PROTOCOL, id: old });
-      stream.userData.pair({ protocol: PROTOCOL, id }, () => this.openLink(stream, id, key));
+      stream.userData.pair({ protocol: PROTOCOL, id }, () => this.openLink(stream, id, key, true));
       this.paired.set(stream, id);
     }
     const keyHex = stream.remotePublicKey.toString('hex');
@@ -358,7 +358,7 @@ class MediaRoom extends EventEmitter {
         Date.now() >= (this.nextDial.get(keyHex) ?? 0)) this.openLink(stream, id, key);
   }
 
-  openLink(stream, id, key) {
+  openLink(stream, id, key, remote = false) {
     const remoteSwarm = stream.remotePublicKey.toString('hex');
     const me = this.room.me;
     const ownEdge = this.edges.get(me);
@@ -371,7 +371,15 @@ class MediaRoom extends EventEmitter {
         }
       }
     }
-    if (!peer || this.links.has(peer) || this.room.role(peer) === 'none') return;
+    if (!peer || this.room.role(peer) === 'none') return;
+    const existing = this.links.get(peer);
+    if (existing) {
+      // The peer opened a new channel: it gave up on the old one (its close can be lost with a dropped connection).
+      if (!remote) return;
+      this.links.delete(peer);
+      existing.close();
+      if (this.parent === peer) this.selectParent();
+    }
     const epoch = this.room.epoch;
     const proof = key ? Buffer.alloc(36) : Buffer.alloc(0);
     if (key) {
@@ -412,9 +420,14 @@ class MediaRoom extends EventEmitter {
     for (const [child, assignment] of this.edges) {
       if (assignment.parent === me || assignment.standby === me) needed.add(child);
     }
+    const now = Date.now();
     for (const [key, link] of this.links) {
-      if (needed.has(key) && this.members.get(key)?.swarmKey === link.swarmKey && this.room.role(key) !== 'none') continue;
+      // A link whose other side never answered the open is retried, so a lost open cannot leave the room
+      // reconnecting for good.
+      const stuck = !link.ready && now - link.createdAt > OPEN_TIMEOUT;
+      if (!stuck && needed.has(key) && this.members.get(key)?.swarmKey === link.swarmKey && this.room.role(key) !== 'none') continue;
       this.links.delete(key);
+      if (stuck) this.nextDial.set(link.swarmKey, now + 350);
       link.close();
     }
     const leases = new Set([...upstream].map(key => this.members.get(key)?.swarmKey).filter(Boolean));
@@ -489,7 +502,9 @@ class MediaRoom extends EventEmitter {
       if (!key || !instance || directs && key !== peer || !isSpeaker(this.room, key)) return;
       const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
       if (!batch) return this.badLink(peer, link);
-      link.proofs.set(batch.stream, batch);
+      // Keep a few recent batches: voice can be forwarded ahead of older queued video from the same speaker.
+      const recent = (link.proofs.get(batch.stream) ?? []).filter(old => old.seq !== batch.seq).slice(-3);
+      link.proofs.set(batch.stream, [...recent, batch]);
       if (!this.progress.has(key)) this.progress.set(key, new Map());
       const progress = this.progress.get(key);
       progress.set(batch.seq, wire);
@@ -502,8 +517,8 @@ class MediaRoom extends EventEmitter {
     if (!source || !isSpeaker(this.room, source) || directs && source !== peer) return;
     const track = frame.stream * 4 + frame.layer;
     if (frame.seq <= (this.seen.get(track) ?? -1)) return;
-    const batch = link.proofs.get(frame.stream);
-    if (!this.private && !batchContains(batch, wire, frame)) return this.badLink(peer, link);
+    const batch = link.proofs.get(frame.stream)?.findLast(candidate => batchContains(candidate, wire, frame));
+    if (!this.private && !batch) return this.badLink(peer, link);
     const plain = this.private ? openFrame(wire, frame, epoch => this.room.mediaKey(epoch)) : wire;
     if (!plain) {
       // A frame from an unavailable epoch may precede the sealed epoch update.
@@ -699,6 +714,22 @@ class MediaRoom extends EventEmitter {
       this.loseParent(this.parent);
       upstream.close();
     }
+    // Children ping every 200 ms too: a child that went silent frees its slot (its close may never arrive).
+    for (const [key, link] of this.links) {
+      if (key !== this.parent && link.ready && now - link.lastHeard > 4 * LINK_TIMEOUT) {
+        this.links.delete(key);
+        link.close();
+        this.updateSubscription();
+      }
+    }
+    if (!this.root && !this.parent) {
+      this.parentlessSince ??= now;
+      // No path for a while: the swarm may have dropped this node's connections. Look peers up again and redial.
+      if (now - this.parentlessSince > 3000) {
+        this.media.transport?.reconnect?.();
+        for (const key of this.leases) this.media.redial(key);
+      }
+    } else this.parentlessSince = undefined;
     for (const link of this.links.values()) {
       link.tick(now);
       if (link.active && link.queue.lagged && link.queue.items.length === 0 && link.mux.drained &&
@@ -773,6 +804,7 @@ class MediaRoom extends EventEmitter {
 export class RelayMedia {
   rooms = new Map();
   leases = new Map();
+  redialed = new Map();
 
   constructor({ transport, relays, log = () => {} }) {
     this.transport = transport;
@@ -806,6 +838,19 @@ export class RelayMedia {
     const count = this.leases.get(key) ?? 0;
     if (!count) this.swarm.joinPeer?.(Buffer.from(key, 'hex'));
     this.leases.set(key, count + 1);
+  }
+
+  /** Hyperswarm stops retrying an explicit peer after four failed attempts (then once per 10 minutes); leaving and
+   * joining again starts a fresh attempt. At most once per 4 s per peer, and only while this node holds a lease. */
+  redial(key, now = Date.now()) {
+    if (!this.leases.get(key) || now - (this.redialed.get(key) ?? 0) < 4000) return false;
+    if ([...this.swarm?.connections ?? []].some(stream => stream.remotePublicKey?.toString('hex') === key)) return false;
+    this.redialed.set(key, now);
+    if (this.redialed.size > 256) this.redialed.delete(this.redialed.keys().next().value);
+    const peer = Buffer.from(key, 'hex');
+    this.swarm.leavePeer?.(peer);
+    this.swarm.joinPeer?.(peer);
+    return true;
   }
 
   release(key) {

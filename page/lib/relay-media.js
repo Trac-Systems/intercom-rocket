@@ -6,7 +6,10 @@ const LOW = 1;
 const HIGH = 2;
 const KEY = 1;
 const AUDIO_DECODE = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 };
-const AUDIO_ENCODE = { ...AUDIO_DECODE, bitrate: 32_000, opus: { format: 'opus', frameDuration: 20_000, usedtx: true } };
+// No DTX: Chrome's Opus encoder and decoder label packets by counting 20 ms frames, so every packet that is
+// skipped (silence, loss) would shift the timestamps of everything after it. Each packet carries its own capture time.
+const AUDIO_ENCODE = { ...AUDIO_DECODE, bitrate: 32_000, opus: { format: 'opus', frameDuration: 20_000, usedtx: false } };
+const PACKET_MS = 20;
 const VIDEO_ENCODE = [
   { layer: LOW, width: 640, height: 360, bitrate: 400_000 },
   { layer: HIGH, width: 1280, height: 720, bitrate: 1_200_000 },
@@ -58,7 +61,7 @@ function readFrame(data) {
     payload: new Uint8Array(data, HEADER) };
 }
 
-function writeChunk(stream, layer, seq, chunk) {
+function writeChunk(stream, layer, seq, chunk, timestamp = chunk.timestamp) {
   const data = new ArrayBuffer(HEADER + chunk.byteLength);
   const header = new DataView(data);
   header.setUint8(0, 1);
@@ -66,7 +69,7 @@ function writeChunk(stream, layer, seq, chunk) {
   header.setUint8(2, layer);
   header.setUint8(3, chunk.type === 'key' ? KEY : 0);
   header.setUint32(4, seq, true);
-  header.setUint32(8, Math.floor(chunk.timestamp / 1000), true);
+  header.setUint32(8, Math.round(timestamp / 1000) >>> 0, true);
   chunk.copyTo(new Uint8Array(data, HEADER));
   return data;
 }
@@ -104,6 +107,8 @@ class Playback {
   transit = 0;
   writtenAudio = 0;
   readAudio = 0;
+  videoFrames = {};
+  videoAt = {};
 
   constructor(events) { this.events = events; }
 
@@ -121,6 +126,7 @@ class Playback {
         this.mix.port.onmessage = ({ data }) => {
           this.delay = data.delay;
           this.readAudio = data.received;
+          this.audioStats = data.stats;
           const localKey = this.slots[this.localSlot];
           if (localKey && this.localLevel && performance.now() - this.localLevel.at < 160) {
             data.levels[localKey] = this.localLevel.value;
@@ -138,7 +144,8 @@ class Playback {
 
   target(role) {
     this.role = role;
-    const target = SPEAKER_ROLES.has(role) ? 120 : 300;
+    // Floors for the adaptive buffer: people on stage talk to each other, listeners can wait a little longer.
+    const target = SPEAKER_ROLES.has(role) ? 80 : 250;
     this.delay = target;
     this.mix?.port.postMessage({ target });
   }
@@ -184,18 +191,28 @@ class Playback {
     if (!this.mix || !globalThis.AudioDecoder) return;
     let decoder = this.audio.get(key);
     if (!decoder || decoder.state === 'closed') {
+      // The decoder labels its output by counting frames from the first packet, so a lost packet would shift every
+      // later timestamp. Opus gives one output per packet: pair outputs with the sent timestamps, in order.
+      const sent = [];
       decoder = new AudioDecoder({
-        error: error => report(this.events, error, 'audio_decode'),
+        error: error => {
+          // Outputs no longer pair with inputs after an error: start a new decoder on the next packet.
+          if (this.audio.get(key) === decoder) this.audio.delete(key);
+          report(this.events, error, 'audio_decode');
+        },
         output: audio => {
+          const tsMs = sent.shift();
           try {
-            if (this.closed || !this.mix || this.ctx.state !== 'running' || this.writtenAudio - this.readAudio >= 160) return;
+            if (tsMs === undefined || this.closed || !this.mix || this.ctx.state !== 'running' ||
+                this.writtenAudio - this.readAudio >= 160) return;
             const samples = new Float32Array(audio.numberOfFrames);
             audio.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
             this.writtenAudio++;
-            this.mix.port.postMessage({ key, samples, tsMs: Math.floor(audio.timestamp / 1000) >>> 0 }, [samples.buffer]);
+            this.mix.port.postMessage({ key, samples, tsMs }, [samples.buffer]);
           } finally { audio.close(); }
         },
       });
+      decoder.sent = sent;
       try { decoder.configure(AUDIO_DECODE); }
       catch (error) {
         closeCodec(decoder);
@@ -205,6 +222,7 @@ class Playback {
       this.audio.set(key, decoder);
     }
     if (decoder.decodeQueueSize < 48) {
+      decoder.sent.push(frame.tsMs);
       decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: frame.timestamp, data: frame.payload }));
     }
   }
@@ -220,6 +238,8 @@ class Playback {
         error: error => report(this.events, error, 'video_decode'),
         output: video => {
           try {
+            this.videoFrames[key] = (this.videoFrames[key] ?? 0) + 1;
+            this.videoAt[key] = performance.now();
             drawVideo(this.canvases.get(key), video, video.displayWidth, video.displayHeight);
           } finally { video.close(); }
         },
@@ -266,19 +286,34 @@ async function microphone(playback, stream, send, fail) {
   const opts = await supports(globalThis.AudioEncoder, AUDIO_ENCODE) ? AUDIO_ENCODE :
     { ...AUDIO_DECODE, bitrate: 32_000 };
   if (!await supports(globalThis.AudioEncoder, opts)) throw problem('unsupported', 'This browser cannot encode Opus');
-  const encoder = new AudioEncoder({ error: fail, output: chunk => send(AUDIO, chunk) });
+  // One Opus packet per 20 ms input: pair each output with the capture time of its input, in order.
+  const captured = [];
+  const encoder = new AudioEncoder({ error: fail, output: chunk => {
+    const timestamp = captured.shift();
+    if (timestamp !== undefined) send(AUDIO, chunk, timestamp);
+  } });
   encoder.configure(opts);
   const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture', { outputChannelCount: [1] });
   const source = playback.ctx.createMediaStreamSource(stream);
-  const origin = clock() - playback.ctx.currentTime * 1000;
+  let origin = clock() - playback.ctx.currentTime * 1000;
+  let drifted = 0;
   capture.port.onmessage = ({ data: { samples, at } }) => {
     capture.port.postMessage(null);
+    // The audio clock and the wall clock drift apart slowly; re-align after a sustained difference.
+    const lag = clock() - (origin + at * 1000 + PACKET_MS);
+    drifted = lag > 600 || lag < -150 ? drifted + 1 : 0;
+    if (drifted >= 50) {
+      origin = clock() - at * 1000 - PACKET_MS;
+      drifted = 0;
+    }
     if (encoder.state !== 'configured' || encoder.encodeQueueSize >= 6) return;
     let power = 0;
     for (const sample of samples) power += sample * sample;
     playback.localLevel = { at: performance.now(), value: Math.min(1, Math.sqrt(power / samples.length) * 4) };
     const data = new AudioData({ format: 'f32', sampleRate: 48_000, numberOfChannels: 1,
       numberOfFrames: samples.length, timestamp: Math.round((origin + at * 1000) * 1000), data: samples });
+    if (captured.length >= 64) captured.shift();
+    captured.push(data.timestamp);
     try { encoder.encode(data); } finally { data.close(); }
   };
   source.connect(capture).connect(playback.ctx.destination);
@@ -538,21 +573,27 @@ export function createRelayEngine({ api }) {
     const deviceId = chosen ? { exact: chosen } : undefined;
     const options = kind === 'mic' ? { audio: { deviceId, channelCount: 1,
       echoCancellation: prefs.echoCancellation ?? true, noiseSuppression: prefs.noiseSuppression ?? true,
-      autoGainControl: prefs.autoGainControl ?? true } } : { video: { deviceId, width: { ideal: 1280 },
-      height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } } };
+      autoGainControl: prefs.autoGainControl ?? true } } : { video: { deviceId, width: { ideal: 1280, max: 1280 },
+      height: { ideal: 720, max: 720 }, frameRate: { ideal: 30, max: 30 }, resizeMode: 'crop-and-scale' } };
     let stream;
     try { stream = await support.getUserMedia(options); }
-    catch (error) { throw mediaError(error, kind); }
+    catch (error) {
+      // A camera that cannot be scaled to 720p: take its nearest mode and let the encoder scale.
+      if (kind !== 'camera' || error?.name !== 'OverconstrainedError') throw mediaError(error, kind);
+      try { stream = await support.getUserMedia({ video: { deviceId, width: { ideal: 1280 }, height: { ideal: 720 },
+        frameRate: { ideal: 30 } } }); }
+      catch (retryError) { throw mediaError(retryError, kind); }
+    }
     let encoder;
     try {
-      const send = (layer, chunk) => {
+      const send = (layer, chunk, timestamp) => {
         if (currentPlayback !== playback || revision !== captureRevision[kind] || currentPlayback.localSlot < 0 ||
             !socketOpen(socket) || chunk.byteLength + HEADER > MAX_FRAME) return;
         if (socket.bufferedAmount + chunk.byteLength + HEADER > MAX_SOCKET_BUFFER) {
           if (layer) tracks.camera?.encoder.requestKey();
           return;
         }
-        socket.send(writeChunk(currentPlayback.localSlot, layer, sequence++, chunk));
+        socket.send(writeChunk(currentPlayback.localSlot, layer, sequence++, chunk, timestamp));
       };
       const fail = error => {
         if (revision !== captureRevision[kind]) return;
@@ -608,8 +649,12 @@ export function createRelayEngine({ api }) {
     return player;
   }
 
+  // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
+  const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames },
+    delayMs: Math.round(playback?.delay ?? 0) });
+
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on), devices, useDevice,
-    attachVideo, on: events.on, state, replay };
+    attachVideo, on: events.on, state, replay, stats };
 }
 
 function createPlayer(api, id, leaveLive) {
@@ -697,6 +742,11 @@ function createPlayer(api, id, leaveLive) {
   }
 
   return { play, pause, seek, on: events.on, get durationMs() { return durationMs; },
+    /** People whose video drew a frame in the last 2.5 s (a recording has no camera presence). */
+    videoActive() {
+      const now = performance.now();
+      return Object.entries(playback?.videoAt ?? {}).filter(([, at]) => now - at < 2500).map(([key]) => key);
+    },
     attachVideo(key, canvas) {
       if (canvas) canvases.set(key, canvas);
       else canvases.delete(key);

@@ -31,11 +31,20 @@ class RelayCapture extends AudioWorkletProcessor {
   }
 }
 
+const RAMP = 96; // 2 ms fades at the edges of a gap
+const WINDOW = 150; // 3 s of 20 ms packets for the jitter estimate
+const QUIET = 0.004; // packet RMS treated as silence when shrinking the buffer
+
+// Adaptive playout buffer. Each speaker's packets carry the sender's capture time. The buffer measures how late
+// packets arrive compared with the fastest recent one and holds back enough to cover 98% of them; a late packet
+// moves that speaker's playout point once (instead of being dropped), and spare delay is removed by skipping silent
+// packets, so speech is never cut.
 class RelayMix extends AudioWorkletProcessor {
   streams = new Map();
   target = 300;
   count = 0;
   received = 0;
+  stats = { late: 0, gaps: 0, dropped: 0, trimmed: 0 };
 
   constructor() {
     super();
@@ -50,29 +59,98 @@ class RelayMix extends AudioWorkletProcessor {
     };
   }
 
+  ms(frames) { return frames * 1000 / sampleRate; }
+  frames(ms) { return Math.round(ms * sampleRate / 1000); }
+
+  desired(stream) {
+    if (stream.transit.length < 8) return Math.max(this.target, 120);
+    if (stream.packets % 10 === 0 || stream.need === undefined) {
+      const sorted = Float64Array.from(stream.transit).sort();
+      const fastest = sorted[0];
+      const p98 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98))];
+      stream.fastest = fastest;
+      stream.need = Math.min(1500, Math.max(this.target, p98 - fastest + 20));
+    }
+    return stream.need;
+  }
+
+  anchor(stream, rel, extra) {
+    // Play this packet so that one arriving as fast as the fastest recent packet would have had `need` ms.
+    const lead = Math.max(this.ms(128), this.desired(stream) - extra);
+    stream.base = currentFrame + this.frames(lead);
+    stream.baseRel = rel;
+  }
+
   insert({ key, samples, tsMs }) {
     let stream = this.streams.get(key);
     if (!stream) {
       if (this.streams.size >= MAX_STREAMS) return;
-      stream = { at: currentFrame, tsMs, base: currentFrame + this.target * sampleRate / 1000,
-        baseTs: tsMs, jitter: 0, queue: [], power: 0 };
+      stream = { refTs: tsMs, transit: [], packets: 0, queue: [], power: 0, at: currentFrame, nextStart: undefined,
+        slackMin: Infinity, windowAt: currentFrame, shrink: 0 };
       this.streams.set(key, stream);
     }
-    const arrived = (currentFrame - stream.at) * 1000 / sampleRate;
-    const sent = (tsMs - stream.tsMs) | 0;
     stream.at = currentFrame;
-    stream.tsMs = tsMs;
-    stream.jitter += (Math.min(150, Math.abs(arrived - sent)) - stream.jitter) / 16;
-    let start = Math.round(stream.base + ((tsMs - stream.baseTs) | 0) * sampleRate / 1000);
-    // After an underrun or an extended silence, establish a new playout point.
-    if (!stream.queue.length && (start < currentFrame || start > currentFrame + sampleRate * 0.6)) {
-      const ms = Math.min(500, this.target + 2 * stream.jitter);
-      stream.base = currentFrame + ms * sampleRate / 1000;
-      stream.baseTs = tsMs;
-      start = Math.round(stream.base);
+    stream.packets++;
+    let rel = (tsMs - stream.refTs) | 0;
+    if (rel < -60_000 || rel > 3_600_000) {
+      // A new sender clock (rejoin): start over.
+      stream.refTs = tsMs;
+      stream.transit = [];
+      stream.base = undefined;
+      rel = 0;
     }
-    if (start + samples.length <= currentFrame || start > currentFrame + sampleRate * 0.6 || stream.queue.length >= 40) return;
-    stream.queue.push({ start, samples });
+    const transit = this.ms(currentFrame) - rel;
+    stream.transit.push(transit);
+    if (stream.transit.length > WINDOW) stream.transit.shift();
+    const need = this.desired(stream);
+    const extra = Math.max(0, transit - (stream.fastest ?? transit));
+    const length = samples.length;
+    if (stream.base === undefined) this.anchor(stream, rel, extra);
+    let start = stream.base + this.frames(rel - stream.baseRel);
+    // Timestamps are whole milliseconds: keep consecutive packets back to back.
+    if (stream.nextStart !== undefined && Math.abs(start - stream.nextStart) <= 96) start = stream.nextStart;
+    const idle = !stream.queue.length;
+    if (start < currentFrame + 128) {
+      if (start + length <= currentFrame - this.frames(2000) && !idle) {
+        this.stats.dropped++;
+        return;
+      }
+      // Late: move this speaker's playout point back once, with room for the measured jitter.
+      this.stats.late++;
+      this.anchor(stream, rel, extra);
+      const tail = stream.queue.at(-1);
+      if (tail && stream.base < tail.start + tail.samples.length) stream.base = tail.start + tail.samples.length;
+      start = stream.base;
+    } else if (start > currentFrame + this.frames(need + 400)) {
+      // Far ahead (the sender skipped ahead or the network burst after a stall): re-anchor when it is safe.
+      if (!idle) { this.stats.dropped++; return; }
+      this.anchor(stream, rel, extra);
+      start = stream.base;
+    }
+    if (stream.queue.length >= 160) { this.stats.dropped++; return; }
+    // Remove spare delay one silent 20 ms packet at a time.
+    const slack = this.ms(start - currentFrame);
+    stream.slackMin = Math.min(stream.slackMin, slack);
+    if (currentFrame - stream.windowAt >= sampleRate * 2) {
+      stream.shrink = stream.slackMin - need > 40 ? stream.slackMin - need - 20 : 0;
+      stream.slackMin = Infinity;
+      stream.windowAt = currentFrame;
+    }
+    if (stream.shrink >= this.ms(length) && !idle) {
+      let power = 0;
+      for (const sample of samples) power += sample * sample;
+      if (Math.sqrt(power / length) < QUIET) {
+        stream.base -= length;
+        stream.shrink -= this.ms(length);
+        stream.nextStart = start;
+        this.stats.trimmed++;
+        return;
+      }
+    }
+    const fadeIn = stream.nextStart === undefined || start !== stream.nextStart;
+    if (fadeIn && !idle) this.stats.gaps++;
+    stream.nextStart = start + length;
+    stream.queue.push({ start, samples, fadeIn });
   }
 
   process(inputs, [[output]]) {
@@ -81,20 +159,27 @@ class RelayMix extends AudioWorkletProcessor {
     let active = 0;
     for (const [key, stream] of this.streams) {
       let present = false;
-      for (const { start, samples } of stream.queue) {
+      const { queue } = stream;
+      for (let i = 0; i < queue.length; i++) {
+        const { start, samples, fadeIn } = queue[i];
         if (start >= end) break;
         const first = Math.max(start, currentFrame);
         const last = Math.min(start + samples.length, end);
+        const next = queue[i + 1];
+        const fadeOut = !next || next.start !== start + samples.length;
         for (let at = first; at < last; at++) {
-          const value = samples[at - start];
+          const index = at - start;
+          let value = samples[index];
+          if (fadeIn && index < RAMP) value *= index / RAMP;
+          if (fadeOut && samples.length - index <= RAMP) value *= (samples.length - index - 1) / RAMP;
           output[at - currentFrame] += value;
           stream.power += value * value;
         }
         present ||= first < last;
       }
-      while (stream.queue.length && stream.queue[0].start + stream.queue[0].samples.length <= end) stream.queue.shift();
+      while (queue.length && queue[0].start + queue[0].samples.length <= end) queue.shift();
       if (present) active++;
-      if (end - stream.at > 10 * sampleRate && !stream.queue.length) this.streams.delete(key);
+      if (end - stream.at > 10 * sampleRate && !queue.length) this.streams.delete(key);
     }
     if (active) {
       const gain = 1 / Math.sqrt(active);
@@ -110,7 +195,7 @@ class RelayMix extends AudioWorkletProcessor {
         const queuedUntil = stream.queue.at(-1);
         if (queuedUntil) delay = Math.max(delay, (queuedUntil.start - end) * 1000 / sampleRate);
       }
-      this.port.postMessage({ levels, delay, received: this.received });
+      this.port.postMessage({ levels, delay, received: this.received, stats: this.stats });
       this.count = 0;
     }
     return true;

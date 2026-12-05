@@ -69,6 +69,8 @@ export function loadEngine(a) {
   if (!engineP) {
     engineP = import('../lib/relay-media.js').then((m) => {
       engine = m.createRelayEngine({ api: a });
+      // Diagnostics from the browser console (and tests): audio buffer events and decoded video frames per speaker.
+      globalThis.rocketRelayStats = () => engine.stats?.();
       engine.on('levels', (lv) => { levels = lv || {}; for (const f of levelSubs) f(levels); });
       engine.on('status', (st) => { if (!S.id) return; patch({ status: st.state === 'ended' ? 'ended' : st.state, mic: !!engine.state.mic, camera: !!engine.state.camera, ...(st.state === 'ended' && { ended: true }) }); });
       engine.on('error', (e) => { if (S.id) patch({ error: e }); });
@@ -80,6 +82,21 @@ export function loadEngine(a) {
 }
 export const getEngine = () => engine;
 
+let live = [];
+const commentKey = (c) => (c.post?.key || c.key || '') + '/' + c.id;
+/** Comments in time order, each once (a live comment and its synced reply share the post id). */
+export function mergeComments(list, more) {
+  const seen = new Map();
+  for (const c of [...(list || []), ...more]) if (c && !seen.has(commentKey(c))) seen.set(commentKey(c), c);
+  return [...seen.values()].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+}
+/** The loaded comment list plus live comments that arrived before it. */
+export function withLive(list) {
+  const merged = mergeComments(list, live);
+  live = [];
+  return merged;
+}
+
 function onEvent(ev) {
   if (!S.id || (ev.relay && ev.relay !== S.id)) return;
   if (ev.type === 'reaction') {
@@ -89,7 +106,10 @@ function onEvent(ev) {
     return;
   }
   if (ev.type === 'comment') {
-    if (S.comments && ev.comment && !S.comments.some((c) => c.id === ev.comment.id)) patch({ comments: [...S.comments, ev.comment] });
+    if (!ev.comment) return;
+    // Before the panel has loaded the list, keep live comments so they are merged in when it opens.
+    if (S.comments) patch({ comments: mergeComments(S.comments, [ev.comment]) });
+    else live = mergeComments(live, [ev.comment]).slice(-100);
     return;
   }
   if (ev.type === 'ended') { patch({ ended: true, status: 'ended', mic: false, camera: false }); refresh(); return; }
@@ -125,6 +145,7 @@ function noticeChanges(a, b) {
 export async function joinRelay(a, id, { open = true } = {}) {
   if (S.id === id) { patch({ open }); return; }
   if (S.id) leaveRelay();
+  live = [];
   patch({ id, open, relay: null, status: 'connecting', mic: false, camera: false, error: null, mediaErr: null, ended: false, comments: null, bursts: [], panel: null, confirmRec: false });
   levels = {};
   let eng;

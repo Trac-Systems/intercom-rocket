@@ -157,6 +157,7 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
   const peers = new Map();
   const blocked = new Set();
   const stalled = new Set();
+  const paused = new Map();
   const pairKey = (left, right) => [left, right].sort().join('/');
   function connect(left, right) {
     if (!right || blocked.has(pairKey(left.swarmKey, right.swarmKey)) || left.sockets.has(right.swarmKey)) return;
@@ -165,7 +166,10 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
       read() {},
       write(frame, encoding, done) {
         queueMicrotask(() => {
-          if (!sockets[1 - i].destroyed && !stalled.has(pairKey(left.swarmKey, right.swarmKey))) {
+          const pair = pairKey(left.swarmKey, right.swarmKey);
+          // A paused pair delivers later, in order (a reliable stream across an outage); a stalled pair loses data.
+          if (paused.has(pair)) paused.get(pair).push(() => sockets[1 - i].destroyed || sockets[1 - i].push(Buffer.from(frame)));
+          else if (!sockets[1 - i].destroyed && !stalled.has(pair)) {
             sockets[1 - i].push(Buffer.from(frame));
           }
           done();
@@ -218,6 +222,22 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
     },
     stall(left, right) {
       stalled.add(pairKey(left.transport.swarmPublicKey, right.transport.swarmPublicKey));
+    },
+    unstall(left, right) {
+      stalled.delete(pairKey(left.transport.swarmPublicKey, right.transport.swarmPublicKey));
+    },
+    pause(left, right) {
+      const pair = pairKey(left.transport.swarmPublicKey, right.transport.swarmPublicKey);
+      if (!paused.has(pair)) paused.set(pair, []);
+    },
+    resume(left, right) {
+      const pair = pairKey(left.transport.swarmPublicKey, right.transport.swarmPublicKey);
+      const queued = paused.get(pair) ?? [];
+      paused.delete(pair);
+      for (const deliver of queued) deliver();
+    },
+    heal(left, right) {
+      blocked.delete(pairKey(left.transport.swarm.swarmKey, right.transport.swarm.swarmKey));
     },
     break(left, right) {
       const a = left.transport.swarm;

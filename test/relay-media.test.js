@@ -307,9 +307,10 @@ test('an unresponsive parent switches to a warm standby without a socket close',
   chosen.plane.on('frame', packet => frames.push(decodeFrame(packet)));
   const start = Date.now();
   net.stall(chosen, all.find(node => node.room.me === parent));
-  await waitFor(() => chosen.plane.parent === standby, 1000);
+  // LINK_TIMEOUT (1.5 s) plus one 50 ms tick: a busy link is not mistaken for a dead one.
+  await waitFor(() => chosen.plane.parent === standby, 2000);
   const elapsed = Date.now() - start;
-  assert.ok(elapsed < 1000);
+  assert.ok(elapsed < 2000);
   t.diagnostic('Silent parent to standby: ' + elapsed + ' ms');
   root.plane.publish(wire(8));
   await waitFor(() => frames.length === 1, 1000);
@@ -372,3 +373,35 @@ test('Relay presence repairs an assignment the downstream forwarder missed', asy
   await waitFor(() => frame.length === 1);
   assert.equal(frame[0].payload[0], 12);
 });
+
+// Real streams are reliable: an outage either delays data (delivered later, in order) or breaks the connection.
+for (const outage of ['delayed', 'broken']) {
+  test('a listener reconnects after a ' + outage + ' network outage', { timeout: 40_000 }, async t => {
+    const net = relayMemory(t);
+    const bus = new FakeRelayBus();
+    const root = net.add(bus, 'host');
+    const listeners = Array.from({ length: 6 }, () => net.add(bus, 'listener'));
+    const all = [root, ...listeners].map(enter);
+    const chosen = await waitFor(() => listeners.find(node => {
+      const { parent, standby } = node.plane.edges.get(node.room.me) ?? {};
+      return parent && standby && node.plane.parent === parent && node.plane.links.get(standby)?.ready;
+    }));
+    const others = all.filter(node => node !== chosen);
+    const cut = { delayed: 'pause', broken: 'break' }[outage];
+    const mend = { delayed: 'resume', broken: 'heal' }[outage];
+    for (const node of others) net[cut](chosen, node);
+    await waitFor(() => chosen.plane.status().state === 'reconnecting', 5000);
+    await delay(4000);
+    for (const node of others) net[mend](chosen, node);
+    const frames = [];
+    chosen.plane.on('frame', packet => frames.push(decodeFrame(packet)));
+    const back = Date.now();
+    await waitFor(() => chosen.plane.status().state === 'live', 15_000);
+    t.diagnostic(outage + ' outage: live again ' + (Date.now() - back) + ' ms after the network returned');
+    for (let i = 0; i < 40 && !frames.length; i++) {
+      root.plane.publish(wire(8 + i));
+      await delay(100);
+    }
+    assert.ok(frames.length > 0, 'media flows again after the outage');
+  });
+}

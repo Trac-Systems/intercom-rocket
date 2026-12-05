@@ -69,7 +69,8 @@ test('voice Relay: start, speak (recorded confirm), listener asks, host accepts,
   await pg.getByRole('menuitem', { name: 'React 🔥' }).click();
   await pg.waitForSelector('.burst >> text=🔥');
   dev.react(r.id, 'sam_r', '👏');
-  await pg.waitForSelector('.lane .burst >> text=👏');
+  // A listener off stage reacts from the corner of the room-wide reaction layer (never clipped by a tile).
+  await pg.waitForSelector('.burst-layer .burst.corner >> text=👏');
 
   await pg.getByRole('button', { name: 'Comments', exact: true }).click();
   await pg.waitForSelector('.rcom-empty');
@@ -288,8 +289,16 @@ test('replay: play, scrub, comments at their time, peers', async () => {
   await pg.getByRole('button', { name: 'Pause' }).click();
   await pg.locator('.rp-range').evaluate((el) => { el.value = String(45 * 60e3); el.dispatchEvent(new Event('input', { bubbles: true })); });
   await pg.waitForFunction(() => document.querySelectorAll('.rp-c.past').length === 2);
-  await pg.getByRole('button', { name: /^Jump to/ }).first().click();
+  // A comment time is a link to the recording at that point; clicking it seeks and plays.
+  const at = pg.getByRole('link', { name: /^Play from/ }).first();
+  assert.match(await at.getAttribute('href'), /\/replay\?t=\d+$/);
+  await at.click();
   await pg.waitForFunction(() => document.querySelectorAll('.rp-c.past').length === 1);
+  await pg.getByRole('button', { name: 'Pause' }).click();
+  // Opening that link lands at the same point.
+  const href = await at.getAttribute('href');
+  await go(pg, href.slice(2));
+  await pg.waitForFunction(() => document.querySelectorAll('.rp-c.past').length === 1 && Number(document.querySelector('.rp-range')?.value) > 0);
   assert.match(await pg.textContent('.rp-hint'), /no download/);
   assert.deepEqual(pg.errors, []);
   await close();

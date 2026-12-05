@@ -106,6 +106,13 @@ export class RelaySendQueue {
     return entry;
   }
 
+  take(index) {
+    if (index === 0) return this.shift();
+    const [entry] = this.items.splice(index, 1);
+    if (entry) this.#forget(entry);
+    return entry;
+  }
+
   #forget(entry) {
     this.bytes -= entry.wire.length;
     entry.queued = false;

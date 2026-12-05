@@ -211,3 +211,6 @@ export function mediaError(code, what = 'microphone') {
     default: return { title: `Could not start the ${W}`, fix: 'Try again. If it keeps failing, reload the page.' };
   }
 }
+
+/** Link to a recording at a point in it: #/relay/<id>/replay?t=<seconds>. */
+export const replayHref = (id, ms) => '#/relay/' + encodeURIComponent(id) + '/replay' + (ms >= 1000 ? '?t=' + Math.floor(ms / 1000) : '');

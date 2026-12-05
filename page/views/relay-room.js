@@ -2,8 +2,8 @@
 // and local reminders. One Relay at a time (relay-store.js).
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
-import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport } from './relay-store.js';
+import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton } from './share.js';
@@ -49,6 +49,7 @@ function Room() {
         <header class="room-h">
           <button class="iconbtn" aria-label="Minimize" data-tip="Minimize" onClick=${minimize}><${Icon} n="down"/></button>
           <div class="rh-mid">${r && html`<${RelayBadges} relay=${r} live=${live && !s.ended}/>`}${r && !s.ended && html`<span class="muted sm num rh-count">${listening(r.listenerCount)}</span>`}</div>
+          ${r?.record && !s.ended && role !== 'host' && html`<${KeepSwitch} r=${r}/>`}
           ${r && html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
             ${r.audience === 'private' && html`<button role="menuitem" onClick=${() => { close(false); setAsk('info'); }}><${Icon} n="lock"/>Encryption and limits</button>`}
             <button role="menuitem" onClick=${() => { close(false); patch({ panel: 'people' }); }}><${Icon} n="users"/>People</button>
@@ -60,16 +61,13 @@ function Room() {
         <${RoomState} s=${s}/>
         ${r && !s.ended && html`<${Fragment}>
           ${s.mediaErr && html`<${MediaError} err=${s.mediaErr}/>`}
-          ${r.record && role !== 'host' && html`<div class="keep"><div><b>Keep a copy</b><span class="muted sm"> (helps others replay)</span>
-              <div class="muted sm">Saved on your node under your storage cap. You can delete your copy; copies other people keep cannot be deleted.</div></div>
-            <${Switch} on=${!!r.me?.keeping} label="Keep a copy (helps others replay)" onChange=${(on) => act(() => api.tool('relay_keep', { id: r.id, on }), on ? 'Keeping a copy' : 'Not keeping a copy').then(refresh)}/></div>`}
           ${mod && r.requests?.length > 0 && html`<button class="reqbar" onClick=${() => patch({ panel: 'people', peopleTab: 'requests' })}>
             <${Faces} people=${r.requests} size=${22} max=${3}/><b>${r.requests.length} ${r.requests.length === 1 ? 'request' : 'requests'} to speak</b><span class="grow"></span><span class="lnk">Review</span></button>`}
           <div class="room-body">
             ${r.kind === 'video' ? html`<${VideoGrid} r=${r}/>` : html`<${VoiceGrid} r=${r}/>`}
             <${Listeners} r=${r}/>
           </div>
-          <${LaneBursts} r=${r}/>
+          <${Bursts}/>
           <${Bar} r=${r} onEnd=${() => setAsk('end')}/>
         <//>`}
       </section>
@@ -128,13 +126,12 @@ function Tile({ r, p, size = 64 }) {
   const ring = useLevelRef(p.key);
   const mine = p.key === me?.key;
   const muted = mine ? !s.mic : !!p.muted;
-  return html`<div class="rtile" role="listitem">
+  return html`<div class="rtile" role="listitem" data-rk=${p.key}>
     <div class="t-ring" ref=${ring}>
       <${PersonMenu} r=${r} p=${p} label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}${muted ? ', muted' : ''}`}>
         <${Avatar} p=${p} size=${size}/>
       <//>
       ${muted && html`<span class="t-mute" aria-hidden="true"><${Icon} n="micoff"/></span>`}
-      <${TileBursts} k=${p.key}/>
     </div>
     <span class="t-name clamp">${mine ? 'You' : nameOf(p)}${p.authorKind === 'agent' ? '' : ''}</span>
     <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>
@@ -167,11 +164,10 @@ function VideoTile({ r, p, main }) {
   useEffect(() => { const e = getEngine(); e?.attachVideo(p.key, c.current); return () => e?.attachVideo(p.key, null); }, [p.key]);
   const mine = p.key === me?.key;
   const muted = mine ? !s.mic : !!p.muted;
-  return html`<div class=${'vt' + (main ? ' main' : '')} role="listitem" ref=${ring}>
+  return html`<div class=${'vt' + (main ? ' main' : '')} role="listitem" ref=${ring} data-rk=${p.key}>
     <canvas ref=${c} aria-label=${'Video of ' + nameOf(p)} role="img"></canvas>
     <div class="vt-cap"><${PersonMenu} r=${r} p=${p} cls="vt-name" label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}`}><span class="clamp">${mine ? 'You' : nameOf(p)}</span><//>
       <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>${muted && html`<${Icon} n="micoff"/>`}</div>
-    <${TileBursts} k=${p.key}/>
   </div>`;
 }
 
@@ -227,18 +223,50 @@ function RemoveAsk({ r, p, onClose, onYes }) {
   <//>`;
 }
 
-/* ---------- reactions ---------- */
-function TileBursts({ k }) {
-  const s = useSession();
-  const mine = s.bursts.filter((b) => b.key === k);
-  return mine.length ? html`<span class="bursts" aria-hidden="true">${mine.map((b, i) => html`<span key=${b.id} class="burst" style=${`--i:${i % 4}`}>${b.emoji}</span>`)}</span>` : null;
+/** The Relay post to share (public Relays): the same link works live and for the recording afterwards. */
+export const relayShare = (r) => (r.post && r.audience === 'public'
+  ? { key: r.post.key, id: r.post.id, channel: 'soc/u/' + r.post.key, untrustedText: r.title, handle: r.host?.handle } : null);
+
+/** Keep a copy of the recording: a small switch in the header; the explanation is in its tooltip. */
+const KEEP_TIP = 'Keep a copy: saves this recording on your node (within your storage limit) so others can replay it from you. You can delete your copy later; copies other people keep stay.';
+function KeepSwitch({ r, onDone = refresh }) {
+  const { api } = useApp();
+  const on = !!r.me?.keeping;
+  return html`<span class=${'keep-s' + (on ? ' on' : '')} data-tip=${KEEP_TIP}><${Icon} n="keep"/>
+    <${Switch} on=${on} label="Keep a copy (helps others replay)"
+      onChange=${(next) => act(() => api.tool('relay_keep', { id: r.id, on: next }), next ? 'Keeping a copy' : 'Not keeping a copy').then(onDone)}/></span>`;
 }
-/** Reactions from listeners (not on stage) rise from the corner. */
-function LaneBursts({ r }) {
+
+/* ---------- reactions ---------- */
+/** Reactions rise above the reacting person's tile in a layer over the whole room, so neither a video tile nor the
+ * scrolling stage clips them. Listeners off stage (or tiles scrolled out of view) react from the corner above the bar. */
+const burstSpots = new Map();
+function burstSpot(b, layer) {
+  if (burstSpots.has(b.id)) return burstSpots.get(b.id);
+  let spot = null;
+  const box = layer?.getBoundingClientRect();
+  const tile = layer && [...layer.parentElement.querySelectorAll('[data-rk]')].find((el) => el.dataset.rk === b.key);
+  const body = layer?.parentElement.querySelector('.room-body')?.getBoundingClientRect();
+  if (box && tile) {
+    const t = tile.getBoundingClientRect();
+    const video = tile.classList.contains('vt');
+    const x = t.left + t.width / 2 - box.left, y = (video ? t.bottom - 34 : t.top + 8) - box.top;
+    if (!body || (t.bottom > body.top + 8 && t.top < body.bottom - 8)) spot = { x, y };
+  }
+  if (burstSpots.size > 64) burstSpots.delete(burstSpots.keys().next().value);
+  burstSpots.set(b.id, spot);
+  return spot;
+}
+function Bursts() {
   const s = useSession();
-  const onStageKeys = new Set(stage(r).map((p) => p.key));
-  const lane = s.bursts.filter((b) => !onStageKeys.has(b.key));
-  return html`<div class="lane" aria-hidden="true">${lane.map((b, i) => html`<span key=${b.id} class="burst" style=${`--i:${i % 5}`}>${b.emoji}</span>`)}</div>`;
+  const layer = useRef(null);
+  const [, redraw] = useState(0);
+  useEffect(() => { if (s.bursts.some((b) => !burstSpots.has(b.id))) redraw((n) => n + 1); }, [s.bursts]);
+  return html`<div class="burst-layer" ref=${layer} aria-hidden="true">${layer.current && s.bursts.map((b, i) => {
+    const spot = burstSpot(b, layer.current);
+    const style = spot ? `left:${spot.x}px;top:${spot.y}px;--i:${b.id % 4}` : `right:30px;bottom:84px;--i:${b.id % 5}`;
+    return html`<span key=${b.id} class=${'burst' + (spot ? '' : ' corner')} style=${style}>${b.emoji}</span>`;
+  })}</div>`;
 }
 
 /* ---------- bottom bar ---------- */
@@ -248,7 +276,7 @@ function Bar({ r, onEnd }) {
   const role = r.me?.role;
   const speaker = onStage(r);
   const pending = canModerate(r) ? (r.requests || []).length : 0;
-  const share = r.post && r.audience === 'public' ? { key: r.post.key, id: r.post.id, channel: 'soc/u/' + r.post.key, untrustedText: r.title, handle: r.host?.handle } : null;
+  const share = relayShare(r);
   const req = (on) => act(() => api.tool('relay_request', { id: r.id, on }), on ? 'Request sent' : 'Request cancelled').then(refresh);
   return html`<footer class="room-bar">
     ${speaker && html`<button class=${'rb mic' + (s.mic ? ' on' : '')} aria-pressed=${s.mic} onClick=${() => setMic(!s.mic)} aria-label=${s.mic ? 'Turn microphone off' : 'Turn microphone on'}>
@@ -309,7 +337,7 @@ function Comments({ r }) {
   const priv = r.audience === 'private';
   useEffect(() => {
     if (s.comments) return;
-    api.tool('relay_comments', { id: r.id, limit: 100 }).then((d) => { if (session().id === r.id) patch({ comments: d.comments || [] }); }, () => patch({ comments: [] }));
+    api.tool('relay_comments', { id: r.id, limit: 100 }).then((d) => { if (session().id === r.id) patch({ comments: withLive(d.comments || []) }); }, () => patch({ comments: withLive([]) }));
   }, [r.id]);
   useEffect(() => { const el = list.current; if (el) el.scrollTop = el.scrollHeight; }, [s.comments?.length]);
   useEffect(() => { document.getElementById('rc-ta')?.focus(); }, []);
@@ -319,7 +347,7 @@ function Comments({ r }) {
     setBusy(true);
     const d = await act(() => api.tool('relay_comment', { id: r.id, text: t }));
     setBusy(false);
-    if (d?.comment) { setText(''); const c = session().comments || []; if (!c.some((x) => x.id === d.comment.id)) patch({ comments: [...c, d.comment] }); }
+    if (d?.comment) { setText(''); patch({ comments: mergeComments(session().comments || [], [d.comment]) }); }
   };
   const mod = canModerate(r);
   const pinned = new Set((r.pinned || []).map((p) => p.key + '/' + p.id));
@@ -335,6 +363,7 @@ function Comments({ r }) {
       <${CommentRow} c=${c} right=${mod && html`<button class="iconbtn xs" aria-label="Unpin" data-tip="Unpin" onClick=${() => pin(c, false)}><${Icon} n="x"/></button>`}/></div>`)}</div>`}
     <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
       ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
+          ...${atLink(r, c)}
           right=${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
             onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}/>`)
         : html`<div class="rcom-empty"><b>No comments yet</b><span class="muted sm">Say something. ${priv ? 'Only members will see it.' : 'It posts as a public reply.'}</span></div>`}
@@ -348,12 +377,20 @@ function Comments({ r }) {
   </aside>`;
 }
 
-export function CommentRow({ c, right, time }) {
+/** In a recorded Relay a comment shows its time into the Relay; once the recording is ready it links there. */
+function atLink(r, c) {
+  if (!r.record || !Number.isFinite(c.atMs) || !r.startedAt) return {};
+  const time = clock(c.atMs);
+  return r.recording?.available ? { time, href: replayHref(r.id, c.atMs) } : { time };
+}
+
+export function CommentRow({ c, right, time, href }) {
   return html`<div class="crow2">
     <${Avatar} p=${{ key: c.key, handle: c.handle, untrustedName: c.author }} size=${28}/>
     <div class="grow"><div class="ch2"><b class="clamp">${c.author || at(c.handle, c.key)}</b>
       ${c.authorKind === 'agent' && html`<span class="badge agent" data-tip="Written by an agent" tabindex="0">Agent</span>`}
-      <span class="muted sm">${time || ago(c.at)}</span></div>
+      ${href ? html`<a class="muted sm num c-at" href=${href} data-tip=${'Play the recording from ' + time}>${time}</a>`
+        : html`<span class="muted sm">${time || ago(c.at)}</span>`}</div>
       <div class="ctext"><${Rich} text=${c.text}/></div></div>${right}
   </div>`;
 }
