@@ -1,4 +1,5 @@
 import { CATCHUP_AGE, CATCHUP_ANSWER_ROWS, CATCHUP_PAGE_INTERVAL, CATCHUP_PAGE_ROWS, RECONNECT_GAP, catchupSince } from '../packages/social/src/catchup.js';
+import { MAX_CONTROL, PUBLIC_TYPE, RELAY_PREFIX, ROOM_TYPE } from './relay-wire.js';
 import { DAY, fields, time } from './shared.js';
 
 export const PUBLIC = 'soc/x';
@@ -47,13 +48,17 @@ export class RocketNetwork {
     this.onMessage = (channel, envelope) => {
       if (this.#closed || !this.#joined.has(channel) || this.#transient.has(channel) && envelope.from !== social.publicKey) return;
       const now = this.now();
+      const relay = channel.startsWith(RELAY_PREFIX);
+      if (relay && (envelope.message.t !== ROOM_TYPE || Math.abs(envelope.ts - now) > 60_000)) return;
+      const relayStatus = channel === PUBLIC && envelope.message.t === PUBLIC_TYPE;
       const metadata = channel === PUBLIC && envelope.message.t === 'rocket_event' &&
         ['list', 'filter_list_details', 'community', 'community_state'].includes(envelope.message.kind);
       if (envelope.ts > now + 300_000 || !metadata && envelope.ts < now - 30 * DAY) return;
       const cap = this.#policy(channel).maxReceiveBytes;
       if (Buffer.byteLength(JSON.stringify(envelope)) > cap) return;
       if (envelope.from === social.publicKey) return this.receive(channel, envelope);
-      if (!this.#admit(channel, envelope.from, now)) return;
+      if (!this.#admit(channel, envelope.from, now, relayStatus)) return;
+      if (relay) return this.receive(channel, envelope);
       if ((channel === PUBLIC || channel.startsWith(COMMUNITY)) && envelope.message.t === 'rocket_want' && envelope.message.v === 1) {
         if (channel === PUBLIC) {
           publicWant();
@@ -110,24 +115,28 @@ export class RocketNetwork {
   }
 
   #policy(channel) {
+    if (channel.startsWith(RELAY_PREFIX)) return { verifySignature: true, maxReceiveBytes: MAX_CONTROL, powDifficulty: 6 };
     const { caps, pow } = this.social.networkSettings();
     const isDirect = channel.startsWith(DIRECT);
     return { verifySignature: true, maxReceiveBytes: isDirect ? 8192 : caps.public,
       powDifficulty: isDirect ? pow.reply : pow.public };
   }
 
-  #admit(channel, author, now) {
-    const kind = channel === this.inbox ? 'direct' : 'public';
-    const minute = Math.floor(now / 60_000);
-    const use = this.#rate.get(kind);
-    if (use?.minute !== minute) {
-      this.#rate.set(kind, { minute, n: 0 });
+  #admit(channel, author, now, relayStatus) {
+    const room = channel.startsWith(RELAY_PREFIX);
+    const kind = room ? channel : relayStatus ? 'relay-status' : channel === this.inbox ? 'direct' : 'public';
+    const window = Math.floor(now / (room ? 1_000 : 60_000));
+    let counter = this.#rate.get(kind);
+    if (counter?.window !== window) {
+      counter = { window, n: 0 };
+      this.#rate.set(kind, counter);
       this.#byAuthor.set(kind, new Map());
     }
-    const counter = this.#rate.get(kind);
     const authors = this.#byAuthor.get(kind);
     const seen = authors.get(author) ?? 0;
-    if (counter.n >= 300 || seen >= (kind === 'direct' ? 24 : 40)) return false;
+    const total = room ? 768 : 300;
+    const perAuthor = room ? 24 : relayStatus ? 20 : kind === 'direct' ? 24 : 40;
+    if (counter.n >= total || seen >= perAuthor) return false;
     counter.n++;
     authors.set(author, seen + 1);
     return true;
@@ -156,6 +165,8 @@ export class RocketNetwork {
   async leave(channel) {
     await this.transport.leave(channel);
     this.#joined.delete(channel);
+    this.#rate.delete(channel);
+    this.#byAuthor.delete(channel);
     const replay = this.#communityReplay.get(channel);
     if (replay) clearTimeout(replay.timer);
     this.#communityReplay.delete(channel);

@@ -396,6 +396,41 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_dm_keys_evict ON rocket_dm_keys(contact, learned);
     `);
   },
+}, {
+  id: 'rocket-011',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_relays (
+        id TEXT PRIMARY KEY, origin TEXT NOT NULL, audience TEXT NOT NULL, touched INTEGER NOT NULL,
+        post_key TEXT, post_id TEXT, body TEXT NOT NULL, envelope TEXT,
+        UNIQUE(post_key,post_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_relays_touched ON rocket_relays(touched DESC,id);
+      CREATE INDEX rocket_relays_origin ON rocket_relays(origin,touched);
+      CREATE TABLE rocket_relay_reminders (
+        relay TEXT PRIMARY KEY REFERENCES rocket_relays(id) ON DELETE CASCADE,
+        scheduled_at TEXT, live_at TEXT
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_relay_comments (
+        relay TEXT NOT NULL REFERENCES rocket_relays(id) ON DELETE CASCADE,
+        ts INTEGER NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(relay,ts,id)
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_relay_settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+      CREATE TABLE rocket_relay_recordings (
+        relay TEXT PRIMARY KEY REFERENCES rocket_relays(id) ON DELETE CASCADE,
+        owned INTEGER NOT NULL DEFAULT 0, kept INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+        duration INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0, final INTEGER NOT NULL DEFAULT 0
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_relay_heads (
+        relay TEXT NOT NULL REFERENCES rocket_relay_recordings(relay) ON DELETE CASCADE,
+        seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(relay,seq)
+      ) WITHOUT ROWID;
+      CREATE TABLE rocket_relay_chunks (
+        relay TEXT NOT NULL REFERENCES rocket_relay_recordings(relay) ON DELETE CASCADE,
+        idx INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(relay,idx)
+      ) WITHOUT ROWID;
+    `);
+  },
 }];
 
 export function queries(db) {

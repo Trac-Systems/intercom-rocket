@@ -1,0 +1,148 @@
+import { hkdfSync, randomBytes } from 'node:crypto';
+import sodium from 'sodium-native';
+import { DAY, digest, fields, id, key, keys, object, short, time } from './shared.js';
+
+export const RELAY_PREFIX = 'soc/v/';
+export const PUBLIC_TYPE = 'rocket_relay';
+export const ROOM_TYPE = 'rocket_relay_control';
+export const kinds = ['voice', 'video'];
+export const states = ['scheduled', 'live', 'reconnecting', 'ended', 'cancelled'];
+export const audiences = ['public', 'private'];
+export const requests = ['everyone', 'following', 'invited'];
+export const emojis = ['💜', '😂', '👏', '👋', '💯', '🔥', '😢', '🙏'];
+export const mediaTypes = ['media_hello', 'media_assign', 'media_sig', 'media_keyreq'];
+export const MAX_MEMBERS = 100;
+export const MAX_REQUESTS = 64;
+export const MAX_BLOCKS = 100;
+export const MAX_EPOCH = 4096;
+export const MAX_TERMS = 5;
+export const MAX_CONTROL = 32 * 1024;
+export const MAX_PRESENCE = 512;
+export const RETENTION = 30 * DAY;
+
+export const relayId = value => typeof value === 'string' && /^r_[A-Za-z0-9_-]{32}$/u.test(value);
+export const ref = value => fields(value, ['key', 'id']) && key(value.key) && id(value.id);
+export const bytes = value => Buffer.byteLength(JSON.stringify(value) ?? '');
+export const serial = value => JSON.stringify(value);
+export const active = state => state === 'live' || state === 'reconnecting';
+export const terminal = state => state === 'ended' || state === 'cancelled';
+export const uint = (value, max = Number.MAX_SAFE_INTEGER) => time(value) && value <= max;
+export const b64 = (value, size) => typeof value === 'string' && value.length === Math.ceil(size * 4 / 3) &&
+  /^[A-Za-z0-9_-]+$/u.test(value) && Buffer.from(value, 'base64url').toString('base64url') === value;
+
+export function makeId(origin, nonce) {
+  const hash = Buffer.from(digest(serial(['rocket-relay-id/1', origin, nonce])), 'hex');
+  return 'r_' + hash.subarray(0, 24).toString('base64url');
+}
+
+export function relaySubkey(secret, purpose) {
+  return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), 'rocket-relays/1/' + purpose, 32));
+}
+
+export function relayChannel(meta, secret) {
+  return RELAY_PREFIX + (secret ? relaySubkey(secret, 'topic').toString('hex') : digest(meta.id));
+}
+
+const NONCE = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+const TAG = sodium.crypto_aead_xchacha20poly1305_ietf_ABYTES;
+
+export function seal(plain, secret, aad) {
+  const packet = Buffer.alloc(NONCE + TAG + plain.length);
+  sodium.randombytes_buf(packet.subarray(0, NONCE));
+  sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(packet.subarray(NONCE), plain, Buffer.from(aad), null,
+    packet.subarray(0, NONCE), secret);
+  return packet;
+}
+
+export function open(packet, secret, aad) {
+  if (!secret || packet.length < NONCE + TAG) return null;
+  const plain = Buffer.alloc(packet.length - NONCE - TAG);
+  try {
+    sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(plain, null, packet.subarray(NONCE), Buffer.from(aad),
+      packet.subarray(0, NONCE), secret);
+    return plain;
+  } catch {
+    return null;
+  }
+}
+
+export function readJson(value) {
+  try { return JSON.parse(value.toString()); } catch { return null; }
+}
+
+export const randomKey = () => randomBytes(32).toString('base64url');
+
+export function signValue(wallet, value) {
+  return wallet.sign(Buffer.from(serial(value))).toString('base64url');
+}
+
+export function verifyValue(author, signature, value) {
+  return key(author) && b64(signature, sodium.crypto_sign_BYTES) &&
+    sodium.crypto_sign_verify_detached(Buffer.from(signature, 'base64url'), Buffer.from(serial(value)), Buffer.from(author, 'hex'));
+}
+
+const delegation = (relay, term, successor) => ['rocket-relay-handoff/1', relay, term, successor];
+export const issueDelegation = (wallet, meta, successor) =>
+  [successor, signValue(wallet, delegation(meta.id, meta.terms.length + 1, successor))];
+
+export function verifyAuthority(meta) {
+  if (!key(meta.origin) || !b64(meta.nonce, 16) || !relayId(meta.id) || makeId(meta.origin, meta.nonce) !== meta.id ||
+      !Array.isArray(meta.terms) || meta.terms.length > MAX_TERMS) return false;
+  let previous = meta.origin;
+  const visited = new Set([previous]);
+  for (const [index, term] of meta.terms.entries()) {
+    if (!Array.isArray(term) || term.length !== 2 || !key(term[0]) || visited.has(term[0]) ||
+        !verifyValue(previous, term[1], delegation(meta.id, index + 1, term[0]))) return false;
+    previous = term[0];
+    visited.add(previous);
+  }
+  return previous === meta.root;
+}
+
+export function matchesAuthority(old, next) {
+  return old.origin === next.origin && old.nonce === next.nonce && old.audience === next.audience &&
+    old.kind === next.kind && old.terms.every(([member, sig], i) => member === next.terms[i]?.[0] && sig === next.terms[i]?.[1]) &&
+    (!old.post || old.post.key === next.post?.key && old.post.id === next.post?.id) &&
+    (!old.startedAt || next.startedAt === old.startedAt && old.record === next.record);
+}
+
+export const utc = value => typeof value === 'string' && value.length === 24 && Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString() === value;
+const optionalUtc = value => value === undefined || utc(value);
+
+export function validMeta(meta, now) {
+  return fields(meta, ['id', 'nonce', 'origin', 'root', 'terms', 'title', 'kind', 'audience', 'state', 'startsAt',
+    'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording']) &&
+    verifyAuthority(meta) && short(meta.title, 70) && kinds.includes(meta.kind) && audiences.includes(meta.audience) &&
+    states.includes(meta.state) && typeof meta.record === 'boolean' && typeof meta.allowAgentComments === 'boolean' &&
+    requests.includes(meta.speakRequests) && uint(meta.rev) && uint(meta.epoch, MAX_EPOCH) &&
+    optionalUtc(meta.startsAt) && (!meta.startsAt || Date.parse(meta.startsAt) <= now + RETENTION + 300_000) &&
+    optionalUtc(meta.startedAt) && (!meta.startedAt || Date.parse(meta.startedAt) <= now + 300_000) &&
+    optionalUtc(meta.endedAt) && (!meta.endedAt || Date.parse(meta.endedAt) <= now + 300_000) &&
+    (meta.state !== 'scheduled' || !!meta.startsAt) &&
+    (active(meta.state) || meta.state === 'ended' ? !!meta.startedAt : meta.startedAt === undefined) &&
+    (terminal(meta.state) ? !!meta.endedAt : meta.endedAt === undefined) &&
+    (meta.audience === 'private' ? meta.epoch > 0 && meta.post === undefined : meta.epoch === 0 &&
+      ref(meta.post) && meta.post.key === meta.origin) &&
+    (meta.recording === undefined || meta.record && fields(meta.recording, ['bytes', 'durationMs', 'count']) &&
+      uint(meta.recording.bytes) && uint(meta.recording.durationMs) && uint(meta.recording.count));
+}
+
+export const freshRevision = (old, meta) => !old || (
+  matchesAuthority(old, meta) && (!terminal(old.state) || old.state === meta.state) &&
+  meta.epoch >= old.epoch && (meta.terms.length > old.terms.length || meta.rev >= old.rev)
+);
+
+export function validSnapshot(body, now) {
+  if (!fields(body, ['meta', 'cohosts', 'speakers', 'muted', 'members', 'invited', 'blocked', 'requests', 'pinned', 'next']) ||
+      !validMeta(body.meta, now) || !keys(body.cohosts, 2) || !keys(body.speakers, 13) ||
+      !keys(body.muted, 16) || !keys(body.members, MAX_MEMBERS) || !keys(body.invited, MAX_MEMBERS) ||
+      !keys(body.blocked, MAX_BLOCKS) || !keys(body.requests, MAX_REQUESTS) ||
+      !Array.isArray(body.pinned) || body.pinned.length > 3 || !body.pinned.every(ref)) return false;
+  const stage = [body.meta.root, ...body.cohosts, ...body.speakers];
+  return new Set(stage).size === stage.length && body.muted.every(member => stage.includes(member)) &&
+    (body.meta.audience === 'private' ? stage.every(member => body.members.includes(member)) &&
+      body.members.every(member => !body.blocked.includes(member)) : body.members.length === 0) &&
+    (!body.next || Array.isArray(body.next) && body.next.length === 2 && body.cohosts.includes(body.next[0]) &&
+      verifyValue(body.meta.root, body.next[1], delegation(body.meta.id, body.meta.terms.length + 1, body.next[0])));
+}
