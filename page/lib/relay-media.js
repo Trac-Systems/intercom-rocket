@@ -87,6 +87,13 @@ async function supports(Codec, config) {
   catch { return false; }
 }
 
+function drawVideo(canvas, image, width, height) {
+  if (!canvas || !width || !height) return;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  canvas.getContext('2d')?.drawImage(image, 0, 0, width, height);
+}
+
 class Playback {
   audio = new Map();
   video = new Map();
@@ -95,6 +102,8 @@ class Playback {
   localSlot = -1;
   delay = 300;
   transit = 0;
+  writtenAudio = 0;
+  readAudio = 0;
 
   constructor(events) { this.events = events; }
 
@@ -111,6 +120,7 @@ class Playback {
         this.mix.connect(this.ctx.destination);
         this.mix.port.onmessage = ({ data }) => {
           this.delay = data.delay;
+          this.readAudio = data.received;
           const localKey = this.slots[this.localSlot];
           if (localKey && this.localLevel && performance.now() - this.localLevel.at < 160) {
             data.levels[localKey] = this.localLevel.value;
@@ -178,9 +188,10 @@ class Playback {
         error: error => report(this.events, error, 'audio_decode'),
         output: audio => {
           try {
-            if (this.closed || !this.mix) return;
+            if (this.closed || !this.mix || this.ctx.state !== 'running' || this.writtenAudio - this.readAudio >= 160) return;
             const samples = new Float32Array(audio.numberOfFrames);
             audio.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+            this.writtenAudio++;
             this.mix.port.postMessage({ key, samples, tsMs: Math.floor(audio.timestamp / 1000) >>> 0 }, [samples.buffer]);
           } finally { audio.close(); }
         },
@@ -209,11 +220,7 @@ class Playback {
         error: error => report(this.events, error, 'video_decode'),
         output: video => {
           try {
-            const canvas = this.canvases.get(key);
-            if (!canvas) return;
-            if (canvas.width !== video.displayWidth) canvas.width = video.displayWidth;
-            if (canvas.height !== video.displayHeight) canvas.height = video.displayHeight;
-            canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
+            drawVideo(this.canvases.get(key), video, video.displayWidth, video.displayHeight);
           } finally { video.close(); }
         },
       });
@@ -265,6 +272,7 @@ async function microphone(playback, stream, send, fail) {
   const source = playback.ctx.createMediaStreamSource(stream);
   const origin = clock() - playback.ctx.currentTime * 1000;
   capture.port.onmessage = ({ data: { samples, at } }) => {
+    capture.port.postMessage(null);
     if (encoder.state !== 'configured' || encoder.encodeQueueSize >= 6) return;
     let power = 0;
     for (const sample of samples) power += sample * sample;
@@ -277,7 +285,7 @@ async function microphone(playback, stream, send, fail) {
   return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); } };
 }
 
-async function camera(stream, send, fail) {
+async function camera(stream, send, fail, preview) {
   if (!globalThis.VideoEncoder || !globalThis.VideoFrame) throw problem('unsupported', 'This browser cannot encode VP8 video');
   const video = document.createElement('video');
   video.muted = true;
@@ -310,6 +318,7 @@ async function camera(stream, send, fail) {
   function encode() {
     if (!active || video.readyState < 2 || encoders.some(encoder => encoder.state !== 'configured')) return;
     if (encoders.some(encoder => encoder.encodeQueueSize >= 4)) return;
+    preview(video);
     const now = clock();
     const keyFrame = forceKey || now - lastKey >= 2000;
     if (keyFrame) { lastKey = now; forceKey = false; }
@@ -372,6 +381,10 @@ export function createRelayEngine({ api }) {
     for (const mediaTrack of track?.stream.getTracks() ?? []) mediaTrack.stop();
     state[kind] = false;
     if (kind === 'mic' && playback) playback.localLevel = null;
+    if (kind === 'camera' && playback) {
+      const canvas = playback.canvases.get(playback.slots[playback.localSlot]);
+      canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    }
   }
 
   function leave() {
@@ -435,7 +448,6 @@ export function createRelayEngine({ api }) {
           ...(audio ? ['opus'] : []), ...(video ? ['vp8'] : []),
         ] } }));
         tracks.camera?.encoder.requestKey();
-        updateStatus({ state: 'live' });
         resolve();
       };
       ws.onmessage = ({ data }) => {
@@ -449,7 +461,10 @@ export function createRelayEngine({ api }) {
           return;
         }
         if (event.relay !== id) return;
-        if (event.media?.streams) playback.setSlots(event.media.streams, event.media.localStream);
+        if (event.media?.streams) {
+          playback.setSlots(event.media.streams, event.media.localStream);
+          if (event.type === 'state' && Object.keys(event).length === 3) return;
+        }
         const me = event.me ?? (typeof event.state === 'object' ? event.state?.me : undefined);
         if (me) updateRole(me);
         else if (event.type === 'roles') refreshRole(id, serial).catch(() => {});
@@ -545,7 +560,11 @@ export function createRelayEngine({ api }) {
         report(events, error, kind === 'mic' ? 'audio_encode' : 'video_encode');
       };
       if (revision !== captureRevision[kind]) return;
-      encoder = kind === 'mic' ? await microphone(currentPlayback, stream, send, fail) : await camera(stream, send, fail);
+      const preview = video => {
+        const { canvases, slots, localSlot } = currentPlayback;
+        drawVideo(canvases.get(slots[localSlot]), video, video.videoWidth, video.videoHeight);
+      };
+      encoder = kind === 'mic' ? await microphone(currentPlayback, stream, send, fail) : await camera(stream, send, fail, preview);
       if (revision !== captureRevision[kind]) return;
       tracks[kind] = { stream, encoder };
       for (const track of stream.getTracks()) track.addEventListener('ended', () => {
@@ -584,7 +603,7 @@ export function createRelayEngine({ api }) {
 
   function replay(id) {
     activeReplay?.pause();
-    const player = createPlayer(api, id, leave);
+    const player = createPlayer(api, id, () => { if (state.relayId) leave(); });
     activeReplay = player;
     return player;
   }

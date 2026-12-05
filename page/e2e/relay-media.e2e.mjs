@@ -63,11 +63,11 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
   await net.start();
   const hostHttp = await relayHttpFixture(t, host, 7680);
   const listenerHttp = await relayHttpFixture(t, listener, 7681);
-  const dataDir = await scratchDir(t);
-  const browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: dataDir },
+  let browser;
+  const dataDir = await scratchDir(t, () => browser?.close());
+  browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: dataDir },
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
       '--autoplay-policy=no-user-gesture-required'] });
-  t.after(() => browser.close());
   const [send, receive] = await Promise.all([
     openPage(t, browser, hostHttp, host.room, 'host'),
     openPage(t, browser, listenerHttp, listener.room, 'listener'),
@@ -83,7 +83,9 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
   const { agent, ...capabilities } = codec;
   assert.ok(Object.values(capabilities).every(Boolean));
   t.diagnostic(agent);
-  await receive.page.evaluate(key => window.relay.engine.attachVideo(key, document.querySelector('canvas')), host.room.me);
+  for (const client of [send, receive]) {
+    await client.page.evaluate(key => window.relay.engine.attachVideo(key, document.querySelector('canvas')), host.room.me);
+  }
   await waitFor(() => host.plane.links.get(listener.room.me)?.active && host.plane.slot >= 0);
   await send.page.evaluate(async () => {
     await window.relay.engine.setMic(true);
@@ -98,6 +100,15 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
     return pixel[3] === 255;
   }));
   await delay(2400);
+  await receive.page.evaluate(() => { window.relay.peak = 0; window.relay.statuses.length = 0; });
+  listener.media.leave(bus.id);
+  await receive.page.waitForFunction(() => window.relay.statuses.some(status => status.state === 'reconnecting'));
+  await waitFor(() => listener.media.rooms.get(bus.id)?.parent && host.plane.links.get(listener.room.me)?.active);
+  await receive.page.waitForFunction(() => window.relay.engine.state.status === 'live' && window.relay.peak > 0.001);
+  assert.ok(await send.page.evaluate(() => window.relay.peak > 0.001 &&
+    document.querySelector('canvas').getContext('2d').getImageData(320, 180, 1, 1).data[3] === 255));
+  const devices = await send.page.evaluate(() => window.relay.engine.devices());
+  assert.ok(devices.mics.length && devices.cameras.length);
   await send.page.evaluate(() => window.relay.engine.leave());
   await receive.page.evaluate(() => window.relay.engine.leave());
   assert.ok(bus.recorded.length > 100);

@@ -58,6 +58,17 @@ test('capture worklet downmixes and transfers a 20 ms packet', () => {
   assert.equal(capture.messages[0].samples.length, 960);
   assert.equal(capture.messages[0].samples[0], 0.375);
   assert.equal(capture.messages[0].samples.at(-1), 0.375);
+  for (let i = 0; i < 80; i++) {
+    capture.process([[new Float32Array(128)]]);
+    test.advance(128);
+  }
+  assert.equal(capture.messages.length, 8);
+  capture.port.onmessage();
+  for (let i = 0; i < 8; i++) {
+    capture.process([[new Float32Array(128)]]);
+    test.advance(128);
+  }
+  assert.equal(capture.messages.length, 9);
 });
 
 test('mix worklet caps speakers at sixteen, buffers audio, and reports speaking levels', () => {

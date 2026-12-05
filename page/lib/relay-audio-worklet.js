@@ -4,6 +4,12 @@ const PACKET_SAMPLES = 960; // 20 ms at 48 kHz
 class RelayCapture extends AudioWorkletProcessor {
   packet = new Float32Array(PACKET_SAMPLES);
   offset = 0;
+  credits = 8;
+
+  constructor() {
+    super();
+    this.port.onmessage = () => { this.credits = Math.min(8, this.credits + 1); };
+  }
 
   process([channels]) {
     if (!channels?.length) return true;
@@ -12,9 +18,12 @@ class RelayCapture extends AudioWorkletProcessor {
       for (const channel of channels) sample += channel[i];
       this.packet[this.offset++] = sample / channels.length;
       if (this.offset === PACKET_SAMPLES) {
-        this.port.postMessage({ samples: this.packet, at: currentTime - (PACKET_SAMPLES - i) / sampleRate },
-          [this.packet.buffer]);
-        this.packet = new Float32Array(PACKET_SAMPLES);
+        if (this.credits > 0) {
+          this.credits--;
+          this.port.postMessage({ samples: this.packet, at: currentTime - (PACKET_SAMPLES - i) / sampleRate },
+            [this.packet.buffer]);
+          this.packet = new Float32Array(PACKET_SAMPLES);
+        }
         this.offset = 0;
       }
     }
@@ -26,6 +35,7 @@ class RelayMix extends AudioWorkletProcessor {
   streams = new Map();
   target = 300;
   count = 0;
+  received = 0;
 
   constructor() {
     super();
@@ -33,7 +43,10 @@ class RelayMix extends AudioWorkletProcessor {
       if (data.target !== undefined) this.target = data.target;
       else if (data.reset) this.streams.clear();
       else if (data.remove) this.streams.delete(data.remove);
-      else this.insert(data);
+      else {
+        this.received++;
+        this.insert(data);
+      }
     };
   }
 
@@ -97,7 +110,7 @@ class RelayMix extends AudioWorkletProcessor {
         const queuedUntil = stream.queue.at(-1);
         if (queuedUntil) delay = Math.max(delay, (queuedUntil.start - end) * 1000 / sampleRate);
       }
-      this.port.postMessage({ levels, delay });
+      this.port.postMessage({ levels, delay, received: this.received });
       this.count = 0;
     }
     return true;
