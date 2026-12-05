@@ -50,7 +50,11 @@ const view = (node, id) => tool(node, 'relay_show', { id }).then(result => resul
 const quiet = { tick: 250, presence: 800, missed: 12000, publicHeartbeat: 3500, publicExpiry: 12000,
   recordChunk: 300, recordHead: 1000 };
 
-test('v0.1.15 receives normal Relay posts, preserves profiles and ignores new traffic', { timeout: 100000 }, async t => {
+// CI checks out without tags; the compatibility run needs the tagged source (it always runs locally before a release).
+const hasTag = await run('git', ['rev-parse', '-q', '--verify', 'refs/tags/' + tag], { cwd: join(import.meta.dirname, '..') })
+  .then(() => true, () => false);
+
+test('v0.1.15 receives normal Relay posts, preserves profiles and ignores new traffic', { timeout: 100000, skip: !hasTag && tag + ' is not in this checkout' }, async t => {
   const env = await setup(t, 7600);
   const old = await legacy(env.dir);
   const host = await env.node('current', { relayTiming: quiet, batchMs: 25 });
