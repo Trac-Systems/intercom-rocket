@@ -363,15 +363,24 @@ export function installTips() {
   const show = (el) => {
     const text = el.getAttribute('data-tip');
     if (!text) return;
+    // A modal <dialog> is in the top layer: a tip left in <body> would sit under it, so it moves into the open dialog.
+    const host = el.closest('dialog[open]') || document.body;
+    if (tip.parentNode !== host) host.appendChild(tip);
     cur = el; tip.textContent = text; tip.classList.add('on');
     el.setAttribute('aria-describedby', 'tip');
+    // `position: fixed` is relative to the viewport unless the host is transformed (a dialog opening): measure the origin.
+    tip.style.top = '0px'; tip.style.left = '0px';
     const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
     let top = r.top - t.height - 8;
     if (top < 6) top = r.bottom + 8;
     const left = Math.min(Math.max(6, r.left + r.width / 2 - t.width / 2), innerWidth - t.width - 6);
-    tip.style.top = top + 'px'; tip.style.left = left + 'px';
+    tip.style.top = top - t.top + 'px'; tip.style.left = left - t.left + 'px';
   };
-  const hide = () => { if (cur) cur.removeAttribute('aria-describedby'); cur = null; tip.classList.remove('on'); };
+  const hide = () => {
+    if (cur) cur.removeAttribute('aria-describedby');
+    cur = null; tip.classList.remove('on');
+    if (tip.parentNode !== document.body) document.body.appendChild(tip); // never left inside a dialog's own children
+  };
   document.addEventListener('pointerover', (e) => { const el = /** @type {HTMLElement} */ (e.target).closest?.('[data-tip]'); if (el && el !== cur) show(el); else if (!el) hide(); });
   document.addEventListener('focusin', (e) => { const el = /** @type {HTMLElement} */ (e.target).closest?.('[data-tip]'); if (el) show(el); else hide(); });
   document.addEventListener('focusout', hide);

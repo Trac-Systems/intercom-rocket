@@ -525,3 +525,23 @@ test('edit a scheduled Relay: host only, kind and audience fixed, same time chec
   assert.deepEqual(pg.errors, []);
   await close();
 });
+
+test('tooltips inside the room sheet show above it (inside the open dialog)', async () => {
+  const { pg, ids, close } = await fresh({ theme: 'light' });
+  await join(pg, ids.voice);
+  await pg.locator('.room-d[open] [data-tip="Comments"]').hover();
+  await pg.waitForFunction(() => document.querySelector('#tip.on')?.textContent === 'Comments');
+  const where = await pg.evaluate(() => {
+    const tip = document.querySelector('#tip'); const b = document.querySelector('.room-d[open] [data-tip="Comments"]').getBoundingClientRect();
+    const t = tip.getBoundingClientRect();
+    return { inDialog: !!tip.closest('dialog.room-d[open]'), above: t.bottom <= b.top + 1, near: Math.abs((t.left + t.width / 2) - (b.left + b.width / 2)) < 40 };
+  });
+  assert.deepEqual(where, { inDialog: true, above: true, near: true });
+  // Leaving the button puts the tip back in <body>; tips outside dialogs still work.
+  await pg.mouse.move(2, 2);
+  await pg.waitForFunction(() => !document.querySelector('#tip.on') && document.querySelector('#tip').parentNode === document.body);
+  await pg.getByRole('button', { name: 'Minimize' }).click();
+  await pg.locator('.dock [data-tip]').first().hover().catch(() => {});
+  assert.deepEqual(pg.errors, []);
+  await close();
+});
