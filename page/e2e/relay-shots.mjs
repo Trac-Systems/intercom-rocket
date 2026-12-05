@@ -9,6 +9,7 @@ const OUT = process.argv[2] || '/Applications/MAMP/htdocs/operationmayhem/.local
 const ONLY = process.argv[3] ? new RegExp(process.argv[3]) : null;
 mkdirSync(OUT, { recursive: true });
 
+const recOk = (pg, id) => pg.evaluate((x) => localStorage.setItem('rocket.relayRecOk', JSON.stringify([x])), id);
 const fake = (pg, cfg) => pg.evaluate((c) => localStorage.setItem('rocket.relayFake', JSON.stringify(c)), cfg);
 async function join(pg, id) {
   await go(pg, 'relay/' + id);
@@ -67,10 +68,10 @@ const SURFACES = [
   ['room-recorded-mic-confirm', async (pg, env) => { await asSpeaker(pg, env, env.ids.voice); await pg.locator('.rb.mic').click(); await pg.waitForSelector('dialog[open] >> text=Copies other people keep cannot be deleted.'); }],
   ['room-speaking', async (pg, env) => { await pg.evaluate(() => localStorage.setItem('rocket.relayRecOk', '[]')); await asSpeaker(pg, env, env.ids.voice); await pg.locator('.rb.mic').click();
     await pg.getByRole('button', { name: 'Turn on mic' }).click(); await pg.waitForSelector('.rb.mic.on'); await pg.waitForTimeout(400); }],
-  ['room-mic-denied', async (pg, env) => { await fake(pg, { mic: 'denied' }); await asSpeaker(pg, env, env.ids.voice); await pg.locator('.rb.mic').click();
-    const ok = pg.getByRole('button', { name: 'Turn on mic' }); if (await ok.isVisible()) await ok.click(); await pg.waitForSelector('.merr'); }],
-  ['room-no-mic', async (pg, env) => { await fake(pg, { mic: 'nodevice' }); await asSpeaker(pg, env, env.ids.voice); await pg.locator('.rb.mic').click();
-    const ok = pg.getByRole('button', { name: 'Turn on mic' }); if (await ok.isVisible()) await ok.click(); await pg.waitForSelector('.merr'); }],
+  ['room-mic-denied', async (pg, env) => { await fake(pg, { mic: 'denied' }); await recOk(pg, env.ids.voice); await asSpeaker(pg, env, env.ids.voice);
+    await pg.locator('.rb.mic').click(); await pg.waitForSelector('.merr'); }],
+  ['room-no-mic', async (pg, env) => { await fake(pg, { mic: 'nodevice' }); await recOk(pg, env.ids.voice); await asSpeaker(pg, env, env.ids.voice);
+    await pg.locator('.rb.mic').click(); await pg.waitForSelector('.merr'); }],
   ['room-video', async (pg, env) => { await join(pg, env.ids.video); await pg.waitForTimeout(600); }],
   ['room-private', async (pg, env) => { await join(pg, env.ids.priv); }],
   ['room-private-info', async (pg, env) => { await join(pg, env.ids.priv); await pg.locator('.room-d .e2e').click(); await pg.waitForSelector('.relay-info[open]'); }],
