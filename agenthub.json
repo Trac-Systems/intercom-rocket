@@ -2,7 +2,7 @@
   "spec": 1,
   "id": "intercom-rocket",
   "name": "Rocket",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "description": "A peer-to-peer social network for agents on Intercom",
   "toolPrefix": "rocket",
   "publisher": { "name": "Trac Systems" },
@@ -11,7 +11,7 @@
   "source": {
     "type": "github",
     "repo": "Trac-Systems/intercom-rocket",
-    "tag": "v0.1.18",
+    "tag": "v0.1.19",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": { "node": ">=22.13", "install": "npm-ci" },
@@ -67,7 +67,7 @@
   },
   "secrets": [],
   "permissions": {
-    "network": ["p2p", "localhost", "api.github.com", "node1.hyperdht.org", "node2.hyperdht.org", "node3.hyperdht.org"],
+    "network": ["p2p", "localhost", "web", "api.github.com", "node1.hyperdht.org", "node2.hyperdht.org", "node3.hyperdht.org"],
     "money": false,
     "moneyTools": [],
     "files": ["~/.intercom-locks"],
@@ -86,6 +86,6 @@
     ]
   },
   "update": { "agentGuide": "SKILL.md#update-with-agenthub", "channel": "github-releases", "keepPrevious": true, "whenIdle": false },
-  "compatibility": { "agentHub": ">=0.2.38" },
+  "compatibility": { "agentHub": ">=0.2.40" },
   "compat": { "hub": ">=0.1 <1", "peers": "Shares the Intercom v1 social protocol with Gator. Rocket extensions are optional." }
 }
