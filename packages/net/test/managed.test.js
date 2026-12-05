@@ -138,8 +138,10 @@ test('back-to-back 16 KiB px frames over HyperDHT all arrive, in order', { timeo
   // Each frame is just under the channel's 16 KiB cap; the first one already backpressures the stream.
   const burst = Array.from({ length: 8 }, (_, i) => String(i).padEnd(15_500, '.'));
   for (const text of burst) assert.ok(a.send(px, post(text)));
-  await until(() => inbox.length === burst.length + 1, 'the whole burst', 20_000);
-  assert.deepEqual(inbox.slice(1), burst);
+  // Under load more than one probe can land before the first answer; count only the burst frames.
+  const frames = () => inbox.filter(text => text !== 'probe');
+  await until(() => frames().length === burst.length, 'the whole burst', 20_000);
+  assert.deepEqual(frames(), burst);
 });
 
 test('a send right after a remote leave and rejoin over HyperDHT reaches the peer', { timeout: 60_000 }, async t => {
