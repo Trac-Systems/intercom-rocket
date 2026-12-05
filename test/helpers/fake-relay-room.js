@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import Protomux from 'protomux';
 import sodium from 'sodium-native';
@@ -13,10 +14,13 @@ import { createTestnet } from '../loopback.js';
 export const testWallet = () => keyFromSeed(randomBytes(32).toString('hex'));
 const scratch = new URL('../../.tmp/', import.meta.url);
 
-export async function scratchDir(t) {
+export async function scratchDir(t, close) {
   await mkdir(scratch, { recursive: true, mode: 0o700 });
-  const dir = await mkdtemp(new URL('relay-', scratch).pathname);
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await mkdtemp(fileURLToPath(new URL('relay-', scratch)));
+  t.after(async () => {
+    try { await close?.(); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
   return dir;
 }
 
@@ -47,9 +51,10 @@ class FakeRelayRoom extends EventEmitter {
   get recordSink() { return this.isHost ? this.bus.recordSink : undefined; }
   rootKey() { return this.bus.root; }
   role(key) { return this.bus.roles.get(key) ?? 'none'; }
-  speakers() { return [...this.bus.roles].filter(([key, role]) => role !== 'listener' && !this.bus.muted.has(key)).map(([key]) => key); }
+  speakers() { return [...this.bus.roles].filter(([key, role]) => ['host', 'cohost', 'speaker'].includes(role) && !this.bus.muted.has(key)).map(([key]) => key); }
   mediaKey(epoch = this.epoch) { return this.role(this.me) !== 'none' && epoch <= this.epoch ? this.bus.keys.get(epoch) : undefined; }
   sendControl(type, body, { to } = {}) {
+    if (Buffer.byteLength(JSON.stringify(body)) > 4096) throw new RangeError('Relay control body exceeds 4 KiB');
     const message = Buffer.from(JSON.stringify({ type, body, to, relay: this.id }));
     const signature = this.transport.sign(message);
     const from = Buffer.from(this.me, 'hex');
@@ -116,22 +121,23 @@ export class FakeRelayBus {
 }
 
 export async function relayTestnet(t, base) {
-  const dir = await scratchDir(t);
-  const net = await createTestnet(3, { portFor: index => base + index });
   const nodes = [];
-  t.after(async () => {
-    for (const { media, transport } of nodes.reverse()) {
-      media.close();
-      await transport.close();
-    }
-    await net.destroy();
+  let net;
+  const dir = await scratchDir(t, async () => {
+    try {
+      await Promise.all(nodes.map(async ({ media, transport }) => {
+        media.close();
+        await transport.close();
+      }));
+    } finally { await net?.destroy(); }
   });
+  net = await createTestnet(3, { portFor: index => base + index });
   return {
     dir,
-    add(bus, role) {
+    add(bus, role, options = {}) {
       const index = nodes.length;
       const transport = new SwarmTransport({ dataDir: join(dir, 'node-' + index), wallet: testWallet(),
-        bootstrap: net.bootstrap, port: base + 3 + index });
+        bootstrap: net.bootstrap, port: base + 3 + index, ...options });
       const room = bus.add(transport, role);
       const media = new RelayMedia({ transport, log: error => t.diagnostic(error.message) });
       const node = { transport, room, media };
@@ -148,6 +154,7 @@ export async function relayTestnet(t, base) {
 export function relayMemory(t, { isRelayed = () => false } = {}) {
   const peers = new Map();
   const blocked = new Set();
+  const stalled = new Set();
   const pairKey = (left, right) => [left, right].sort().join('/');
   function connect(left, right) {
     if (!right || blocked.has(pairKey(left.swarmKey, right.swarmKey)) || left.sockets.has(right.swarmKey)) return;
@@ -156,7 +163,9 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
       read() {},
       write(frame, encoding, done) {
         queueMicrotask(() => {
-          if (!sockets[1 - i].destroyed) sockets[1 - i].push(Buffer.from(frame));
+          if (!sockets[1 - i].destroyed && !stalled.has(pairKey(left.swarmKey, right.swarmKey))) {
+            sockets[1 - i].push(Buffer.from(frame));
+          }
           done();
         });
       },
@@ -205,6 +214,9 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
       swarm.media = media;
       return { transport, room, media };
     },
+    stall(left, right) {
+      stalled.add(pairKey(left.transport.swarmPublicKey, right.transport.swarmPublicKey));
+    },
     break(left, right) {
       const a = left.transport.swarm;
       const b = right.transport.swarm;
@@ -217,7 +229,8 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
 export async function relayHttpFixture(t, node, port) {
   const { readFile } = await import('node:fs/promises');
   const { serve } = await import('../../src/server.js');
-  const dataDir = await scratchDir(t);
+  let server;
+  const dataDir = await scratchDir(t, () => server?.close());
   const tokens = new Set();
   const service = Object.assign(new EventEmitter(), {
     relayMedia: node.media,
@@ -231,8 +244,7 @@ export async function relayHttpFixture(t, node, port) {
     },
     log: error => t.diagnostic(error.message),
   });
-  const server = await serve(service, { port, dataDir });
-  t.after(() => server.close());
+  server = await serve(service, { port, dataDir });
   const base = 'http://127.0.0.1:' + port;
   return {
     base,

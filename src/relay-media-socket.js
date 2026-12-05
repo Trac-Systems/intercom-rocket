@@ -70,6 +70,17 @@ function liveSocket(ws, plane) {
   status(plane.status());
 }
 
+function nextFrame(iterator, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => resolve({ done: true });
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve().then(() => iterator.next()).then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', abort);
+    });
+  });
+}
+
 async function replaySocket(ws, room, relay, fromMs, log) {
   const stop = new AbortController();
   ws.once('close', () => stop.abort());
@@ -81,9 +92,13 @@ async function replaySocket(ws, room, relay, fromMs, log) {
   let slots;
   let sentSlots;
   let lastElapsed = -250;
+  let iterator;
   try {
-    for await (const encrypted of await room.recordSource(relay)) {
-      if (signal.aborted) break;
+    const recording = await room.recordSource(relay, { signal });
+    iterator = (recording[Symbol.asyncIterator] ?? recording[Symbol.iterator]).call(recording);
+    for (;;) {
+      const { value: encrypted, done } = await nextFrame(iterator, signal);
+      if (done || signal.aborted) break;
       const frame = decodeFrame(encrypted);
       if (!frame) throw new Error('Invalid recording frame');
       const wire = room.audience === 'private' ? openFrame(encrypted, frame, epoch => room.mediaKey(epoch)) : encrypted;
@@ -130,6 +145,8 @@ async function replaySocket(ws, room, relay, fromMs, log) {
       sendEvent(ws, { type: 'level', error: { code: 'recording', message: 'Recording unavailable' } });
       ws.close(1011);
     }
+  } finally {
+    if (iterator?.return) Promise.resolve().then(() => iterator.return()).catch(log);
   }
 }
 
@@ -185,16 +202,19 @@ export function installRelaySocket({ server, service, authorize, active }) {
     } catch (error) {
       const status = { unauthorized: [401, 'Unauthorized'], forbidden: [403, 'Forbidden'],
         bad_host: [421, 'Misdirected Request'], invalid_argument: [400, 'Bad Request'] }[error.code];
-      if (!status) log(error);
+      if (!status) log(new Error('Relay socket upgrade failed'));
       if (!socket.destroyed) reject(socket, ...(status ?? [500, 'Internal Server Error']));
     }
   });
-  return () => {
-    closing = true;
-    clearInterval(timer);
-    for (const { ws } of sockets.values()) ws.terminate();
-    sockets.clear();
-    upgrade.close();
-    ownMedia?.close();
+  return {
+    closeSession(session) { sockets.get(session)?.ws.terminate(); },
+    close() {
+      closing = true;
+      clearInterval(timer);
+      for (const { ws } of sockets.values()) ws.terminate();
+      sockets.clear();
+      upgrade.close();
+      ownMedia?.close();
+    },
   };
 }

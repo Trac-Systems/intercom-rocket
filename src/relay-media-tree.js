@@ -10,7 +10,8 @@ export function mediaCapacity(kind, member, streamKbps = kind === 'video' ? 1600
 
 /** Preserve existing edges with capacity. Fill vacancies by depth and upload. */
 export function assignTree({ root, members, previous = new Map(), failed = new Map(), kind, streamKbps }) {
-  const capacity = key => mediaCapacity(kind, members.get(key), streamKbps);
+  const capacities = new Map([...members].map(([key, member]) => [key, mediaCapacity(kind, member, streamKbps)]));
+  const capacity = key => capacities.get(key) ?? 0;
   const order = (a, b) => capacity(b) - capacity(a) || a.localeCompare(b);
   const listeners = [...members.keys()].filter(key => key !== root && !members.get(key).direct).sort(order);
   const depth = new Map([[root, 0]]);
@@ -64,11 +65,12 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
     preserve();
   }
   const standbyUse = new Map();
+  const warmLinks = new Map();
   for (const child of listeners) {
     const edge = assigned.get(child);
     if (!edge) continue;
     const available = candidate => candidate !== child && candidate !== edge.parent && candidate !== failed.get(child) &&
-      capacity(candidate) > 0 && (depth.get(candidate) < depth.get(child) ||
+      (warmLinks.get(candidate) ?? 0) < capacity(candidate) * 2 && (depth.get(candidate) < depth.get(child) ||
         // Stable key order prevents cycles between standby paths at the same depth.
         depth.get(child) === depth.get(candidate) && candidate < child);
     const spare = candidate => capacity(candidate) - (used.get(candidate) ?? 0) -
@@ -93,6 +95,7 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
       if (!standbyUse.has(standby)) standbyUse.set(standby, new Map());
       const reservations = standbyUse.get(standby);
       reservations.set(edge.parent, (reservations.get(edge.parent) ?? 0) + 1);
+      warmLinks.set(standby, (warmLinks.get(standby) ?? 0) + 1);
       edge.standby = standby;
     }
   }

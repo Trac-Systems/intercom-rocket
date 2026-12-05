@@ -12,14 +12,15 @@ import { FakeRelayBus, scratchDir, testWallet, waitFor } from './helpers/fake-re
 test('Rocket 0.1.15 receive paths preserve posts, profiles, and peers when offered Relay messages', async t => {
   // The G2 branch uses the unmodified v0.1.15 Social, RocketNetwork, PublicEvents and moderation handlers here.
   const hub = createMemoryHub();
-  const dir = await scratchDir(t);
+  const nodes = [];
+  const dir = await scratchDir(t, () => Promise.all(nodes.map(node => node.close())));
   const rootKey = testWallet().publicKey.toString('hex');
   async function node(name) {
     const wallet = testWallet();
     const transport = new MemoryTransport({ hub, wallet, rootKey, skipPow: true });
     const rocket = await startRocket({ wallet, transport, rootKey, dataDir: join(dir, name),
       proofs: false, batchMs: 5, control: false, identityLock: false });
-    t.after(() => rocket.close());
+    nodes.push(rocket);
     return rocket;
   }
   async function tool(rocket, op, args) {

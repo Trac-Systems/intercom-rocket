@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
+import { MessageChannel } from 'node:worker_threads';
 import {
   AUDIO, LOW, HIGH, KEY, STREAM_MAP, batchContains, channelId, channelProof, decodeFrame, encodeFrame,
   newNoncePrefix, openFrame, sealFrame, signBatch, verifyBatch,
@@ -51,7 +52,7 @@ test('public signed batches accept independently forwarded frames and reject for
   assert.equal(batchContains(checked, wire(3, HIGH, KEY, 123), decodeFrame(wire(3, HIGH, KEY, 123))), false);
 });
 
-test('the 1,000-listener tree caps fan-out, excludes relayed leaves, and keeps unaffected edges on churn', async () => {
+test('the 1,000-listener tree caps fan-out, excludes relayed leaves, and keeps unaffected edges on churn', async t => {
   const members = new Map([['root', { fanout: 8, upKbps: 20_000 }]]);
   for (let i = 0; i < 1000; i++) members.set('listener-' + i, {
     fanout: 4 + i % 5, upKbps: [600, 1600, 3200, 6800, 14_000][i % 5], relayed: i % 13 === 0,
@@ -62,6 +63,7 @@ test('the 1,000-listener tree caps fan-out, excludes relayed leaves, and keeps u
   assert.equal(edges.size, 1001);
   assert.equal(edges.get('speaker').parent, 'root');
   const children = new Map();
+  const standbyLinks = new Map();
   let depth = 0;
   for (const [key, edge] of edges) {
     if (!children.has(edge.parent)) children.set(edge.parent, []);
@@ -72,21 +74,36 @@ test('the 1,000-listener tree caps fan-out, excludes relayed leaves, and keeps u
       visited.add(parent);
     }
     depth = Math.max(depth, visited.size);
-    if (edge.standby) assert.ok(!members.get(edge.standby).relayed);
+    if (edge.standby) {
+      assert.ok(!members.get(edge.standby).relayed);
+      standbyLinks.set(edge.standby, (standbyLinks.get(edge.standby) ?? 0) + 1);
+    }
   }
+  for (const [key, count] of standbyLinks) assert.ok(count <= mediaCapacity('voice', members.get(key), 160) * 2);
   assert.ok(depth <= 7, 'tree depth ' + depth);
   for (const [key, list] of children) assert.ok(list.filter(child => child !== 'speaker').length <=
     mediaCapacity('voice', members.get(key), 160));
-  // Deliver one frame using asynchronous in-process hops along every edge.
+  const pipes = new Map([...edges.keys()].map(key => [key, new MessageChannel()]));
+  t.after(() => {
+    for (const { port1, port2 } of pipes.values()) { port1.close(); port2.close(); }
+  });
+  const start = Date.now();
   const got = new Set();
-  async function hop(name, bytes) {
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(decodeFrame(bytes).payload, Buffer.from([42, 0x5a]));
-    got.add(name);
-    await Promise.all((children.get(name) ?? []).map(child => hop(child, bytes)));
-  }
-  await hop('root', wire(42));
-  assert.equal(got.size, 1002);
+  const delivered = new Promise((resolve, reject) => {
+    for (const [key, { port2 }] of pipes) {
+      port2.once('message', data => {
+        try {
+          assert.deepEqual(decodeFrame(Buffer.from(data)).payload, Buffer.from([42, 0x5a]));
+          got.add(key);
+          for (const child of children.get(key) ?? []) pipes.get(child).port1.postMessage(data);
+          if (got.size === edges.size) resolve();
+        } catch (error) { reject(error); }
+      });
+    }
+  });
+  for (const key of children.get('root')) pipes.get(key).port1.postMessage(wire(42));
+  await delivered;
+  t.diagnostic('1,001 simulated deliveries across depth ' + depth + ' in ' + (Date.now() - start) + ' ms');
   members.set('new-listener', { fanout: 0 });
   const joined = assignTree({ ...options, previous: edges });
   const unchanged = [...edges].filter(([key, edge]) => joined.get(key)?.parent === edge.parent).length;
@@ -117,6 +134,13 @@ test('queue drops stale audio, lowers video, and resumes at a key frame', () => 
   queue.trim(1001);
   assert.deepEqual(queue.items.map(({ frame }) => frame.seq), [2]);
   assert.equal(queue.bytes, queue.items[0].wire.length);
+  push(6, LOW, KEY, 1020);
+  push(7, LOW, 0, 1300);
+  queue.trim(1325);
+  assert.deepEqual(queue.items.map(({ frame }) => frame.seq), [], 'drop deltas that depended on an expired key frame');
+  push(8, LOW, 0, 1330);
+  push(9, LOW, KEY, 1340);
+  assert.deepEqual(queue.items.map(({ frame }) => frame.seq), [9]);
 });
 
 function enter(node) {
@@ -266,4 +290,48 @@ test('both video layers cross the same tree with a low-layer downstream child', 
   assert.deepEqual(parentFrames, [LOW, HIGH]);
   assert.deepEqual(childFrames, [LOW]);
   assert.deepEqual(bus.recorded.map(bytes => decodeFrame(bytes).layer), [STREAM_MAP, HIGH]);
+});
+
+test('an unresponsive parent switches to a warm standby without a socket close', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const root = net.add(bus, 'host');
+  const listeners = Array.from({ length: 10 }, () => net.add(bus, 'listener'));
+  const all = [root, ...listeners].map(enter);
+  const chosen = await waitFor(() => listeners.find(node => {
+    const { parent, standby } = node.plane.edges.get(node.room.me) ?? {};
+    return parent && standby && node.plane.parent === parent && node.plane.links.get(standby)?.ready;
+  }));
+  const { parent, standby } = chosen.plane.edges.get(chosen.room.me);
+  const frames = [];
+  chosen.plane.on('frame', packet => frames.push(decodeFrame(packet)));
+  const start = Date.now();
+  net.stall(chosen, all.find(node => node.room.me === parent));
+  await waitFor(() => chosen.plane.parent === standby, 1000);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 1000);
+  t.diagnostic('Silent parent to standby: ' + elapsed + ' ms');
+  root.plane.publish(wire(8));
+  await waitFor(() => frames.length === 1, 1000);
+});
+
+test('a cohost takes over as root and establishes a new media path', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const previous = net.add(bus, 'host');
+  const cohost = net.add(bus, 'cohost');
+  const listener = net.add(bus, 'listener');
+  for (const node of [previous, cohost, listener]) enter(node);
+  await waitFor(() => previous.plane.links.get(cohost.room.me)?.active && listener.plane.parent);
+  const frames = [];
+  listener.plane.on('frame', packet => frames.push(decodeFrame(packet)));
+  bus.takeOver(cohost.room.me);
+  bus.setRole(previous.room.me, 'none');
+  previous.media.leave(bus.id);
+  assert.equal(previous.media.leases.size, 0);
+  await waitFor(() => listener.plane.parent === cohost.room.me && cohost.plane.links.get(listener.room.me)?.active);
+  assert.equal(cohost.plane.root, true);
+  assert.ok(cohost.plane.publish(wire(9, AUDIO, KEY, Date.now() >>> 0, cohost.plane.slot)));
+  await waitFor(() => frames.length === 1);
+  assert.equal(frames[0].payload[0], 9);
 });

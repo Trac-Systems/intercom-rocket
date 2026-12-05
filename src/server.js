@@ -216,6 +216,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
       if (path === api + 'session/end' && method === 'POST') {
         await body(req);
         sessions.delete(auth.session);
+        relaySockets.closeSession(auth.session);
         res.setHeader('set-cookie', setCookie('', 0));
         return ok(res, {});
       }
@@ -281,7 +282,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
       json(res, errors[result.error.code], result);
     }
   });
-  const closeRelaySockets = installRelaySocket({
+  const relaySockets = installRelaySocket({
     server, service, active,
     authorize(req) {
       const host = req.headers.host;
@@ -303,7 +304,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
   let closing;
   const close = () => closing ??= new Promise(done => {
     clearInterval(heartbeat);
-    closeRelaySockets();
+    relaySockets.close();
     clearTimeout(timer);
     service.off('change', changed);
     for (const res of streams.keys()) res.end();

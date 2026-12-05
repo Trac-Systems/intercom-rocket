@@ -46,6 +46,12 @@ test('Relay web sockets require loopback Host, matching Origin, a session, and a
   second.send(frame(0));
   await waitFor(() => plane.seq === 1);
   assert.equal(plane.seq, 1, 'accepted media only for the local stream');
+  const loggedOut = once(second, 'close');
+  const logout = await fetch(http.base + '/api/v1/session/end', {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(logout.status, 200);
+  await loggedOut;
 });
 
 test('a session socket for a listener cannot publish media', async t => {

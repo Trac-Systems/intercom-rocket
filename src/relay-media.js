@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { RelayLink, LINK_TIMEOUT } from './relay-media-link.js';
 import { assignTree, maxFanout, startFanout } from './relay-media-tree.js';
 import {
-  AUDIO, HIGH, LOW, KEY, HEADER_BYTES, MAX_FRAME_BYTES, MAX_STREAMS, MAX_BATCH, PROTOCOL, STREAM_MAP,
+  AUDIO, HIGH, LOW, KEY, MAX_FRAME_BYTES, MAX_STREAMS, MAX_BATCH, PROTOCOL, STREAM_MAP,
   batchContains, channelId, channelProof, checkProof, decodeFrame, encodeFrame, newNoncePrefix, openFrame,
   sealFrame, signBatch, verifyBatch,
 } from './relay-media-wire.js';
@@ -17,6 +17,7 @@ const FAILURE_MS = 5000;
 const CORRUPT_LINK_MS = 60_000;
 const MAX_CAMERAS = 8;
 const BATCH_MS = 90;
+const ASSIGN_BATCH = 5;
 const PRIVATE_OVERHEAD = 36;
 const MAX_MEMBERS = 1600;
 const speakerRoles = new Set(['host', 'cohost', 'speaker']);
@@ -144,6 +145,7 @@ class MediaRoom extends EventEmitter {
     const next = this.room.rootKey();
     if (this.rootKey === next) return false;
     this.rootKey = next;
+    if (this.root) this.relayed = false;
     this.edges.clear();
     this.revision = 0;
     this.parent = null;
@@ -202,7 +204,7 @@ class MediaRoom extends EventEmitter {
       }
       this.sync();
     } else if (type === 'media_assign' && from === this.rootKey) {
-      if (Array.isArray(body.edges) && body.edges.length <= 10) {
+      if (Array.isArray(body.edges) && body.edges.length <= ASSIGN_BATCH) {
         for (const edge of body.edges) if (edge) this.receiveAssignment({ ...edge, revision: body.revision });
       } else this.receiveAssignment(body);
     } else if (type === 'media_keyreq' && speakerRoles.has(this.room.role(this.room.me))) {
@@ -257,8 +259,8 @@ class MediaRoom extends EventEmitter {
     for (const key of old.keys()) {
       if (!edges.has(key)) changes.push(this.edgeMessage(key, { parent: null, standby: null }));
     }
-    for (let i = 0; i < changes.length; i += 10) {
-      control(this, 'media_assign', { edges: changes.slice(i, i + 10), revision: ++this.revision });
+    for (let i = 0; i < changes.length; i += ASSIGN_BATCH) {
+      control(this, 'media_assign', { edges: changes.slice(i, i + ASSIGN_BATCH), revision: ++this.revision });
     }
     this.sync();
   }
@@ -455,8 +457,14 @@ class MediaRoom extends EventEmitter {
     // A direct speaker can upload whether or not its browser is receiving.
     if (type === 'subscribe') {
       if (!downstream) return;
-      const activated = !link.active && wire[0] === 1;
-      link.active = wire[0] === 1;
+      const active = wire[0] === 1;
+      if (active && !link.active && !directs) {
+        const children = [...this.links].filter(([key, child]) =>
+          child.active && !(this.root && speakerRoles.has(this.room.role(key))));
+        if (this.relayed || children.length >= this.fanout) return link.close();
+      }
+      const activated = !link.active && active;
+      link.active = active;
       link.queue.setLayer(wire[1]);
       if (activated) link.queue.resetVideo();
       this.updateSubscription();
@@ -784,4 +792,4 @@ export class RelayMedia {
   }
 }
 
-export { HEADER_BYTES, relayPattern };
+export { relayPattern };
