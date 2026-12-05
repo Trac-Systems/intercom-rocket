@@ -411,3 +411,24 @@ test('keeps reserve the space advertised by signed Relay status before bytes arr
   await tool(audience, 'relay_keep', { id: first.id, on: false });
   await tool(audience, 'relay_keep', { id: second.id, on: true });
 });
+
+test('replay finishes at a kept signed checkpoint when the host disconnects mid-recording', { timeout: 18000 }, async t => {
+  const env = await setup(t);
+  const a = await env.node('a', { relayTiming: memory });
+  const b = await env.node('b', { relayTiming: memory });
+  const c = await env.node('c', { relayTiming: memory });
+  const { relay: { id } } = await create(a, { record: true });
+  await until(() => b.extension.relays.row(id) && c.extension.relays.row(id));
+  await tool(b, 'relay_keep', { id, on: true });
+  const packet = Buffer.alloc(20, 2);
+  packet[0] = 1;
+  assert.ok(a.extension.relays.roomFor(id).recordSink.write(packet));
+  await until(async () => (await show(c, id)).recording.available && b.extension.sql(
+    'SELECT count FROM rocket_relay_recordings WHERE relay=?').get(id)?.count > 0);
+  assert.equal(b.extension.sql('SELECT final FROM rocket_relay_recordings WHERE relay=?').get(id).final, 0);
+  await a.close();
+  const frames = [];
+  for await (const frame of c.extension.relays.recordSource(id)) frames.push(frame);
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].equals(packet));
+});

@@ -480,6 +480,7 @@ export class RelayRecordings {
   async *#items(initial) {
     requireThat(initial.meta.record && initial.meta.startedAt, 'conflict', 'This Relay has no recording');
     let previous;
+    let missing = 0;
     for (;;) {
       if (this.#closed) return;
       const data = this.relays.row(initial.meta.id);
@@ -488,12 +489,14 @@ export class RelayRecordings {
       const head = data.removed ? home && checkHead(home, data.meta, previous) && home : await this.#nextHead(data, previous, !previous);
       if (!head) {
         if (previous && data.removed) return;
-        if (previous && !active(data.meta.state) && previous.count >= (data.meta.recording?.count ?? 0)) return;
+        if (previous && previous.count >= (data.meta.recording?.count ?? 0)) return;
         requireThat(previous || active(data.meta.state) && this.#writers.has(data.meta.id),
           'not_found', 'No Relay recording seeder is available');
+        requireThat(++missing < 4, 'conflict', 'The rest of the Relay recording is unavailable');
         await delay(1000, undefined, { ref: false });
         continue;
       }
+      missing = 0;
       for (const [offset, entry] of head.entries.entries()) {
         const index = prior(previous).count + offset;
         const chunk = data.removed ? this.#readChunk(data.meta.id, index, entry[0], entry[1]) : await this.#takeChunk(data, index, entry);
