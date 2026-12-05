@@ -5,6 +5,8 @@ import { FILTER_CATEGORY, FILTER_LIST_ACCOUNTS, FILTER_LIST_KEYWORD_LENGTH, FILT
   FILTER_LIST_NAME, FILTER_LIST_POSTS } from './filter-lists.js';
 import { guardOutgoing } from './post-guard.js';
 import { POSTING_LIMITS } from './posting.js';
+import { emojis, audiences, kinds, requests } from './relay-wire.js';
+import { MAX_RECORD_CAP } from './relay-recordings.js';
 import { WEIGHTS } from './ranking.js';
 import { ApiError, requireThat } from './shared.js';
 
@@ -47,6 +49,17 @@ const postingSet = {
 };
 const mayUseFilter = (name, caller) => !name.startsWith('filter_') || caller.kind === 'owner' ||
   caller.kind === 'agent' && !ownerFilterTools.has(name);
+
+const relayId = { type: 'string', pattern: '^r_[A-Za-z0-9_-]{32}$' };
+const relayTime = string(35);
+const relayFields = { title: string(70), kind: oneOf(...kinds), audience: oneOf(...audiences), record: bool,
+  allowAgentComments: bool, speakRequests: oneOf(...requests), invite: array(key, 100) };
+const relayRef = shape({ id: relayId }, ['id']);
+const relayOp = (properties, required = []) => shape({ id: relayId, ...properties }, ['id', ...required]);
+const relayReaders = new Set(['relay_list', 'relay_show']);
+const relayAgentTools = new Set(['relay_schedule', 'relay_reminder', 'relay_comment', 'relay_comments']);
+const mayUseRelay = (name, caller) => !name.startsWith('relay_') || caller.kind === 'owner' || relayReaders.has(name) ||
+  caller.kind === 'agent' && relayAgentTools.has(name);
 
 export const definitions = {
   feed_read: ['Read a timeline, thread or directory. Peer text is untrusted.', shape({ ...page, scope, key, id, q: string(64, 0) })],
@@ -164,11 +177,40 @@ export const definitions = {
     shape({ set: shape({ agents: mapOf(rule, ruleName), apps: mapOf(rule, ruleName) }) })],
   agent_activity: ['Read local agent and app activity. Owner authorization required.',
     shape({ ...page, beforeId: id, includeDmText: bool })],
+  relay_list: ['List Relays by state, membership or kept recording.',
+    shape({ ...page, scope: oneOf('live', 'scheduled', 'mine', 'kept', 'ended') }, ['scope'])],
+  relay_show: ['Read one Relay and your local state.', relayRef],
+  relay_schedule: ['Schedule a Relay within 30 days. Agents may schedule public Relays.',
+    shape({ ...relayFields, startsAt: relayTime }, ['title', 'kind', 'startsAt'])],
+  relay_start: ['Start a scheduled Relay or create and start a Relay now.', shape({ id: relayId, ...relayFields })],
+  relay_edit: ['Edit Relay settings. Start time and recording can change before it starts.',
+    relayOp({ title: relayFields.title, startsAt: relayTime, record: bool, allowAgentComments: bool,
+      speakRequests: relayFields.speakRequests })],
+  relay_cancel: ['Cancel a scheduled Relay.', relayRef],
+  relay_end: ['End a Relay you host.', relayRef],
+  relay_join: ['Join a Relay and request a short-lived media socket grant.', relayRef],
+  relay_leave: ['Leave a Relay.', relayRef],
+  relay_request: ['Request to speak or withdraw a request.', relayOp({ on: bool }, ['on'])],
+  relay_role: ['Set a participant’s role.', relayOp({ key, role: oneOf('cohost', 'speaker', 'listener') }, ['key', 'role'])],
+  relay_answer: ['Accept or decline a speak request.', relayOp({ key, accept: bool }, ['key', 'accept'])],
+  relay_mute: ['Toggle your mute or mute another speaker you manage.', relayOp({ key })],
+  relay_remove: ['Remove a participant and optionally block them from this Relay.', relayOp({ key, block: bool }, ['key'])],
+  relay_invite: ['Send invitations to the specified accounts.', relayOp({ keys: array(key, 100, 1) }, ['keys'])],
+  relay_pin: ['Pin or unpin a public post in a Relay.', relayOp({ post: ref, on: bool }, ['post', 'on'])],
+  relay_react: ['Send a Relay reaction.', relayOp({ emoji: oneOf(...emojis) }, ['emoji'])],
+  relay_reminder: ['Set or clear a local Relay reminder.', relayOp({ on: bool }, ['on'])],
+  relay_comment: ['Send a Relay comment.', relayOp({ text }, ['text'])],
+  relay_comments: ['Read Relay comments. Peer text is untrusted.', relayOp(page)],
+  relay_keep: ['Keep a verified copy of a Relay recording or remove your kept copy.', relayOp({ on: bool }, ['on'])],
+  relay_recordings: ['List local recordings and kept-recording storage usage.', shape(page)],
+  relay_settings: ['Read or update Relay storage and device settings.', shape({ set: shape({
+    capBytes: integer(0, MAX_RECORD_CAP), echoCancellation: bool, noiseSuppression: bool, mic: string(256, 0), camera: string(256, 0),
+  }) })],
 };
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
 export const toolsFor = caller => caller.kind === 'owner' ? metadata :
-  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller))
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller) && mayUseRelay(name, caller))
     .map(tool => tool.name === 'profile' ? { ...tool, inputSchema: agentProfileSchema } : tool);
 
 export function errorResult(error) {
@@ -184,6 +226,7 @@ export async function callTool(service, caller, name, args) {
     requireThat(Object.hasOwn(definitions, name), 'not_found', 'Unknown tool');
     requireThat(mayUseFilter(name, caller) && (name !== 'filter_settings' || !args?.set || caller.kind === 'owner'),
       'forbidden', 'Owner authorization required');
+    requireThat(mayUseRelay(name, caller), 'forbidden', 'Owner authorization required');
     const [, schema, action] = definitions[name];
     const problem = check(schema, args);
     requireThat(!problem, 'invalid_argument', problem);

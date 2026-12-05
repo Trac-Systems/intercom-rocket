@@ -22,6 +22,8 @@ import { Moderation } from './moderation.js';
 import { COMMUNITY, PUBLIC, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
 import { Posting } from './posting.js';
+import { Relays } from './relays.js';
+import { PUBLIC_TYPE, RELAY_PREFIX } from './relay-wire.js';
 import { Ranking } from './ranking.js';
 import { ApiError, DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, refKey, requireThat } from './shared.js';
 
@@ -45,7 +47,7 @@ function parseSearch(q) {
 class RocketService extends EventEmitter {
   #reactionQueue = Promise.resolve();
 
-  constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs, previewOptions }) {
+  constructor({ social, store, transport, wallet, tools, status, dataDir, log, limits, batchMs, previewOptions, relayTiming }) {
     super();
     this.social = social;
     this.store = store;
@@ -88,11 +90,16 @@ class RocketService extends EventEmitter {
     this.publicEvents.moderation = this.moderation;
     const network = new RocketNetwork({ transport, social, now: this.now, log, batchMs,
       transaction: store.transaction, retry: () => this.direct.kick(),
-      publicWant: () => this.direct.scheduleKeyAnnouncement(),
+      publicWant: author => {
+        this.direct.scheduleKeyAnnouncement();
+        this.relays.publicWant(author);
+      },
       receive: (channel, envelope) => {
         try {
           store.transaction(() => {
             if (channel === this.direct.channel) this.direct.receive(envelope);
+            else if (channel.startsWith(RELAY_PREFIX)) this.relays.receiveControl(channel, envelope);
+            else if (channel === PUBLIC && envelope.message.t === PUBLIC_TYPE) this.relays.receivePublic(envelope);
             else if (channel === PUBLIC && envelope.message.t === KEY_MESSAGE) this.direct.receiveKey(envelope);
             else this.publicEvents.receive(channel, envelope);
           });
@@ -129,6 +136,8 @@ class RocketService extends EventEmitter {
     this.publicEvents.network = network;
     this.direct = new DirectMessages({ wallet, me: this.me, sql: this.sql, transaction: store.transaction, onCommit: store.onCommit, log,
       followed: key => this.followed(key), blocked, receiveBlocked, notify, network, now: this.now, changed: this.changed });
+    this.relays = new Relays({ service: this, wallet, transport, timing: relayTiming });
+    this.direct.receiveRelay = (body, from) => this.relays.receiveInvite(body, from);
     this.filters = new AgentFilters({ sql: this.sql, transaction: store.transaction, me: this.me,
       social, now: this.now, changed: this.changed, post: ref => this.getPost(ref), direct: this.direct,
       visibilityRules: () => this.visibilityRules(ownerCaller), filtered: (post, rules) => this.filtered(post, rules) });
@@ -182,6 +191,7 @@ class RocketService extends EventEmitter {
     await this.network.start(rows.map(row => row.id));
     this.cardImages.start();
     this.direct.start();
+    this.relays.start();
     this.maintain().catch(this.log);
     this.timer = setInterval(() => { this.maintain().catch(this.log); }, HOUR).unref();
     this.postingTimer = setInterval(() => { this.posting.tick().catch(this.log); }, MINUTE).unref();
@@ -202,6 +212,7 @@ class RocketService extends EventEmitter {
     await this.cardImages.close();
     await this.#reactionQueue;
     await this.publicEvents.settle();
+    await this.relays.close();
     await this.network.close();
     await this.direct.close();
     await this.maintaining;
@@ -400,8 +411,9 @@ class RocketService extends EventEmitter {
     const authorKind = post.authorKind ?? rocketPostIdentity(post.id, post.key)?.kind ?? 'unknown';
     const community = post.channel.startsWith(COMMUNITY);
     const avatar = this.authorAvatar(post.key);
+    const relay = this.relays.forPost(post);
     return {
-      ...post, ...(avatar && { avatar }), authorKind, agent: authorKind === 'agent' || authorKind === 'app',
+      ...post, ...(relay && { relay }), ...(avatar && { avatar }), authorKind, agent: authorKind === 'agent' || authorKind === 'app',
       liked: !!this.ownReaction('like', post), reposted: !!this.ownReaction('repost', post),
       bookmarked: !!this.sql('SELECT 1 FROM rocket_bookmarks WHERE key=? AND id=?').get(post.key, post.id),
       myVote: post.poll?.myVote ?? null,
@@ -570,10 +582,10 @@ class RocketService extends EventEmitter {
     return { items: [...all.values()].sort((a, b) => b.count - a.count || a.value.localeCompare(b.value)).slice(0, limit) };
   }
 
-  notify({ id, kind, key, ts, post, conversation }) {
-    if (key === this.me || this.manuallyBlocked(key)) return;
+  notify({ id, kind, key, ts, post, conversation, relay }) {
+    if (key === this.me && kind !== 'relay_reminder' || this.manuallyBlocked(key)) return;
     this.sql(`INSERT OR IGNORE INTO rocket_notifications(id,kind,key,ts,post_key,post_id,conversation)
-      VALUES(?,?,?,?,?,?,?)`).run(id, kind, key, ts, post?.key ?? null, post?.id ?? null, conversation ?? null);
+      VALUES(?,?,?,?,?,?,?)`).run(id, kind, key, ts, post?.key ?? null, post?.id ?? null, relay ?? conversation ?? null);
   }
 
   activity({ envelope, ref, mention }) {
@@ -615,7 +627,7 @@ class RocketService extends EventEmitter {
       ORDER BY ts DESC,id DESC LIMIT ?`).all(before, ...filter.params, limit);
     return { unread: this.#unread(filter), items: rows.map(row => ({ id: row.id, kind: row.kind, at: iso(row.ts), key: row.key,
       ...(row.post_key && { post: { key: row.post_key, id: row.post_id } }),
-      ...(row.conversation && { conversation: row.conversation }), read: !!row.read })) };
+      ...(row.conversation && (row.kind.startsWith('relay_') ? { relay: row.conversation } : { conversation: row.conversation })), read: !!row.read })) };
   }
 
   notificationsRead({ ids = [], all = false }) {
@@ -690,6 +702,7 @@ class RocketService extends EventEmitter {
   }
 
   async publish({ text, quote, community, poll, parent, reason, card }, caller) {
+    if (parent && caller.kind !== 'owner') this.relays.checkReply(parent);
     const context = this.getParent(parent ?? quote);
     if (context?.channel.startsWith(COMMUNITY)) {
       const expected = context.channel.slice(COMMUNITY.length);
@@ -887,6 +900,29 @@ class RocketService extends EventEmitter {
       node_status: () => this.status(),
       owner_settings: (args, caller) => this.ownerSettings(args, caller),
       agent_activity: (args, caller) => this.agentActivity.read(args, caller),
+      relay_list: (args) => this.relays.list(args),
+      relay_show: (args) => this.relays.show(args),
+      relay_schedule: (args, caller) => this.relays.schedule(args, caller),
+      relay_start: (args, caller) => this.relays.startRelay(args, caller),
+      relay_edit: (args) => this.relays.edit(args),
+      relay_cancel: (args) => this.relays.cancel(args),
+      relay_end: (args) => this.relays.end(args),
+      relay_join: (args) => this.relays.join(args),
+      relay_leave: (args) => this.relays.leave(args),
+      relay_request: (args) => this.relays.request(args),
+      relay_role: (args) => this.relays.role(args),
+      relay_answer: (args) => this.relays.answer(args),
+      relay_mute: (args) => this.relays.mute(args),
+      relay_remove: (args) => this.relays.remove(args),
+      relay_invite: (args) => this.relays.invite(args),
+      relay_pin: (args) => this.relays.pin(args),
+      relay_react: (args) => this.relays.react(args),
+      relay_reminder: (args) => this.relays.reminder(args),
+      relay_comment: (args, caller) => this.relays.comment(args, caller),
+      relay_comments: (args, caller) => this.relays.comments(args, caller),
+      relay_keep: (args) => this.relays.keep(args),
+      relay_recordings: (args) => this.relays.recordList(args),
+      relay_settings: (args) => this.relays.settings(args),
     };
   }
 
@@ -935,13 +971,13 @@ class RocketService extends EventEmitter {
 
 export async function startRocket(options) {
   const { dataDir, bootstrap, blindRelayServe, blindRelays, log = error => console.error(error.message), wallet,
-    batchMs = 5000, previewOptions, ...rest } = options;
+    batchMs = 5000, previewOptions, relayTiming, ...rest } = options;
   return startAddon({ ...rest, dataDir, bootstrap, identityWallet: wallet, product: 'rocket', agentPosting: true,
     control: false, batchMs, extraMigrations: rocketMigrations,
     blindRelay: { serve: !!blindRelayServe, relays: blindRelays ?? [], defaults: bootstrap === undefined ? RELAYS : [] },
     log: (_kind, message) => log(new Error(message)),
     extend: async dependencies => {
-      const service = new RocketService({ ...dependencies, dataDir, log, batchMs, previewOptions, limits: options.limits });
+      const service = new RocketService({ ...dependencies, dataDir, log, batchMs, previewOptions, relayTiming, limits: options.limits });
       dependencies.onClose(() => service.close());
       await service.start();
       return service;

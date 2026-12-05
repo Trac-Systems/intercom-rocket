@@ -75,9 +75,9 @@ const strings = value => typeof value === 'string' ? [value] : Array.isArray(val
 export function outgoingText(name, args = {}) {
   switch (name) {
     case 'feed_post': return [args.text, ...(args.poll?.options ?? [])];
-    case 'reply': case 'post_edit': case 'note_add': case 'note_edit': case 'dm_edit': return [args.text];
+    case 'relay_comment': case 'reply': case 'post_edit': case 'note_add': case 'note_edit': case 'dm_edit': return [args.text];
     case 'dm_send': return [args.text, ...strings(args.payload)];
-    case 'dm_group_create': case 'dm_group_update': return [args.title];
+    case 'relay_schedule': case 'dm_group_create': case 'dm_group_update': return [args.title];
     case 'community_create': case 'community_edit': return [args.name, args.description];
     case 'list_set': return [args.name];
     case 'profile': {
