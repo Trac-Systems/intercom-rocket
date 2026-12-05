@@ -84,27 +84,29 @@ export function verifyValue(author, signature, value) {
     sodium.crypto_sign_verify_detached(Buffer.from(signature, 'base64url'), Buffer.from(serial(value)), Buffer.from(author, 'hex'));
 }
 
-const delegation = (relay, term, successor) => ['rocket-relay-handoff/1', relay, term, successor];
-export const issueDelegation = (wallet, meta, successor) =>
-  [successor, signValue(wallet, delegation(meta.id, meta.terms.length + 1, successor))];
+const delegation = (relay, term, successor, rank) => ['rocket-relay-handoff/1', relay, term, successor, rank];
+const validTerm = (term, id, index, author) => Array.isArray(term) && term.length === 3 && key(term[0]) &&
+  term[0] !== author && uint(term[1], 1) && verifyValue(author, term[2], delegation(id, index, term[0], term[1]));
+
+export const issueDelegation = (wallet, meta, successor, rank) =>
+  [successor, rank, signValue(wallet, delegation(meta.id, meta.terms.length + 1, successor, rank))];
 
 export function verifyAuthority(meta) {
   if (!key(meta.origin) || !b64(meta.nonce, 16) || !relayId(meta.id) || makeId(meta.origin, meta.nonce) !== meta.id ||
       !Array.isArray(meta.terms) || meta.terms.length > MAX_TERMS) return false;
   let previous = meta.origin;
-  const visited = new Set([previous]);
   for (const [index, term] of meta.terms.entries()) {
-    if (!Array.isArray(term) || term.length !== 2 || !key(term[0]) || visited.has(term[0]) ||
-        !verifyValue(previous, term[1], delegation(meta.id, index + 1, term[0]))) return false;
+    if (!validTerm(term, meta.id, index + 1, previous)) return false;
     previous = term[0];
-    visited.add(previous);
   }
   return previous === meta.root;
 }
 
+export const sameTerm = (term, other) => term?.[0] === other?.[0] && term?.[1] === other?.[1] && term?.[2] === other?.[2];
+
 export function matchesAuthority(old, next) {
   return old.origin === next.origin && old.nonce === next.nonce && old.audience === next.audience &&
-    old.kind === next.kind && old.terms.every(([member, sig], i) => member === next.terms[i]?.[0] && sig === next.terms[i]?.[1]) &&
+    old.kind === next.kind && old.terms.every((term, i) => sameTerm(term, next.terms[i])) &&
     (!old.post || old.post.key === next.post?.key && old.post.id === next.post?.id) &&
     (!old.startedAt || next.startedAt === old.startedAt && old.record === next.record);
 }
@@ -148,6 +150,7 @@ export function validSnapshot(body, now) {
   return new Set(stage).size === stage.length && body.muted.every(member => stage.includes(member)) &&
     (body.meta.audience === 'private' ? stage.every(member => body.members.includes(member)) &&
       body.members.every(member => !body.blocked.includes(member)) : body.members.length === 0) &&
-    (!body.next || Array.isArray(body.next) && body.next.length === 2 && body.cohosts.includes(body.next[0]) &&
-      verifyValue(body.meta.root, body.next[1], delegation(body.meta.id, body.meta.terms.length + 1, body.next[0])));
+    (body.next === undefined || Array.isArray(body.next) && body.next.length <= body.cohosts.length &&
+      body.next.every((entry, rank) => validTerm(entry, body.meta.id, body.meta.terms.length + 1, body.meta.root) &&
+        entry[0] === body.cohosts[rank] && entry[1] === rank));
 }

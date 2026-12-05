@@ -9,7 +9,7 @@ import { ApiError, DAY, fields, id as eventId, iso, key, keys, object, requireTh
 import {
   MAX_BLOCKS, MAX_EPOCH, MAX_MEMBERS, MAX_PRESENCE, MAX_REQUESTS, MAX_TERMS, PUBLIC_TYPE, RELAY_PREFIX,
   RETENTION, ROOM_TYPE, active, audiences, b64, bytes, emojis, freshRevision, issueDelegation, kinds, makeId,
-  mediaTypes, open, randomKey, readJson, ref, relayChannel, relaySubkey, requests, seal, serial,
+  mediaTypes, open, randomKey, readJson, ref, relayChannel, relaySubkey, requests, sameTerm, seal, serial,
   terminal, uint, validMeta, validSnapshot,
 } from './relay-wire.js';
 
@@ -66,6 +66,7 @@ function localRead(value, secret, aad) {
 
 export class Relays {
   #queue = Promise.resolve();
+  #channelOps = new Map();
   #pending = new Map();
   #commentWatch = new Map();
   #replay = 0;
@@ -75,7 +76,6 @@ export class Relays {
   #pendingControl = 0;
   #closed = false;
   #lastCatalogChange = -Infinity;
-  #listChanges = false;
 
   constructor({ service, wallet, transport, timing }) {
     this.service = service;
@@ -182,20 +182,25 @@ export class Relays {
       seal(Buffer.from(serial(saved)), this.storageKey, meta.id).toString('base64url') : serial(saved);
     const at = Math.max(envelope?.ts ?? 0, touched ?? 0, this.now());
     const expires = (meta.endedAt ? Date.parse(meta.endedAt) : Math.max(at, meta.startsAt ? Date.parse(meta.startsAt) : 0)) + RETENTION;
-    const result = this.sql(`INSERT INTO rocket_relays(id,origin,audience,touched,expires,post_key,post_id,body,envelope,delivery_pending)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched,expires=excluded.expires,
-      body=excluded.body,envelope=coalesce(excluded.envelope,envelope),delivery_pending=excluded.delivery_pending`).run(meta.id, meta.origin, meta.audience, at, expires,
+    const stale = active(meta.state) ? this.#catalogDeadline(data, at) : null;
+    const result = this.sql(`INSERT INTO rocket_relays(id,origin,audience,touched,expires,state_stale,post_key,post_id,body,envelope,delivery_pending)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched,expires=excluded.expires,
+      state_stale=excluded.state_stale,body=excluded.body,envelope=coalesce(excluded.envelope,envelope),
+      delivery_pending=excluded.delivery_pending`).run(meta.id, meta.origin, meta.audience, at, expires, stale,
       meta.post?.key ?? null, meta.post?.id ?? null, body, envelope ? serial(envelope) : null, +!!data.deliveryPending);
     if (result.changes) data.touched = at;
     return data;
+  }
+
+  #catalogDeadline(data, at = data.touched) {
+    return (data.statusAt ?? at) + (data.meta.state === 'reconnecting' ? 0 : this.timing.publicExpiry);
   }
 
   #currentState(data, room) {
     const { meta } = data;
     if (!active(meta.state)) return meta.state;
     const now = this.now();
-    const loss = room?.lostRootAt ?? (room || meta.root === this.me && this.room?.id === meta.id ? undefined :
-      (data.statusAt ?? data.touched) + (meta.state === 'reconnecting' ? 0 : this.timing.publicExpiry));
+    const loss = room ? room.lostRootAt : this.#catalogDeadline(data);
     if (loss === undefined || loss > now) return meta.state;
     return loss + this.timing.reconnect <= now ? 'ended' : 'reconnecting';
   }
@@ -240,7 +245,7 @@ export class Relays {
     const row = this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=?').get(key, id);
     if (!row) return undefined;
     const data = this.row(row.id);
-    return data && this.view(data);
+    return data && !this.service.blocked(data.meta.root) ? this.view(data) : undefined;
   }
 
   list({ scope, before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
@@ -566,7 +571,7 @@ export class Relays {
     if (meta.audience === 'public' && (secret !== undefined || recordTopic !== undefined || since !== undefined || removed || left)) return false;
     if (meta.post && this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=? AND id<>?')
       .get(meta.post.key, meta.post.id, meta.id)) return false;
-    if (old?.removed && old.meta.epoch >= meta.epoch && !invite) return true;
+    if (old?.removed && !invite && !removed && !left) return true;
     const room = this.roomFor(meta.id);
     if (room && !this.#fromRoot(room, meta, from)) return false;
     const rotate = !!room && (room.epoch !== meta.epoch || room.awaitingEpoch);
@@ -638,26 +643,39 @@ export class Relays {
     return relayChannel(data.meta, data.secret ? Buffer.from(data.secret, 'base64url') : undefined);
   }
 
-  async #joinChannel(channel, data) {
-    if (data.secret) {
-      const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), 'control-topic-proof');
-      const protectedChannel = this.privacy.protect(channel, secret, 'sidechannel/' + channel);
-      secret.fill(0);
-      if (!protectedChannel) return false;
-    }
-    try {
-      if (await this.network.join(channel)) return true;
-    } catch (error) {
-      this.privacy.release(channel);
-      throw error;
-    }
-    this.privacy.release(channel);
-    return false;
+  #channelOp(channel, operation) {
+    const current = (this.#channelOps.get(channel) ?? Promise.resolve()).catch(() => {}).then(operation);
+    this.#channelOps.set(channel, current);
+    return current.finally(() => {
+      if (this.#channelOps.get(channel) === current) this.#channelOps.delete(channel);
+    });
   }
 
-  async #leaveChannel(channel) {
+  #joinChannel(channel, data) {
+    return this.#channelOp(channel, async () => {
+      if (data.secret) {
+        const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), 'control-topic-proof');
+        const protectedChannel = this.privacy.protect(channel, secret, 'sidechannel/' + channel);
+        secret.fill(0);
+        if (!protectedChannel) return false;
+      }
+      let joined = false;
+      try {
+        joined = await this.network.join(channel);
+        return joined;
+      } finally {
+        if (!joined) await this.#unsubscribe(channel);
+      }
+    });
+  }
+
+  async #unsubscribe(channel) {
     await this.network.leave(channel);
     this.privacy.release(channel);
+  }
+
+  #leaveChannel(channel) {
+    return this.#channelOp(channel, () => this.#unsubscribe(channel));
   }
 
   async #moveChannel(room) {
@@ -721,6 +739,10 @@ export class Relays {
         this.#send(room, 'depart', {});
       } else {
         this.#presence(room, 'leave');
+        if (room.audience === 'private') {
+          this.#revoke(room.data);
+          this.#save(room.data);
+        }
       }
     }
     room.joined = false;
@@ -952,12 +974,24 @@ export class Relays {
     }
   }
 
+  #candidate(room, offered) {
+    const now = this.now();
+    const missed = now - room.lastRoot;
+    for (const [member, rank, signature] of room.data.next ?? []) {
+      if (missed < this.timing.missed + rank * this.timing.presence) return null;
+      const seen = room.presence.get(member);
+      if (member === this.me || member === offered || seen && now - seen.at < this.timing.missed) return [member, rank, signature];
+    }
+    return null;
+  }
+
   #fromRoot(room, meta, from) {
     const current = room.data;
     if (meta.terms.length === current.meta.terms.length) return from === current.meta.root;
     // A prior co-host certificate cannot replace a root that is still sending room heartbeats.
-    return meta.terms.length === current.meta.terms.length + 1 && current.next?.[0] === from &&
-      current.next?.[1] === meta.terms.at(-1)?.[1] && this.now() - room.lastRoot >= this.timing.missed;
+    const candidate = this.#candidate(room, from);
+    return meta.terms.length === current.meta.terms.length + 1 && candidate?.[0] === from &&
+      sameTerm(candidate, meta.terms.at(-1));
   }
 
   async #receiveState(room, body, from) {
@@ -1077,9 +1111,8 @@ export class Relays {
 
   #successor(room) {
     const { data } = room;
-    const former = new Set([data.meta.origin, ...data.meta.terms.map(([member]) => member)]);
-    const next = data.meta.terms.length < MAX_TERMS && data.cohosts.find(member => !former.has(member));
-    data.next = next ? issueDelegation(this.wallet, data.meta, next) : undefined;
+    data.next = data.meta.terms.length < MAX_TERMS ? data.cohosts.map((member, rank) =>
+      issueDelegation(this.wallet, data.meta, member, rank)) : undefined;
   }
 
   async #applyCommand(room, from, op, args) {
@@ -1367,11 +1400,12 @@ export class Relays {
   async #lost(room) {
     if (room.isHost || room.awaitingEpoch || !room.joined || terminal(room.data.meta.state)) return;
     const old = room.data;
-    if (old.next?.[0] === this.me && room.epoch < MAX_EPOCH) {
+    const candidate = this.#candidate(room);
+    if (candidate?.[0] === this.me && room.epoch < MAX_EPOCH) {
       const next = structuredClone(old);
       const former = next.meta.root;
       next.meta.root = this.me;
-      next.meta.terms.push(next.next);
+      next.meta.terms.push(candidate);
       next.meta.rev++;
       next.meta.state = 'live';
       next.cohosts = without(next.cohosts, this.me);
@@ -1455,10 +1489,11 @@ export class Relays {
       if (expired.length) this.#change('feed', 'notifications');
     }
     if (now - this.#lastCatalogChange >= 15_000) {
+      const previous = Number.isFinite(this.#lastCatalogChange) ? this.#lastCatalogChange : now - 15_000;
       this.#lastCatalogChange = now;
-      const live = !!this.sql("SELECT 1 FROM rocket_relays WHERE audience='public' AND json_extract(body,'$.meta.state')='live' LIMIT 1").get();
-      if (live || this.#listChanges) this.#change();
-      this.#listChanges = live;
+      if (this.sql(`SELECT 1 FROM rocket_relays WHERE state_stale>? AND state_stale<=?
+        OR state_stale>? AND state_stale<=? LIMIT 1`).get(previous, now, previous - this.timing.reconnect, now - this.timing.reconnect))
+        this.#change('feed');
     }
     this.recordings.tick();
   }

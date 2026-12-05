@@ -82,7 +82,7 @@ export class RelayRoom extends EventEmitter {
   /** G2 can refresh its signed presence without interpreting the rest of the room state. */
   setPresence(media) { return this.relays.setPresence(this, media); }
 
-  get recordSink() { return this.joined && this.isHost && this.relays.recordings.sink(this.id); }
+  get recordSink() { return this.joined && this.isHost ? this.relays.recordings.sink(this.id) : undefined; }
   get copySink() { return this.joined && this.keeping && !this.isHost ? this.keepSink : undefined; }
   recordSource(relayId = this.id) { return this.relays.recordSource(relayId); }
   view() { return this.relays.view(this.data, this); }

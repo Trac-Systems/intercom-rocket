@@ -106,7 +106,7 @@ export class RelayRecordings {
             rmSync(join(this.dir, id, file), { force: true });
         }
         const data = this.relays.row(id);
-        if (data && !data.removed && (row.owned || row.kept)) this.net.update(data, { serve: row.count > 0 });
+        if (data && (row.kept || row.owned && !data.removed)) this.net.update(data, { serve: row.count > 0 });
       }
     }
   }
@@ -235,7 +235,7 @@ export class RelayRecordings {
     mkdirSync(join(this.dir, id), { recursive: true, mode: 0o700 });
     try {
       if (existsSync(path)) rmSync(path);
-      writeFileSync(path, chunk, { mode: 0o600, flag: 'wx' });
+      writeFileSync(path, chunk, { mode: 0o600, flag: 'wx', flush: true });
       this.relays.service.store.transaction(() => {
         if (this.sql('INSERT OR IGNORE INTO rocket_relay_chunks VALUES(?,?,?,?)').run(id, index, hash, chunk.length).changes)
           this.sql('UPDATE rocket_relay_recordings SET stored=stored+? WHERE relay=?').run(chunk.length, id);

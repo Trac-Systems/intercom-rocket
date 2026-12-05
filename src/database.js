@@ -401,7 +401,7 @@ export const rocketMigrations = [{
   up(db) {
     db.exec(`
       CREATE TABLE rocket_relays (
-        id TEXT PRIMARY KEY, origin TEXT NOT NULL, audience TEXT NOT NULL, touched INTEGER NOT NULL, expires INTEGER NOT NULL,
+        id TEXT PRIMARY KEY, origin TEXT NOT NULL, audience TEXT NOT NULL, touched INTEGER NOT NULL, expires INTEGER NOT NULL, state_stale INTEGER,
         post_key TEXT, post_id TEXT, body TEXT NOT NULL, envelope TEXT, delivery_pending INTEGER NOT NULL DEFAULT 0,
         UNIQUE(post_key,post_id)
       ) WITHOUT ROWID;
