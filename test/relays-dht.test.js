@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -21,16 +22,26 @@ async function setup(t, dhtPort) {
   return fixture(t, { dhtPort, name: 'relay-dht' });
 }
 
-async function legacy(dir) {
+async function legacy(t, dir) {
   const tree = join(dir, 'legacy');
   const archive = join(dir, 'legacy.tar');
-  await mkdir(join(tree, 'node_modules', '@gator'), { recursive: true });
+  await mkdir(tree);
   await run('git', ['archive', '--output=' + archive, tag], { cwd: join(import.meta.dirname, '..') });
   await run('tar', ['-xf', archive, '-C', tree]);
-  for (const pkg of await readdir(join(tree, 'packages'))) {
-    await symlink(join(tree, 'packages', pkg), join(tree, 'node_modules', '@gator', pkg), 'dir');
-  }
-  return import(pathToFileURL(join(tree, 'src', 'rocket.js')));
+  const source = new URL('../packages/', import.meta.url).href;
+  const snapshot = pathToFileURL(tree + '/').href;
+  // Resolve the workspace packages from the tag and share the installed third-party dependencies.
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      const result = next(specifier, context);
+      if (specifier.startsWith('@gator/') && context.parentURL?.startsWith(snapshot) && result.url.startsWith(source)) {
+        return next(snapshot + 'packages/' + result.url.slice(source.length), context);
+      }
+      return result;
+    },
+  });
+  t.after(() => hook.deregister());
+  return import(snapshot + 'src/rocket.js');
 }
 
 const view = (node, id) => tool(node, 'relay_show', { id }).then(result => result.relay);
@@ -39,7 +50,7 @@ const quiet = { tick: 250, presence: 800, missed: 12000, publicHeartbeat: 3500, 
 
 test('v0.1.15 receives normal Relay posts, preserves profiles and ignores new traffic', { timeout: 100000 }, async t => {
   const env = await setup(t, 7600);
-  const old = await legacy(env.dir);
+  const old = await legacy(t, env.dir);
   const host = await env.node('current', { relayTiming: quiet, batchMs: 25 });
   const spectator = env.track(await old.startRocket({ dataDir: join(env.dir, 'old'), bootstrap: env.bootstrap, swarmPort: 7608,
     rootKey: env.rootKey, proofs: false, batchMs: 25, identityLock: { dir: join(env.dir, 'locks') },
