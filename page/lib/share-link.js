@@ -4,7 +4,8 @@
 //
 // A link is https://trac-systems.github.io/intercom-rocket/#/<route>; the route after "#/" is a Rocket page route, so
 // the link page can hand it to the visitor's own Rocket at http://127.0.0.1:7421/#/<route>. Only public items have
-// routes here: posts, profiles, communities and published lists. Messages, groups, bookmarks and drafts never do.
+// routes here: posts, profiles, communities, published lists, Relays and a moment in a Relay recording
+// (relay/<id>/replay?t=<seconds>). Messages, groups, bookmarks and drafts never do.
 
 export const SITE = 'https://trac-systems.github.io/intercom-rocket/';
 export const LOCAL = 'http://127.0.0.1:7421/';
@@ -20,7 +21,11 @@ export const KINDS = {
   community: 'A community on Rocket',
   list: 'A list on Rocket',
   relay: 'A Relay on Rocket',
+  replay: 'A moment in a Relay recording on Rocket',
 };
+
+// Seconds into a recording; a Relay lasts at most a day.
+const MAX_T = 86400;
 
 const seg = (s) => { try { return decodeURIComponent(s); } catch { return null; } };
 
@@ -28,7 +33,7 @@ const seg = (s) => { try { return decodeURIComponent(s); } catch { return null; 
  * Parse a fragment ("#/post/<key>/<id>"), a route ("post/<key>/<id>") or a full link. Strict: anything that is not
  * exactly one public item route returns null.
  * @param {unknown} input
- * @returns {null | {kind:'post', key:string, id:string} | {kind:'profile', key:string} | {kind:'community'|'relay', id:string} | {kind:'list', key:string, id:string}}
+ * @returns {null | {kind:'post', key:string, id:string} | {kind:'profile', key:string} | {kind:'community'|'relay', id:string} | {kind:'replay', id:string, t:number} | {kind:'list', key:string, id:string}}
  */
 export function parseRoute(input) {
   if (typeof input !== 'string' || input.length > 600) return null;
@@ -47,6 +52,11 @@ export function parseRoute(input) {
   if ((name === 'p' || name === 'u') && d.length === 2 && !query && KEY.test(a)) return { kind: 'profile', key: a };
   if (name === 'communities' && d.length === 2 && !query && KEY.test(a)) return { kind: 'community', id: a };
   if (name === 'relay' && d.length === 2 && !query && RELAY_ID.test(a)) return { kind: 'relay', id: a };
+  if (name === 'relay' && d.length === 3 && b === 'replay' && RELAY_ID.test(a)) {
+    const m = /^t=(0|[1-9][0-9]{0,4})$/.exec(query);
+    if (!query) return { kind: 'replay', id: a, t: 0 };
+    if (m && Number(m[1]) <= MAX_T) return { kind: 'replay', id: a, t: Number(m[1]) };
+  }
   if (name === 'lists' && d.length === 2 && ID.test(a)) {
     const m = /^by=([a-f0-9]{64})$/.exec(query);
     if (m) return { kind: 'list', key: m[1], id: a };
@@ -61,6 +71,7 @@ export function routeOf(item) {
     : item.kind === 'profile' ? 'p/' + item.key
     : item.kind === 'community' ? 'communities/' + item.id
     : item.kind === 'relay' ? 'relay/' + item.id
+    : item.kind === 'replay' ? 'relay/' + item.id + '/replay' + (Number.isInteger(item.t) && item.t > 0 ? '?t=' + item.t : '')
     : item.kind === 'list' ? 'lists/' + item.id + '?by=' + item.key
     : null;
   // Round trip through the parser: only routes it accepts leave this module.
@@ -116,11 +127,12 @@ export function postShareable(p) {
 
 /**
  * Title, text and link for sharing an item, plus `line`: the one-line copy text (`"<text…>" — @handle <link>`).
- * `item` is the API object; `kind` one of post / profile / community / list. Returns null for anything not public.
+ * `item` is the API object; `kind` one of post / profile / community / list / replay. Returns null for anything not public.
  * - post: Post (key, id, channel, handle, untrustedText; sensitive or deleted posts get the link only)
  * - profile: Profile (key, handle, untrustedName, untrustedBio)
  * - community: Community (id, untrustedName, untrustedDescription)
  * - list: List (id, key, published, untrustedName) plus `handle` of its owner when known
+ * - replay: a moment in a public Relay recording (id, t in seconds; untrustedText and handle of the comment)
  */
 export function shareInfo(kind, item, max = 140) {
   if (!item || typeof item !== 'object') return null;
@@ -144,11 +156,17 @@ export function shareInfo(kind, item, max = 140) {
     ref = { kind, key: item.key, id: item.id };
     const h = handleOf(item.handle);
     text = cut([snippet(item.untrustedName, 80), h && 'a list by ' + h].filter(Boolean).join(', '), max);
+  } else if (kind === 'replay') {
+    // A comment (or any moment) in a public Relay recording: the link opens the recording at second `t`.
+    const t = Math.floor(Number(item.t) || 0);
+    ref = { kind, id: item.id, t: t > 0 ? t : 0 };
+    text = snippet(item.untrustedText, max);
+    by = handleOf(item.handle);
   } else return null;
   const url = shareUrl(ref);
   if (!url) return null;
   const title = KINDS[kind];
-  const said = kind === 'post' ? (text ? '"' + text + '"' + (by ? ' — ' + by : '') : '') : text;
+  const said = kind === 'post' || kind === 'replay' ? (text ? '"' + text + '"' + (by ? ' — ' + by : '') : '') : text;
   return { kind, title, text: said, url, line: said ? said + ' ' + url : url };
 }
 

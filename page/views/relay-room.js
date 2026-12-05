@@ -7,7 +7,8 @@ import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listenin
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
-import { ShareButton } from './share.js';
+import { ShareButton, copyLink } from './share.js';
+import { shareInfo } from '../lib/share-link.js';
 
 const nameOf = (p) => sharedName(p, { atHandle: true });
 
@@ -366,8 +367,8 @@ function Comments({ r }) {
     <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
       ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
           ...${atLink(r, c)}
-          right=${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
-            onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}/>`)
+          right=${html`<${MomentLink} r=${r} c=${c}/>${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
+            onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}`}/>`)
         : html`<div class="rcom-empty"><b>No comments yet</b><span class="muted sm">Say something. ${priv ? 'Only members will see it.' : 'It posts as a public reply.'}</span></div>`}
     </div>
     <form class="rcom-f" onSubmit=${send}>
@@ -384,6 +385,15 @@ function atLink(r, c) {
   if (!r.record || !Number.isFinite(c.atMs) || !r.startedAt) return {};
   const time = clock(c.atMs);
   return r.recording?.available ? { time, href: replayHref(r.id, c.atMs) } : { time };
+}
+
+/** Copy a public link that opens the recording at this comment's second (public, recorded Relays only). */
+export function MomentLink({ r, c }) {
+  const info = r?.audience === 'public' && (r.record || r.recording) && Number.isFinite(c?.atMs) && c.atMs >= 0
+    ? shareInfo('replay', { id: r.id, t: Math.floor(c.atMs / 1000), untrustedText: c.text, handle: c.handle }) : null;
+  if (!info) return null;
+  return html`<button class="iconbtn xs c-link" aria-label=${'Copy link to ' + clock(c.atMs) + ' in the recording'} data-tip="Copy link to this moment"
+    onClick=${(e) => { e.stopPropagation(); copyLink(info); }}><${Icon} n="link"/></button>`;
 }
 
 export function CommentRow({ c, right, time, href }) {

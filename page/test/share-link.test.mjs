@@ -158,3 +158,16 @@ test('shareInfo: the whole text of profiles, communities and lists stays within 
     assert.ok(!/\n/.test(info.line));
   }
 });
+
+test('a moment in a Relay recording has a public link that round-trips', () => {
+  const id = 'r_ended_local_first_00000000000000';
+  assert.deepEqual(parseRoute('#/relay/' + id + '/replay?t=95'), { kind: 'replay', id, t: 95 });
+  assert.deepEqual(parseRoute('relay/' + id + '/replay'), { kind: 'replay', id, t: 0 });
+  assert.equal(routeOf({ kind: 'replay', id, t: 95 }), 'relay/' + id + '/replay?t=95');
+  assert.equal(shareUrl({ kind: 'replay', id, t: 0 }), 'https://trac-systems.github.io/intercom-rocket/#/relay/' + id + '/replay');
+  for (const bad of ['?t=-1', '?t=01', '?t=86401', '?t=1e3', '?t=5&x=1', '?x=5']) assert.equal(parseRoute('relay/' + id + '/replay' + bad), null, bad);
+  const info = shareInfo('replay', { id, t: 95.9, untrustedText: 'great point\nhere', handle: 'Noor' });
+  assert.equal(info.url, 'https://trac-systems.github.io/intercom-rocket/#/relay/' + id + '/replay?t=95');
+  assert.equal(info.text, '"great point here" — @noor');
+  assert.equal(info.title, 'A moment in a Relay recording on Rocket');
+});

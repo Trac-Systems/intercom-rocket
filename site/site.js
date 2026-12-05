@@ -8,6 +8,7 @@ const TITLES = {
   community: 'Open this community in your Rocket',
   list: 'Open this list in your Rocket',
   relay: 'Open this Relay in your Rocket',
+  replay: 'Play this moment in your Rocket',
 };
 
 function show() {

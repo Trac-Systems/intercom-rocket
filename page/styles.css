@@ -1,4 +1,6 @@
 /* Rocket. Trac look: dark first, light follows the system (or Settings → Display). Tokens shared with AgentHub. */
+/* `hidden` always wins over component display rules (a hidden replay canvas pushed the avatar out of its tile). */
+[hidden] { display: none !important; }
 
 @font-face { font-family: "Exo"; font-style: normal; font-weight: 100 900; font-display: swap;
   src: url("assets/fonts/exo-latin.woff2") format("woff2");
@@ -812,7 +814,7 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .vt canvas { display: block; width: 100%; height: 100%; }
 .vt.speaking { box-shadow: inset 0 0 0 3px var(--ring); }
 .vt.speaking canvas { opacity: .97; }
-.vt.off { display: grid; place-items: center; }
+.vt.off { display: grid; place-items: center; padding-bottom: 30px; box-sizing: border-box; }
 .vt.off .rtile { transform: scale(.9); }
 .vt-cap { position: absolute; left: 8px; bottom: 8px; right: 8px; display: flex; align-items: center; gap: 6px; color: #fff; font-size: 13px; pointer-events: none; }
 .vt-cap > * { pointer-events: auto; }
@@ -920,6 +922,7 @@ body:has(.dock) main { padding-bottom: 96px; }
 .rp-c { display: flex; align-items: flex-start; gap: 6px; opacity: .5; border-radius: 10px; transition: opacity .2s; }
 .rp-c.past { opacity: 1; }
 .rp-c.now { background: var(--accent-soft); }
+.rp-c.linked { box-shadow: inset 0 0 0 2px var(--accent); }
 .rp-c .crow2 { flex: 1; border: 0; }
 .rp-at { flex: none; border: 0; background: none; color: var(--accent); font-weight: 700; padding: 12px 6px; cursor: pointer; }
 .relay-set .meter { height: 8px; border-radius: 4px; background: var(--surface-2); margin: 2px 0 10px; overflow: hidden; }

@@ -304,6 +304,42 @@ test('replay: play, scrub, comments at their time, peers', async () => {
   await close();
 });
 
+test('replay: each speaker tile shows its avatar inside the tile until video draws', async () => {
+  const { pg, close } = await fresh();
+  await go(pg, 'relay/r_kept_design_hours_00000000000000/replay');
+  await pg.waitForSelector('.rp-vid .vt.off .av');
+  // The hidden video canvas took the whole tile and pushed the avatar below its bottom edge (owner screenshot 12-05).
+  const boxes = await pg.$$eval('.rp-vid .vt.off', (tiles) => tiles.map((t) => {
+    const a = t.querySelector('.av').getBoundingClientRect(), b = t.getBoundingClientRect();
+    return { inside: a.top >= b.top && a.bottom <= b.bottom && a.left >= b.left && a.right <= b.right, canvas: getComputedStyle(t.querySelector('canvas')).display };
+  }));
+  assert.ok(boxes.length > 0);
+  for (const b of boxes) { assert.equal(b.inside, true); assert.equal(b.canvas, 'none'); }
+  assert.deepEqual(pg.errors, []);
+  await close();
+});
+
+test('replay: a comment has a public link that opens the recording at its second and marks it', async () => {
+  const { pg, ids, close } = await fresh();
+  await pg.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await go(pg, 'relay/' + ids.ended + '/replay');
+  await pg.waitForSelector('.rp-c');
+  const at = await pg.locator('.rp-c').nth(1).locator('.rp-at').getAttribute('href');
+  const t = Number(/\?t=(\d+)$/.exec(at)[1]);
+  await pg.locator('.rp-c').nth(1).getByRole('button', { name: /^Copy link to / }).click();
+  await pg.waitForSelector('text=Link copied');
+  const url = await pg.evaluate(() => navigator.clipboard.readText());
+  assert.equal(url, 'https://trac-systems.github.io/intercom-rocket/#/relay/' + ids.ended + '/replay?t=' + t);
+  // The link page hands the route to the visitor's Rocket; that route opens the recording there and marks the comment.
+  await go(pg, url.split('#/')[1]);
+  await pg.waitForSelector('.rp-c.linked');
+  assert.equal(await pg.locator('.rp-c.linked').count(), 1);
+  assert.equal(await pg.locator('.rp-c.linked .rp-at').getAttribute('href'), '#/relay/' + ids.ended + '/replay?t=' + t);
+  await pg.waitForFunction((ms) => Number(document.querySelector('.rp-range')?.value) >= ms, t * 1000);
+  assert.deepEqual(pg.errors, []);
+  await close();
+});
+
 test('settings: storage cap, delete my copy, devices, echo and noise', async () => {
   const { pg, w, close } = await fresh();
   await go(pg, 'settings/relays');

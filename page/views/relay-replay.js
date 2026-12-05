@@ -4,7 +4,7 @@ import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loadi
 import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel, replayHref } from '../lib/relay-format.js';
 import { loadEngine, useRelaySupport } from './relay-store.js';
 import { RelayBadges, NO_RELAYS } from './relay.js';
-import { CommentRow } from './relay-room.js';
+import { CommentRow, MomentLink } from './relay-room.js';
 import { Head } from './feeds.js';
 import { at } from '../lib/format.js';
 
@@ -60,6 +60,8 @@ export function Replay({ id, query }) {
     return () => clearInterval(timer);
   }, [pl, r?.kind]);
   const [main, setMain] = useState(null);
+  const scrolled = useRef(false);
+  const scrollOnce = (el) => { if (el && !scrolled.current) { scrolled.current = true; el.scrollIntoView({ block: 'center' }); } };
   useEffect(() => {
     const k = st.talk.find((x) => cams.includes(x));
     if (k && k !== main) setMain(k);
@@ -73,6 +75,9 @@ export function Replay({ id, query }) {
   const toggle = () => { if (!pl) return; if (st.playing) { pl.pause(); setSt((o) => ({ ...o, playing: false })); } else { pl.play(); setSt((o) => ({ ...o, playing: true })); } };
   const seek = (v) => { pl?.seek(v); setSt((o) => ({ ...o, ms: v })); };
   const lastShown = comments.filter((c) => c.atMs <= st.ms).at(-1);
+  // A shared moment link (?t=<seconds>) marks the comment made at that second and scrolls to it once.
+  const linkedT = Number(query?.get?.('t'));
+  const linked = Number.isFinite(linkedT) && linkedT > 0 ? comments.find((c) => Math.floor(c.atMs / 1000) === linkedT) : null;
   return html`<${Head} title="Recording" back/>
     <section class="replay">
       <div class="rp-top"><span class="rc-kind"><${Icon} n=${r.kind === 'video' ? 'video' : 'relay'}/>Relay recording</span><${RelayBadges} relay=${r}/></div>
@@ -99,10 +104,10 @@ export function Replay({ id, query }) {
             <${Switch} on=${!!r.me?.keeping} label="Keep a copy (helps others replay)" onChange=${(on) => act(() => api.tool('relay_keep', { id: r.id, on }), on ? 'Keeping a copy' : 'Copy deleted').then(s.reload)}/></label>`}</div>
         <p class="muted sm rp-hint">Recordings play from peers who keep a copy; there is no download. Copies live in each node’s store.</p>
         <h3 class="sect">Comments</h3>
-        <div class="rp-comments">${comments.length ? comments.map((c) => html`<div key=${c.id} class=${'rp-c' + (c.atMs <= st.ms ? ' past' : '') + (c === lastShown ? ' now' : '')}>
+        <div class="rp-comments">${comments.length ? comments.map((c) => html`<div key=${c.id} ref=${c === linked ? scrollOnce : null} class=${'rp-c' + (c.atMs <= st.ms ? ' past' : '') + (c === lastShown ? ' now' : '') + (c === linked ? ' linked' : '')}>
             <a class="rp-at num" href=${replayHref(id, c.atMs)} onClick=${(e) => { e.preventDefault(); seek(c.atMs); if (pl && !st.playing) toggle(); }}
               aria-label=${'Play from ' + clock(c.atMs)}>${clock(c.atMs)}</a>
-            <${CommentRow} c=${c} time=" "/></div>`) : html`<p class="muted pad">No comments in this recording.</p>`}</div>`}
+            <${CommentRow} c=${c} time=" " right=${html`<${MomentLink} r=${r} c=${c}/>`}/></div>`) : html`<p class="muted pad">No comments in this recording.</p>`}</div>`}
     </section>`;
 }
 
