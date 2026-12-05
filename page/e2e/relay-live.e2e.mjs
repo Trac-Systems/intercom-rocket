@@ -357,8 +357,10 @@ test('Settings → Relays on a real node: the storage cap shows its value (binar
       assert.ok(d.options.every(Boolean), colorScheme + ' ' + d.q + ' has a name for every option: ' + JSON.stringify(d.options));
       assert.notEqual(d.color, d.bg, colorScheme + ' ' + d.q + ' text differs from its background');
     }
+    // Without permission the browser hides names and the page offers to ask (this test browser may grant at once).
     await context.grantPermissions(['microphone', 'camera']);
-    await pg.getByRole('button', { name: 'Show device names' }).click();
+    const ask = pg.getByRole('button', { name: 'Show device names' });
+    if (await ask.count()) await ask.click();
     await until(async () => (await shown()).every((d) => d.options.some((o) => /fake/i.test(o))), { timeout: 10000 });
     await pg.selectOption('#rs-mic', { index: 1 });
     await until(async () => (await tool(a, 'relay_settings', {})).mic !== '', { timeout: 5000 });
