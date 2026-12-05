@@ -12,13 +12,19 @@ const keyPattern = /^[a-f0-9]{64}$/u;
 const instancePattern = /^[a-f0-9]{32}$/u;
 const relayPattern = /^r_[a-zA-Z0-9_-]{32}$/u;
 const PRESENCE_MS = 8500;
-const STALE_MS = 30_000;
+const STALE_MS = 35_000;
 const FAILURE_MS = 5000;
+const CORRUPT_LINK_MS = 60_000;
+const MAX_CAMERAS = 8;
 const BATCH_MS = 90;
 const PRIVATE_OVERHEAD = 36;
 const MAX_MEMBERS = 1600;
 const speakerRoles = new Set(['host', 'cohost', 'speaker']);
 const isKey = key => typeof key === 'string' && keyPattern.test(key);
+const isSpeaker = (room, key) => {
+  const keys = room.speakers();
+  return keys instanceof Set ? keys.has(key) : keys.includes(key);
+};
 const encodeMap = slots => Buffer.from(JSON.stringify(slots));
 
 export function readStreamMap(payload) {
@@ -49,8 +55,9 @@ class MediaRoom extends EventEmitter {
   slots = [];
   seq = 0;
   mapSeq = 0;
-  roleVideo = LOW;
   localVideo = 0;
+  viewers = new Map();
+  cameras = new Map();
   batch = [];
   checkpoint = [];
   future = [];
@@ -71,7 +78,10 @@ class MediaRoom extends EventEmitter {
     this.onControl = (type, body, from) => this.receiveControl(type, body, from);
     this.onRoles = () => this.updateRoles();
     this.onEpoch = () => this.retryEpoch();
-    this.onEnded = () => { this.emit('event', { relay: room.id, type: 'ended' }); this.close(); };
+    this.onEnded = event => {
+      this.emit('event', { ...event, relay: room.id, type: 'ended' });
+      this.close();
+    };
     this.onRoomEvent = event => this.emit('event', event);
     this.onLeft = () => this.close();
     room.on('control', this.onControl);
@@ -96,17 +106,20 @@ class MediaRoom extends EventEmitter {
       peers: [...this.links.values()].filter(link => link.ready).length, relayed: this.relayed };
   }
 
-  hello(caps) {
-    this.localVideo = this.room.kind === 'video' && caps?.video ? HIGH : 0;
-    this.updateSubscription();
+  hello(caps, viewer) {
+    this.viewers.set(viewer, this.room.kind === 'video' && caps?.video === true);
+    this.updateViewers();
     this.emitStatus();
   }
 
-  setLocalViewer(on) {
-    if (!on) {
-      this.localVideo = 0;
-      this.updateSubscription();
-    }
+  detachViewer(viewer) {
+    this.viewers.delete(viewer);
+    this.updateViewers();
+  }
+
+  updateViewers() {
+    this.localVideo = [...this.viewers.values()].some(Boolean) ? HIGH : 0;
+    this.updateSubscription();
   }
 
   emitStatus() {
@@ -117,13 +130,14 @@ class MediaRoom extends EventEmitter {
     this.emit('status', status);
   }
 
-  announce(extra = {}) {
+  announce(extra = {}, to) {
     const { room, media } = this;
     const value = { swarmKey: media.swarmKey, fanout: this.fanout, relayed: this.relayed,
-      upKbps: this.upKbps ?? 0, natOpen: !this.relayed, instance: this.prefix.toString('hex') };
+      upKbps: this.observedKbps ?? 0, uploadLimited: this.uploadLimited === true, natOpen: !this.relayed,
+      instance: this.prefix.toString('hex'), caps: { protocol: 1, audio: true, video: room.kind === 'video' } };
     this.members.set(room.me, { ...value, at: Date.now() });
-    this.announceAt = Date.now() + PRESENCE_MS + Math.random() * 1800;
-    control(this, 'media_hello', { media: value, ...extra });
+    if (!to) this.announceAt = Date.now() + PRESENCE_MS + Math.random() * 8000;
+    control(this, 'media_hello', { media: value, ...extra }, to);
   }
 
   rootChanged() {
@@ -140,33 +154,41 @@ class MediaRoom extends EventEmitter {
     return true;
   }
 
-  updateRoles() {
-    if (this.rootChanged()) this.announce({ want: true });
+  updateRoles(rootChanged = this.rootChanged()) {
+    if (rootChanged) this.announce({ want: true });
     if (this.root) this.scheduleTree();
     this.sync();
     this.emit('event', { relay: this.room.id, type: 'roles' });
   }
 
   receiveControl(type, body, from) {
-    if (this.closed || !body || !isKey(from) || from === this.room.me || !this.room.role(from) ||
-        this.room.role(from) === 'none') return;
+    if (this.closed || !body || !isKey(from) || from === this.room.me) return;
+    const role = this.room.role(from);
+    if (!role || role === 'none') return;
     if (type === 'media_hello') {
       const { media, failed, want } = body;
+      const own = this.edges.get(this.room.me);
+      if (!this.root && this.room.role(this.room.me) !== 'cohost' && !speakerRoles.has(role) &&
+          from !== own?.parent && from !== own?.standby && !this.edges.has(from)) return;
       if (!media || !isKey(media.swarmKey) || media.swarmKey === this.media.swarmKey || typeof media.instance !== 'string' || !instancePattern.test(media.instance) ||
           !this.members.has(from) && this.members.size >= MAX_MEMBERS) return;
       const before = this.members.get(from);
       const next = { swarmKey: media.swarmKey, upKbps: Number.isFinite(media.upKbps) && media.upKbps > 0
         ? Math.min(media.upKbps, 1_000_000) : 0, fanout: Number.isInteger(media.fanout) ? media.fanout : undefined,
-      instance: media.instance, relayed: media.relayed === true, weak: media.weak === true, at: Date.now() };
-      if (before && before.instance !== next.instance) {
+      instance: media.instance, uploadLimited: media.uploadLimited !== false, relayed: media.relayed === true, weak: media.weak === true, at: Date.now() };
+      if (before?.instance && before.instance !== next.instance) {
         this.resetTrack(from);
         this.progress.delete(from);
         for (const link of this.links.values()) link.proofs.delete(this.slots.indexOf(from));
       }
       this.members.set(from, next);
+      if (before?.instance !== next.instance && want === true && speakerRoles.has(this.room.role(this.room.me))) this.announce({}, from);
       if (this.root) {
         const edge = this.edges.get(from);
-        if (isKey(failed) && edge?.parent === failed) this.failures.set(from, { key: failed, until: Date.now() + FAILURE_MS });
+        if (isKey(failed) && (edge?.parent === failed || edge?.standby === failed)) {
+          const ttl = body.integrity === true ? CORRUPT_LINK_MS : FAILURE_MS;
+          this.failures.set(from, { key: failed, until: Date.now() + ttl });
+        }
         if (want === true && edge && (!before || Date.now() - (before.resend ?? 0) > 500)) {
           next.resend = Date.now();
           this.sendEdge(from, edge, from);
@@ -174,15 +196,19 @@ class MediaRoom extends EventEmitter {
         }
         next.resend ??= before?.resend;
         if (!before || next.swarmKey !== before.swarmKey || next.relayed !== before.relayed ||
-            next.fanout !== before.fanout || next.upKbps !== before.upKbps || next.weak !== before.weak || failed) this.scheduleTree();
+            next.fanout !== before.fanout ||
+            (next.uploadLimited || before.uploadLimited) && next.upKbps !== before.upKbps ||
+            next.uploadLimited !== before.uploadLimited || next.weak !== before.weak || failed) this.scheduleTree();
       }
       this.sync();
     } else if (type === 'media_assign' && from === this.rootKey) {
-      this.receiveAssignment(body);
+      if (Array.isArray(body.edges) && body.edges.length <= 10) {
+        for (const edge of body.edges) if (edge) this.receiveAssignment({ ...edge, revision: body.revision });
+      } else this.receiveAssignment(body);
     } else if (type === 'media_keyreq' && speakerRoles.has(this.room.role(this.room.me))) {
       if (body.key && body.key !== this.room.me) return;
       this.requestLocalKey();
-    } else if (type === 'media_sig' && !this.private && this.room.speakers().includes(from)) {
+    } else if (type === 'media_sig' && !this.private && isSpeaker(this.room, from)) {
       this.verifyCheckpoint(from, body);
     }
   }
@@ -218,21 +244,32 @@ class MediaRoom extends EventEmitter {
       else if (slots.length < MAX_STREAMS) slots.push(key);
     }
     if (this.setSlots(slots) || !this.slotsReceived) this.sendSlots();
-    const activeSpeakers = Math.max(1, this.room.speakers().length);
+    const activeSpeakers = Math.max(1, [...this.room.speakers()].length);
     const streamKbps = this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32;
     const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, kind: this.room.kind, streamKbps });
     const old = this.edges;
     this.edges = edges;
+    const changes = [];
     for (const [key, edge] of edges) {
       const before = old.get(key);
-      if (before?.parent !== edge.parent || before?.standby !== edge.standby) this.sendEdge(key, edge);
+      if (before?.parent !== edge.parent || before?.standby !== edge.standby) changes.push(this.edgeMessage(key, edge));
     }
-    for (const key of old.keys()) if (!edges.has(key)) this.sendEdge(key, { parent: null, standby: null });
+    for (const key of old.keys()) {
+      if (!edges.has(key)) changes.push(this.edgeMessage(key, { parent: null, standby: null }));
+    }
+    for (let i = 0; i < changes.length; i += 10) {
+      control(this, 'media_assign', { edges: changes.slice(i, i + 10), revision: ++this.revision });
+    }
     this.sync();
   }
 
+  edgeMessage(key, edge) {
+    const peers = [key, edge.parent, edge.standby].filter(Boolean).map(peer => [peer, this.members.get(peer)?.swarmKey]);
+    return { key, ...edge, peers };
+  }
+
   sendEdge(key, edge, to) {
-    control(this, 'media_assign', { key, ...edge, revision: ++this.revision }, to);
+    control(this, 'media_assign', { ...this.edgeMessage(key, edge), revision: ++this.revision }, to);
   }
 
   sendSlots(to) {
@@ -246,6 +283,7 @@ class MediaRoom extends EventEmitter {
     for (let slot = 0; slot < MAX_STREAMS; slot++) {
       if (slots[slot] === this.slots[slot]) continue;
       for (const layer of [AUDIO, LOW, HIGH]) this.seen.delete(slot * 4 + layer);
+      this.cameras.delete(slot);
       for (const link of this.links.values()) link.proofs.delete(slot);
     }
     this.slots = slots;
@@ -254,7 +292,7 @@ class MediaRoom extends EventEmitter {
   }
 
   streamEvent() {
-    return { relay: this.room.id, type: 'state', media: { streams: this.slots } };
+    return { relay: this.room.id, type: 'state', media: { streams: this.slots, localStream: this.slot } };
   }
 
   receiveAssignment(body) {
@@ -275,6 +313,15 @@ class MediaRoom extends EventEmitter {
     if (before && before.revision >= revision) return;
     const me = this.room.me;
     if (key !== me && parent !== me && standby !== me && !before) return;
+    if (Array.isArray(body.peers) && body.peers.length <= 3) {
+      for (const pair of body.peers) {
+        if (!Array.isArray(pair)) continue;
+        const [peer, swarmKey] = pair;
+        if (isKey(peer) && isKey(swarmKey) && [key, parent, standby].includes(peer) && !this.members.has(peer)) {
+          this.members.set(peer, { swarmKey, at: Date.now() });
+        }
+      }
+    }
     if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby, revision });
     else this.edges.delete(key);
     if (key === me && before?.parent !== parent) this.failedParent = null;
@@ -383,17 +430,16 @@ class MediaRoom extends EventEmitter {
     this.emitStatus();
   }
 
-  loseParent(peer) {
+  loseParent(peer, integrity = false) {
     this.failedParent = peer;
     this.selectParent();
-    this.announce({ failed: peer, want: true });
+    this.announce({ failed: peer, integrity, want: true });
   }
 
   updateSubscription() {
     const link = this.links.get(this.parent);
     if (!link?.ready) return;
     let layer = this.localVideo;
-    if (this.room.recordSink && this.root) layer |= HIGH;
     for (const [key, child] of this.links) if (child.active && key !== this.parent) layer |= child.queue.layer;
     if (layer === this.subscription) return;
     this.subscription = layer;
@@ -409,9 +455,10 @@ class MediaRoom extends EventEmitter {
     // A direct speaker can upload whether or not its browser is receiving.
     if (type === 'subscribe') {
       if (!downstream) return;
+      const activated = !link.active && wire[0] === 1;
       link.active = wire[0] === 1;
       link.queue.setLayer(wire[1]);
-      if (link.active) this.requestKey();
+      if (activated) link.queue.resetVideo();
       this.updateSubscription();
       return;
     }
@@ -420,7 +467,7 @@ class MediaRoom extends EventEmitter {
       if (this.private) return;
       const key = this.slots[wire[0]];
       const instance = this.members.get(key)?.instance;
-      if (!key || !instance || directs && key !== peer || !this.room.speakers().includes(key)) return;
+      if (!key || !instance || directs && key !== peer || !isSpeaker(this.room, key)) return;
       const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
       if (!batch) return this.badLink(peer, link);
       link.proofs.set(batch.stream, batch);
@@ -433,7 +480,7 @@ class MediaRoom extends EventEmitter {
     const frame = decodeFrame(wire);
     if (!frame || frame.stream === STREAM_MAP || frame.layer !== AUDIO && this.room.kind !== 'video') return;
     const source = this.slots[frame.stream];
-    if (!source || source === this.room.me || !this.room.speakers().includes(source) || directs && source !== peer) return;
+    if (!source || !isSpeaker(this.room, source) || directs && source !== peer) return;
     const track = frame.stream * 4 + frame.layer;
     if (frame.seq <= (this.seen.get(track) ?? -1)) return;
     const batch = link.proofs.get(frame.stream);
@@ -466,14 +513,14 @@ class MediaRoom extends EventEmitter {
   }
 
   badLink(peer, link) {
-    if (this.parent === peer) this.loseParent(peer);
+    if (this.parent === peer) this.loseParent(peer, true);
     link.close();
   }
 
   publish(wire) {
     const frame = decodeFrame(wire);
-    if (!frame || frame.stream === STREAM_MAP || this.slot === -1 ||
-        !this.room.speakers().includes(this.room.me) ||
+    if (!frame || frame.stream !== this.slot || this.slot === -1 ||
+        !isSpeaker(this.room, this.room.me) ||
         frame.layer !== AUDIO && this.room.kind !== 'video' || this.seq > 0xffffffff ||
         this.private && wire.length + PRIVATE_OVERHEAD > MAX_FRAME_BYTES) return false;
     const now = Date.now();
@@ -483,7 +530,8 @@ class MediaRoom extends EventEmitter {
       this.acceptedBytes = 0;
     }
     if (++this.accepted > 160 || (this.acceptedBytes += wire.length) > 600 * 1024) return false;
-    frame.stream = this.slot;
+    // The browser is on this node. Keep a malformed timestamp from shifting the recording timeline.
+    if (Math.abs(((now >>> 0) - frame.tsMs) | 0) > 2500) frame.tsMs = now >>> 0;
     frame.seq = this.seq++;
     const plain = encodeFrame(frame);
     if (this.private) {
@@ -511,7 +559,7 @@ class MediaRoom extends EventEmitter {
   }
 
   sendPublished(entry, plain) {
-    if (!this.room.speakers().includes(this.room.me) || this.slots[entry.frame.stream] !== this.room.me) return;
+    if (!isSpeaker(this.room, this.room.me) || this.slots[entry.frame.stream] !== this.room.me) return;
     if (this.root) this.distribute(entry, plain);
     else this.enqueue(this.links.get(this.parent), entry);
   }
@@ -526,12 +574,25 @@ class MediaRoom extends EventEmitter {
   }
 
   distribute(entry, plain, peer) {
-    if (peer) this.emit('frame', plain);
-    for (const [key, link] of this.links) {
-      if (link.active && key !== peer && key !== this.parent) this.enqueue(link, entry);
+    if (this.root && entry.frame.layer !== AUDIO && !this.acceptCamera(entry.frame.stream)) return;
+    if (peer && this.slots[entry.frame.stream] !== this.room.me) this.emit('frame', plain);
+    if (this.root || !this.relayed) {
+      for (const [key, link] of this.links) {
+        if (link.active && key !== this.parent && (this.root || key !== peer)) this.enqueue(link, entry);
+      }
     }
     if (!this.root || !this.room.recordSink || entry.frame.layer === LOW) return;
     this.record(entry);
+  }
+
+  acceptCamera(stream) {
+    const now = Date.now();
+    if (!this.cameras.has(stream)) {
+      for (const [slot, at] of this.cameras) if (now - at > 2400) this.cameras.delete(slot);
+      if (this.cameras.size >= MAX_CAMERAS) return false;
+    }
+    this.cameras.set(stream, now);
+    return true;
   }
 
   record(entry) {
@@ -610,8 +671,11 @@ class MediaRoom extends EventEmitter {
       } else if (link.queue.items.length) link.recoveryAt = null;
     }
     if (now - this.probeAt >= 6000) this.probe(now);
-    if (this.rootChanged()) this.updateRoles();
-    this.sync();
+    if (this.rootChanged()) this.updateRoles(true);
+    if (now >= (this.syncAt ?? 0)) {
+      this.syncAt = now + 250;
+      this.sync();
+    }
   }
 
   probe(now) {
@@ -624,12 +688,18 @@ class MediaRoom extends EventEmitter {
       return sum + bytes;
     }, 0);
     // Delivered traffic is a lower bound while all active children drain.
-    this.observedKbps = Math.round(bytes * 8 / elapsed);
+    const actualKbps = Math.round(bytes * 8 / elapsed);
+    this.observedKbps = this.observedKbps === undefined ? actualKbps : Math.round((this.observedKbps + actualKbps) / 2);
+    const congested = children.some(([, link]) => link.queue.lagged);
     let fanout = this.fanout;
-    if (children.some(([, link]) => link.queue.lagged)) fanout = Math.max(0, fanout - 1);
-    else if (children.length >= fanout && this.observedKbps > 16) fanout = Math.min(fanout + 1, maxFanout(this.room.kind));
-    if (fanout !== this.fanout) {
+    if (congested) fanout = Math.max(this.root ? 1 : 0, fanout - 1);
+    else if (fanout === 0 || children.length >= fanout && actualKbps > 16) {
+      fanout = Math.min(fanout + 1, maxFanout(this.room.kind));
+    }
+    const uploadLimited = !this.root && congested && actualKbps > 0;
+    if (fanout !== this.fanout || uploadLimited !== this.uploadLimited) {
       this.fanout = fanout;
+      this.uploadLimited = uploadLimited;
       this.announce();
       if (this.root) this.scheduleTree();
     }

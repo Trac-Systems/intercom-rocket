@@ -1,0 +1,259 @@
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Duplex } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import Protomux from 'protomux';
+import sodium from 'sodium-native';
+import { keyFromSeed, SwarmTransport } from '@gator/net';
+import { RelayMedia } from '../../src/relay-media.js';
+import { createTestnet } from '../loopback.js';
+
+export const testWallet = () => keyFromSeed(randomBytes(32).toString('hex'));
+const scratch = new URL('../../.tmp/', import.meta.url);
+
+export async function scratchDir(t) {
+  await mkdir(scratch, { recursive: true, mode: 0o700 });
+  const dir = await mkdtemp(new URL('relay-', scratch).pathname);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+export async function waitFor(fn, timeout = 10_000) {
+  const end = Date.now() + timeout;
+  do {
+    const value = await fn();
+    if (value) return value;
+    await delay(15);
+  } while (Date.now() < end);
+  throw new Error('Timed out waiting for Relay test condition');
+}
+
+class FakeRelayRoom extends EventEmitter {
+  constructor(bus, transport) {
+    super();
+    this.bus = bus;
+    this.transport = transport;
+    this.me = transport.publicKey;
+    this.id = bus.id;
+    this.kind = bus.kind;
+    this.audience = bus.audience;
+  }
+
+  get epoch() { return this.bus.epochs.get(this.me); }
+  get hostKey() { return this.bus.host; }
+  get isHost() { return this.me === this.hostKey; }
+  get recordSink() { return this.isHost ? this.bus.recordSink : undefined; }
+  rootKey() { return this.bus.root; }
+  role(key) { return this.bus.roles.get(key) ?? 'none'; }
+  speakers() { return [...this.bus.roles].filter(([key, role]) => role !== 'listener' && !this.bus.muted.has(key)).map(([key]) => key); }
+  mediaKey(epoch = this.epoch) { return this.role(this.me) !== 'none' && epoch <= this.epoch ? this.bus.keys.get(epoch) : undefined; }
+  sendControl(type, body, { to } = {}) {
+    const message = Buffer.from(JSON.stringify({ type, body, to, relay: this.id }));
+    const signature = this.transport.sign(message);
+    const from = Buffer.from(this.me, 'hex');
+    queueMicrotask(() => {
+      if (!sodium.crypto_sign_verify_detached(signature, message, from)) return;
+      const control = JSON.parse(message);
+      for (const [key, room] of this.bus.rooms) {
+        if (key !== this.me && (!to || to === key)) room.emit('control', control.type, control.body, this.me);
+      }
+    });
+  }
+
+  async *recordSource(id) {
+    if (id === this.id) yield* this.bus.recorded;
+  }
+}
+
+export class FakeRelayBus {
+  rooms = new Map();
+  roles = new Map();
+  epochs = new Map();
+  keys = new Map([[0, randomBytes(32)]]);
+  muted = new Set();
+  recorded = [];
+
+  constructor({ kind = 'voice', audience = 'public', record = false } = {}) {
+    this.id = 'r_' + randomBytes(24).toString('base64url');
+    this.kind = kind;
+    this.audience = audience;
+    if (record) this.recordSink = { write: frame => this.recorded.push(frame) };
+  }
+
+  add(transport, role) {
+    const room = new FakeRelayRoom(this, transport);
+    this.rooms.set(room.me, room);
+    this.roles.set(room.me, role);
+    this.epochs.set(room.me, Math.max(...this.keys.keys()));
+    if (role === 'host') this.root = this.host = room.me;
+    return room;
+  }
+
+  setRole(key, role) {
+    if (role === 'none') this.roles.delete(key);
+    else this.roles.set(key, role);
+    for (const room of this.rooms.values()) room.emit('roles');
+  }
+
+  rekey({ delayKeys = [] } = {}) {
+    const epoch = Math.max(...this.keys.keys()) + 1;
+    this.keys.set(epoch, randomBytes(32));
+    for (const key of this.roles.keys()) if (!delayKeys.includes(key)) this.updateEpoch(key, epoch);
+    return epoch;
+  }
+
+  updateEpoch(key, epoch) {
+    this.epochs.set(key, epoch);
+    this.rooms.get(key).emit('epoch', epoch);
+  }
+
+  takeOver(key) {
+    this.root = key;
+    for (const room of this.rooms.values()) room.emit('roles');
+  }
+}
+
+export async function relayTestnet(t, base) {
+  const dir = await scratchDir(t);
+  const net = await createTestnet(3, { portFor: index => base + index });
+  const nodes = [];
+  t.after(async () => {
+    for (const { media, transport } of nodes.reverse()) {
+      media.close();
+      await transport.close();
+    }
+    await net.destroy();
+  });
+  return {
+    dir,
+    add(bus, role) {
+      const index = nodes.length;
+      const transport = new SwarmTransport({ dataDir: join(dir, 'node-' + index), wallet: testWallet(),
+        bootstrap: net.bootstrap, port: base + 3 + index });
+      const room = bus.add(transport, role);
+      const media = new RelayMedia({ transport, log: error => t.diagnostic(error.message) });
+      const node = { transport, room, media };
+      nodes.push(node);
+      return node;
+    },
+    async start() {
+      await Promise.all(nodes.map(node => node.transport.swarm.listen()));
+      for (const node of nodes) node.plane = node.media.enter(node.room);
+    },
+  };
+}
+
+export function relayMemory(t, { isRelayed = () => false } = {}) {
+  const peers = new Map();
+  const blocked = new Set();
+  const pairKey = (left, right) => [left, right].sort().join('/');
+  function connect(left, right) {
+    if (!right || blocked.has(pairKey(left.swarmKey, right.swarmKey)) || left.sockets.has(right.swarmKey)) return;
+    const sockets = [left, right].map((owner, i) => new Duplex({
+      objectMode: true,
+      read() {},
+      write(frame, encoding, done) {
+        queueMicrotask(() => {
+          if (!sockets[1 - i].destroyed) sockets[1 - i].push(Buffer.from(frame));
+          done();
+        });
+      },
+      destroy(error, done) {
+        sockets[1 - i].destroy();
+        done(error);
+      },
+    }));
+    for (const [i, owner] of [left, right].entries()) {
+      const remote = [right, left][i].swarmKey;
+      const socket = sockets[i];
+      socket.remotePublicKey = Buffer.from(remote, 'hex');
+      socket.userData = Protomux.from(socket);
+      owner.sockets.set(remote, socket);
+      owner.connections.add(socket);
+      socket.once('close', () => {
+        owner.connections.delete(socket);
+        if (owner.sockets.get(remote) === socket) owner.sockets.delete(remote);
+      });
+    }
+    left.emit('connection', sockets[0]);
+    right.emit('connection', sockets[1]);
+  }
+  t.after(() => {
+    for (const swarm of peers.values()) {
+      swarm.media.close();
+      for (const socket of swarm.connections) socket.destroy();
+    }
+  });
+  return {
+    add(bus, role) {
+      const wallet = testWallet();
+      const swarmKey = randomBytes(32).toString('hex');
+      const swarm = Object.assign(new EventEmitter(), { swarmKey, connections: new Set(), sockets: new Map(), leased: new Set() });
+      swarm.joinPeer = key => {
+        const to = key.toString('hex');
+        swarm.leased.add(to);
+        queueMicrotask(() => connect(swarm, peers.get(to)));
+      };
+      swarm.leavePeer = key => swarm.leased.delete(key.toString('hex'));
+      peers.set(swarmKey, swarm);
+      const transport = { publicKey: wallet.publicKey.toString('hex'), swarmPublicKey: swarmKey, swarm,
+        sign: bytes => wallet.sign(bytes), isRelayed: stream => isRelayed(swarmKey, stream.remotePublicKey.toString('hex')) };
+      const room = bus.add(transport, role);
+      const media = new RelayMedia({ transport, log: error => t.diagnostic(error.message) });
+      swarm.media = media;
+      return { transport, room, media };
+    },
+    break(left, right) {
+      const a = left.transport.swarm;
+      const b = right.transport.swarm;
+      blocked.add(pairKey(a.swarmKey, b.swarmKey));
+      a.sockets.get(b.swarmKey)?.destroy();
+    },
+  };
+}
+
+export async function relayHttpFixture(t, node, port) {
+  const { readFile } = await import('node:fs/promises');
+  const { serve } = await import('../../src/server.js');
+  const dataDir = await scratchDir(t);
+  const tokens = new Set();
+  const service = Object.assign(new EventEmitter(), {
+    relayMedia: node.media,
+    relays: {
+      takeJoinToken(token) {
+        return tokens.delete(token) ? node.room : null;
+      },
+      recordRoom(id) {
+        return id === node.room.id && node.room.bus.recordSink ? node.room : null;
+      },
+    },
+    log: error => t.diagnostic(error.message),
+  });
+  const server = await serve(service, { port, dataDir });
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + port;
+  return {
+    base,
+    token() {
+      const token = randomBytes(32).toString('base64url');
+      tokens.add(token);
+      return token;
+    },
+    async ticket() {
+      const owner = (await readFile(join(dataDir, 'owner-token'), 'utf8')).trim();
+      const response = await fetch(base + '/api/v1/ticket', {
+        method: 'POST', headers: { authorization: 'Bearer ' + owner, 'content-type': 'application/json' }, body: '{}',
+      });
+      const { data } = await response.json();
+      return new URLSearchParams(new URL(data.url).hash.slice(1)).get('ticket');
+    },
+    async session() {
+      const response = await fetch(base + '/api/v1/session', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: await this.ticket() }),
+      });
+      return response.headers.get('set-cookie').split(';')[0];
+    },
+  };
+}

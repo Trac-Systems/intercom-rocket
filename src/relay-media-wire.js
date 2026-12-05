@@ -100,7 +100,9 @@ export function openFrame(wire, frame, keyFor) {
   const ciphertext = frame.payload.subarray(4 + PREFIX_BYTES);
   const payload = Buffer.alloc(ciphertext.length - TAG_BYTES);
   const aad = wire.subarray(0, HEADER_BYTES + 4);
-  if (!sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(payload, null, ciphertext, aad, nonce(frame, epoch, prefix), key)) {
+  try {
+    sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(payload, null, ciphertext, aad, nonce(frame, epoch, prefix), key);
+  } catch {
     return null;
   }
   return Buffer.concat([wire.subarray(0, HEADER_BYTES), payload]);

@@ -3,7 +3,7 @@ export const maxFanout = kind => kind === 'video' ? 4 : 8;
 
 export function mediaCapacity(kind, member, streamKbps = kind === 'video' ? 1600 : 128) {
   if (!member || member.relayed || member.weak) return 0;
-  const measured = member.upKbps > 0 ? Math.floor(member.upKbps * 0.6 / streamKbps) : Infinity;
+  const measured = member.uploadLimited !== false && member.upKbps > 0 ? Math.floor(member.upKbps * 0.6 / streamKbps) : Infinity;
   const current = Number.isInteger(member.fanout) ? member.fanout : startFanout(kind);
   return Math.max(0, Math.min(current, measured, maxFanout(kind)));
 }
@@ -16,8 +16,11 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
   const depth = new Map([[root, 0]]);
   const assigned = new Map();
   const used = new Map();
-  const eligible = (child, parent) => depth.has(parent) && parent !== failed.get(child) &&
-    (used.get(parent) ?? 0) < capacity(parent);
+  const eligible = (child, parent, leaveSpare = false) => {
+    const slots = capacity(parent);
+    const reserve = leaveSpare && slots > 1 ? 1 : 0;
+    return depth.has(parent) && parent !== failed.get(child) && (used.get(parent) ?? 0) < slots - reserve;
+  };
   const put = (child, parent) => {
     depth.set(child, depth.get(parent) + 1);
     used.set(parent, (used.get(parent) ?? 0) + 1);
@@ -45,12 +48,16 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
     preserve();
   }
   for (const child of pending) {
-    let parent;
-    for (const candidate of depth.keys()) {
-      if (!eligible(child, candidate)) continue;
-      if (!parent || depth.get(candidate) < depth.get(parent) ||
-          depth.get(candidate) === depth.get(parent) && order(candidate, parent) < 0) parent = candidate;
-    }
+    const candidateFor = leaveSpare => {
+      let parent;
+      for (const candidate of depth.keys()) {
+        if (!eligible(child, candidate, leaveSpare)) continue;
+        if (!parent || depth.get(candidate) < depth.get(parent) ||
+            depth.get(candidate) === depth.get(parent) && order(candidate, parent) < 0) parent = candidate;
+      }
+      return parent;
+    };
+    const parent = candidateFor(true) ?? candidateFor(false);
     if (!parent) continue;
     put(child, parent);
     pending.delete(child);
@@ -62,17 +69,15 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
     if (!edge) continue;
     const available = candidate => candidate !== child && candidate !== edge.parent && candidate !== failed.get(child) &&
       capacity(candidate) > 0 && (depth.get(candidate) < depth.get(child) ||
-        // A direct child may use an earlier sibling, but never its descendant.
-        depth.get(child) === 1 && depth.get(candidate) === 1 && candidate < child);
+        // Stable key order prevents cycles between standby paths at the same depth.
+        depth.get(child) === depth.get(candidate) && candidate < child);
+    const spare = candidate => capacity(candidate) - (used.get(candidate) ?? 0) -
+      (standbyUse.get(candidate)?.get(edge.parent) ?? 0) > 0;
     const old = previous.get(child)?.standby;
-    let standby = available(old) ? old : null;
+    let standby = available(old) && spare(old) ? old : null;
     if (!standby) {
       for (const candidate of depth.keys()) {
-        if (!available(candidate)) continue;
-        // Switching away from a single failed parent must fit at the backup.
-        const count = standbyUse.get(candidate)?.get(edge.parent) ?? 0;
-        const free = capacity(candidate) - (used.get(candidate) ?? 0) - count;
-        if (free <= 0) continue;
+        if (!available(candidate) || !spare(candidate)) continue;
         if (!standby || depth.get(candidate) < depth.get(standby) ||
             depth.get(candidate) === depth.get(standby) && order(candidate, standby) < 0) standby = candidate;
       }

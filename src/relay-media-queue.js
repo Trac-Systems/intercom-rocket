@@ -27,10 +27,13 @@ export class RelaySendQueue {
       if (entry.frame.layer !== AUDIO && !(entry.frame.layer & layer)) this.#forget(entry);
     }
     this.items = this.items.filter(entry => entry.queued);
-    // A previous GOP from this layer may no longer be decodable.
+    this.resetVideo();
+  }
+
+  resetVideo() {
     this.waiting.clear();
     this.waitForKey = true;
-    if (layer) this.keyframe();
+    if (this.layer) this.keyframe();
   }
 
   push(entry, now) {
@@ -68,14 +71,18 @@ export class RelaySendQueue {
 
   trim(now) {
     // Drop old audio and abandon the GOP when a video frame misses its deadline.
+    const oldest = this.items[0];
+    if (!oldest || now - oldest.at < 300) return;
     if (this.items.some(entry => entry.frame.layer !== AUDIO && now - entry.at >= 300)) this.congested();
+    let dropped = false;
     for (const entry of this.items) {
       if (now - entry.at >= (entry.frame.layer === AUDIO ? AUDIO_QUEUE_MS : 300)) {
         if (entry.frame.layer !== AUDIO) this.waiting.delete(entry.frame.stream * 4 + entry.frame.layer);
         this.#forget(entry);
+        dropped = true;
       }
     }
-    this.items = this.items.filter(entry => entry.queued);
+    if (dropped) this.items = this.items.filter(entry => entry.queued);
   }
 
   shift() {

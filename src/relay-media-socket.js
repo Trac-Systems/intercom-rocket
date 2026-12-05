@@ -48,13 +48,13 @@ function liveSocket(ws, plane) {
     plane.off('status', status);
     plane.off('keyreq', keyreq);
     plane.off('close', ended);
-    plane.setLocalViewer(false);
+    plane.detachViewer(ws);
   });
   let greeted = false;
   ws.on('message', (wire, binary) => {
     if (binary) {
       if (!greeted || !plane.publish(wire)) {
-        if (!plane.room.speakers().includes(plane.room.me)) ws.close(1008, 'Speaker role required');
+        if (!['host', 'cohost', 'speaker'].includes(plane.room.role(plane.room.me))) ws.close(1008, 'Speaker role required');
       }
       return;
     }
@@ -64,7 +64,7 @@ function liveSocket(ws, plane) {
     if (body?.type !== 'hello' || body.relay !== plane.room.id || typeof body.caps?.audio !== 'boolean' ||
         typeof body.caps?.video !== 'boolean' || !Array.isArray(body.caps?.codecs)) return ws.close(1008, 'Invalid media hello');
     greeted = true;
-    plane.hello(body.caps);
+    plane.hello(body.caps, ws);
   });
   event(plane.streamEvent());
   status(plane.status());
