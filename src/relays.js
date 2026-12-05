@@ -1513,6 +1513,27 @@ export class Relays {
   recordSource(id) { return this.recordings.source(this.#recordData(id)); }
   recordEvents(id) { return this.recordings.events(this.#recordData(id)); }
   recordItems(id) { return this.recordings.items(this.#recordData(id)); }
+  /**
+   * Replay entry point for the page's recording socket (the owner's session is checked by the HTTP bridge).
+   * Private recordings skip epochs this node holds no key for; the timeline marks those ranges as gaps.
+   */
+  recordRoom(id) {
+    let data;
+    try { data = this.#recordData(id); } catch { return null; }
+    if (!data?.meta?.record) return null;
+    const relays = this;
+    const audience = data.meta.audience;
+    return {
+      id, audience, kind: data.meta.kind,
+      mediaKey: epoch => relays.recordMediaKey(id, epoch),
+      recordSource: () => audience !== 'private' ? relays.recordSource(id) : (async function* () {
+        for await (const item of relays.recordItems(id)) {
+          if (item.frame && relays.recordMediaKey(id, item.epoch)) yield item.frame;
+        }
+      })(),
+    };
+  }
+
   recordMediaKey(id, epoch) {
     const encoded = this.#recordData(id).recordKeys?.[epoch]?.media;
     return encoded && Buffer.from(encoded, 'base64url');

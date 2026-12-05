@@ -23,6 +23,7 @@ import { COMMUNITY, PUBLIC, RocketNetwork } from './network.js';
 import { optionsValid, PublicEvents } from './public.js';
 import { Posting } from './posting.js';
 import { Relays } from './relays.js';
+import { RelayMedia } from './relay-media.js';
 import { PUBLIC_TYPE, RELAY_PREFIX } from './relay-wire.js';
 import { Ranking } from './ranking.js';
 import { ApiError, DAY, HOUR, IMPRESSION_WINDOW, UNTRUSTED, iso, refKey, requireThat } from './shared.js';
@@ -137,6 +138,8 @@ class RocketService extends EventEmitter {
     this.direct = new DirectMessages({ wallet, me: this.me, sql: this.sql, transaction: store.transaction, onCommit: store.onCommit, log,
       followed: key => this.followed(key), blocked, receiveBlocked, notify, network, now: this.now, changed: this.changed });
     this.relays = new Relays({ service: this, wallet, transport, timing: relayTiming });
+    // The media plane rides the same swarm connections; it starts forwarding when the page opens the room socket.
+    this.relayMedia = new RelayMedia({ transport, relays: this.relays, log });
     this.direct.receiveRelay = (body, from) => this.relays.receiveInvite(body, from);
     this.filters = new AgentFilters({ sql: this.sql, transaction: store.transaction, me: this.me,
       social, now: this.now, changed: this.changed, post: ref => this.getPost(ref), direct: this.direct,
@@ -212,6 +215,8 @@ class RocketService extends EventEmitter {
     await this.cardImages.close();
     await this.#reactionQueue;
     await this.publicEvents.settle();
+    // Close media first so the last short recording batch reaches the sink before the control plane finalizes it.
+    this.relayMedia.close();
     await this.relays.close();
     await this.network.close();
     await this.direct.close();
