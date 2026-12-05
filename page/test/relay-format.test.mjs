@@ -115,3 +115,12 @@ test('listeners: nobody on stage, each person once', async () => {
   assert.deepEqual(listeners(r).map((p) => p.key), ['me', 'a', 'b']);
   assert.deepEqual(listeners(null), []);
 });
+
+test('editChanges: only changed fields; an untouched start time is not sent', async () => {
+  const { editChanges } = await import('../lib/relay-format.js');
+  const orig = { title: 'A', record: false, allowAgentComments: true, speakRequests: 'everyone' };
+  assert.deepEqual(editChanges(orig, { ...orig }, { ok: true, iso: 'x', same: true }), {});
+  assert.deepEqual(editChanges(orig, { ...orig, title: 'B', record: true }, { ok: true, iso: '2026-12-08T05:30:00.000Z' }),
+    { title: 'B', record: true, startsAt: '2026-12-08T05:30:00.000Z' });
+  assert.deepEqual(editChanges(orig, { ...orig, speakRequests: 'invited' }, { ok: false, error: 'x' }), { speakRequests: 'invited' });
+});

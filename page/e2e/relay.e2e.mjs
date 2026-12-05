@@ -457,3 +457,71 @@ for (const [label, device] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     await close();
   });
 }
+
+/** Schedule a Relay through the start sheet (local time in the browser's zone). */
+async function scheduleOwn(pg, title, date, time = '20:00') {
+  await go(pg, '');
+  await pg.locator('main .composer [aria-label="Start a Relay"]').click();
+  await pg.fill('#rs-title', title);
+  await pg.getByRole('radio', { name: 'Schedule' }).click();
+  await pg.fill('#rs-date', date);
+  await pg.fill('#rs-time', time);
+  await pg.locator('dialog[open] button[type=submit]').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+}
+
+test('edit a scheduled Relay: host only, kind and audience fixed, same time checks, only changes are sent', async () => {
+  const LA = 'America/Los_Angeles';
+  const { pg, ids, w, close } = await fresh({ timezoneId: LA });
+  const date = localInputs(Date.now() + 2 * 86400e3, LA).date;
+  await scheduleOwn(pg, 'Edit me later', date);
+  const r = [...w.relays.values()].find((x) => x.title === 'Edit me later');
+  await go(pg, 'relay/' + r.id);
+  await pg.getByRole('button', { name: 'Edit' }).click();
+  const d = pg.locator('dialog[open].relay-start');
+  await d.waitFor();
+  assert.match(await d.locator('h2, .modal-h, header').first().innerText(), /Edit Relay/);
+  assert.equal(await d.locator('#rs-title').inputValue(), 'Edit me later');
+  assert.equal(await d.locator('#rs-date').inputValue(), date);
+  assert.equal(await d.locator('#rs-time').inputValue(), '20:00');
+  assert.equal(await d.locator('.rs-ro').count(), 2, 'kind and audience are read-only');
+  assert.equal(await d.getByRole('radio', { name: 'Video' }).count(), 0);
+  assert.equal(await d.getByRole('radio', { name: 'Private' }).count(), 0);
+  assert.match(await d.locator('.rs-ro').first().innerText(), /Voice/);
+  const save = d.getByRole('button', { name: 'Save changes' });
+  assert.equal(await save.isDisabled(), true, 'nothing changed yet');
+  // Same checks as scheduling: no more than 30 days, the hour skipped by a DST change, the past.
+  await d.locator('#rs-date').fill(localInputs(Date.now() + 40 * 86400e3, LA).date);
+  await pg.waitForSelector('.rs-err >> text=You can schedule up to 30 days ahead.');
+  assert.equal(await save.isDisabled(), true);
+  await d.locator('#rs-date').fill('2027-03-14'); await d.locator('#rs-time').fill('02:30');
+  await pg.waitForSelector('.rs-err >> text=That time does not exist on this day because the clocks change. Pick another time.');
+  await d.locator('#rs-date').fill(localInputs(Date.now() - 86400e3, LA).date); await d.locator('#rs-time').fill('10:00');
+  await pg.waitForSelector('.rs-err >> text=Choose a time in the future.');
+  // A real edit: title, time, record, who can ask to speak.
+  await d.locator('#rs-date').fill(date); await d.locator('#rs-time').fill('21:30');
+  await d.locator('#rs-title').fill('Edited: Relays Q&A');
+  await d.getByRole('switch', { name: 'Record' }).click();
+  await d.locator('#rs-speak').selectOption('following');
+  await save.click();
+  await pg.waitForSelector('dialog.relay-start[open]', { state: 'detached' });
+  const sent = w.relayEdits.at(-1);
+  assert.deepEqual(Object.keys(sent).sort(), ['id', 'record', 'speakRequests', 'startsAt', 'title']);
+  assert.equal(sent.startsAt, localToUtc(date, '21:30', LA));
+  assert.equal(r.title, 'Edited: Relays Q&A'); assert.equal(r.record, true); assert.equal(r.speakRequests, 'following');
+  await pg.waitForFunction(() => document.querySelector('.rc-title')?.textContent === 'Edited: Relays Q&A');
+  assert.match(await pg.textContent('.rc-when b'), /9:30 PM/);
+  // Only what changed is sent: an untouched start time is not re-sent or re-checked.
+  await pg.getByRole('button', { name: 'Edit' }).click();
+  await d.waitFor();
+  await d.getByRole('switch', { name: 'Allow agent comments' }).click();
+  await d.getByRole('button', { name: 'Save changes' }).click();
+  await pg.waitForSelector('dialog.relay-start[open]', { state: 'detached' });
+  assert.deepEqual(w.relayEdits.at(-1), { id: r.id, allowAgentComments: false });
+  // Not my Relay: no Edit.
+  await go(pg, 'relay/' + ids.sched);
+  await pg.waitForSelector('.rcard .rc-when');
+  assert.equal(await pg.getByRole('button', { name: 'Edit' }).count(), 0);
+  assert.deepEqual(pg.errors, []);
+  await close();
+});

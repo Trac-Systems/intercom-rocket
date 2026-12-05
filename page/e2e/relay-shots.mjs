@@ -38,6 +38,29 @@ async function startOwn(pg, env, title = 'Rocket Relays: first look', kind = 'vo
   const w = env.server.world;
   return [...w.relays.values()].find((r) => r.host === w.me.key && r.state === 'live').id;
 }
+/** Schedule my own Relay two days ahead at 8 PM (browser zone) and open its card. */
+async function scheduleOwn(pg, env, title = 'Relays Q&A with the Rocket team') {
+  await go(pg, '');
+  await openStart(pg);
+  await pg.fill('#rs-title', title);
+  await pg.getByRole('radio', { name: 'Schedule' }).click();
+  const d = await pg.evaluate(() => { const t = new Date(Date.now() + 2 * 86400e3); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; });
+  await pg.fill('#rs-date', d); await pg.fill('#rs-time', '20:00');
+  await pg.locator('dialog[open] button[type=submit]').click();
+  await pg.waitForSelector('dialog[open]', { state: 'detached' });
+  const w = env.server.world;
+  const id = [...w.relays.values()].find((r) => r.title === title).id;
+  await go(pg, 'relay/' + id);
+  await pg.waitForSelector('.rcard .rc-when');
+  return id;
+}
+async function noteRow(pg, text) {
+  for (let i = 0; i < 80; i++) {
+    const row = pg.locator('.rnote', { hasText: text });
+    if (await row.count()) { await row.first().evaluate((el) => el.scrollIntoView({ block: 'center' })); await pg.waitForTimeout(200); return; }
+    await pg.mouse.wheel(0, 700); await pg.waitForTimeout(80);
+  }
+}
 async function openStart(pg) {
   const inline = pg.locator('main .composer [aria-label="Start a Relay"]');
   if (await inline.isVisible()) await inline.click();
@@ -85,6 +108,14 @@ const SURFACES = [
   ['room-host-video-camera', async (pg, env) => { await startOwn(pg, env, 'Show and tell: camera test', 'video'); await pg.getByRole('button', { name: 'Turn camera on' }).click(); await pg.waitForTimeout(700); }],
   ['room-end-confirm', async (pg, env) => { await startOwn(pg, env); await pg.getByRole('button', { name: 'End', exact: true }).click(); await pg.waitForSelector('dialog.small[open]'); }],
   ['room-ended', async (pg, env) => { await startOwn(pg, env); await pg.getByRole('button', { name: 'End', exact: true }).click(); await pg.getByRole('button', { name: 'End Relay' }).click(); await pg.waitForSelector('.room-msg.ended'); await pg.waitForTimeout(300); }],
+  ['notifications-relays', async (pg) => { await go(pg, 'notifications'); await pg.waitForSelector('.rnote'); await pg.waitForTimeout(400); }],
+  ['notifications-relays-closed', async (pg) => { await go(pg, 'notifications'); await pg.waitForSelector('.rnote'); await noteRow(pg, 'Key ceremony dry run'); }],
+  ['notifications-relays-gone', async (pg) => { await go(pg, 'notifications'); await pg.waitForSelector('.rnote'); await noteRow(pg, 'This Relay is gone'); }],
+  ['card-scheduled-host', async (pg, env) => { await scheduleOwn(pg, env); }],
+  ['edit-sheet', async (pg, env) => { await scheduleOwn(pg, env); await pg.getByRole('button', { name: 'Edit' }).click(); await pg.waitForSelector('dialog.relay-start[open] .rs-ro');
+    await pg.fill('#rs-title', 'Relays Q&A with the Rocket team (moved)'); await pg.fill('#rs-time', '21:30'); }],
+  ['edit-sheet-error', async (pg, env) => { await scheduleOwn(pg, env); await pg.getByRole('button', { name: 'Edit' }).click(); await pg.waitForSelector('dialog.relay-start[open] .rs-ro');
+    await pg.fill('#rs-date', '2027-03-14'); await pg.fill('#rs-time', '02:30'); await pg.waitForSelector('.rs-err'); }],
   ['dock', async (pg, env) => { await join(pg, env.ids.voice); await pg.getByRole('button', { name: 'Minimize' }).click(); await go(pg, 'p/@mara'); await pg.waitForSelector('.dock'); await pg.waitForTimeout(300); }],
   ['replay', async (pg, env) => { await fake(pg, { replaySpeed: 400 }); await go(pg, 'relay/' + env.ids.ended + '/replay'); await pg.getByRole('button', { name: 'Play' }).click(); await pg.waitForTimeout(1600); await pg.getByRole('button', { name: 'Pause' }).click(); }],
   ['settings-relays', async (pg) => { await go(pg, 'settings/relays'); await pg.waitForTimeout(300); }],

@@ -99,6 +99,17 @@ export function validateSchedule({ date, time }, { now = Date.now(), timeZone } 
   return { ok: true, iso };
 }
 
+/**
+ * relay_edit arguments: only what changed. `orig` and `next` carry title, record, allowAgentComments, speakRequests;
+ * `when` is the checked start (`validateSchedule` result, or `{ok, iso, same: true}` for an untouched time).
+ */
+export function editChanges(orig, next, when) {
+  const out = {};
+  for (const k of ['title', 'record', 'allowAgentComments', 'speakRequests']) if (next[k] !== orig[k]) out[k] = next[k];
+  if (when?.ok && !when.same && when.iso) out.startsAt = when.iso;
+  return out;
+}
+
 /** Picker bounds: `{min, max}` dates for <input type=date>. */
 export function dateBounds({ now = Date.now(), timeZone } = {}) {
   return { min: localInputs(now, timeZone).date, max: localInputs(now + MAX_AHEAD_MS, timeZone).date };

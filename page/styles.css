@@ -938,3 +938,6 @@ body:has(.dock) main { padding-bottom: 96px; }
 .rnote .rn-acts { align-items: center; }
 .k-relay_invite .nk, .k-relay_reminder .nk { color: var(--ring); }
 .rnote.closed .nk { color: var(--muted); }
+/* Edit Relay: kind and audience are fixed after creation */
+.rs-ro { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 10px; }
+.rs-ro .i { width: 18px; height: 18px; color: var(--muted); }

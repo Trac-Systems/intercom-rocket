@@ -19,7 +19,7 @@ export function RelayHost() {
   return html`<${Fragment}>
     ${s.id && s.open && html`<${Room} key=${s.id}/>`}
     ${s.id && !s.open && html`<${Dock}/>`}
-    ${s.start && html`<${RelayStartModal} onClose=${() => patch({ start: null })}/>`}
+    ${s.start && html`<${RelayStartModal} key=${s.start.edit?.id || 'new'} edit=${s.start.edit} onClose=${() => patch({ start: null })}/>`}
   <//>`;
 }
 

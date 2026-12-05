@@ -217,14 +217,25 @@ export function addRelays(w, change) {
       change('relays', 'feed');
       return { relay: view(r) };
     },
+    // Like the node: start time and recording change only before the Relay starts; kind and audience never.
     relay_edit(a) {
       const r = get(a.id); if (r.host !== me) throw E(403, 'forbidden', 'Only the host can edit');
+      if (r.state === 'ended' || r.state === 'cancelled') throw E(409, 'conflict', 'This Relay is closed');
+      if (r.state !== 'scheduled' && (a.startsAt !== undefined || a.record !== undefined)) throw E(409, 'conflict', 'Start time and recording can only change before the Relay starts');
+      if (a.kind !== undefined || a.audience !== undefined) throw E(400, 'invalid_argument', 'Kind and audience are fixed after creation');
+      if (a.startsAt !== undefined) {
+        const at = Date.parse(a.startsAt);
+        if (!Number.isFinite(at) || at <= Date.now() || at > Date.now() + 30 * DAY) throw E(400, 'invalid_argument', 'startsAt must be in the next 30 days');
+      }
+      (w.relayEdits ||= []).push(a);
       if (a.title !== undefined) r.title = checkTitle(a.title);
-      if (a.startsAt !== undefined) r.startsAt = a.startsAt;
-      if (a.record !== undefined && r.state === 'scheduled') r.record = !!a.record;
+      if (a.startsAt !== undefined) r.startsAt = new Date(Date.parse(a.startsAt)).toISOString();
+      if (a.record !== undefined) r.record = !!a.record;
       if (a.allowAgentComments !== undefined) r.allowAgentComments = !!a.allowAgentComments;
       if (a.speakRequests !== undefined) r.speakRequests = a.speakRequests;
-      change('relays'); return { relay: view(r) };
+      const post = r.post && w.posts.find((p) => p.key === r.post.key && p.id === r.post.id);
+      if (post?.relay) Object.assign(post.relay, { title: r.title, startsAt: r.startsAt, record: r.record });
+      change('relays', 'feed'); return { relay: view(r) };
     },
     relay_cancel(a) { const r = get(a.id); if (r.host !== me) throw E(403, 'forbidden', 'Only the host can cancel'); r.state = 'cancelled'; change('relays', 'feed'); return { relay: view(r) }; },
     relay_end(a) {
