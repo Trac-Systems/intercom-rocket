@@ -924,5 +924,9 @@ body:has(.dock) main { padding-bottom: 96px; }
   .rp-player { padding: 12px; gap: 10px; }
   .lb-i { width: 100px; }
 }
-@media (max-width: 420px) { .rb.mic .rb-l { display: none; } .rb.mic { width: 40px; padding: 0; } }
+@media (max-width: 440px) {
+  .rb.mic .rb-l { display: none; } .rb.mic { width: 40px; padding: 0; }
+  .rb.req { width: 40px; padding: 0; }
+  .rb.req .rb-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
 @media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), calc(var(--i, 0) * -14px - 20px)); } }

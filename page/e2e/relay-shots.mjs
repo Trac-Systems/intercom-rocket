@@ -87,6 +87,16 @@ const SURFACES = [
   ['dock', async (pg, env) => { await join(pg, env.ids.voice); await pg.getByRole('button', { name: 'Minimize' }).click(); await go(pg, 'p/@mara'); await pg.waitForSelector('.dock'); await pg.waitForTimeout(300); }],
   ['replay', async (pg, env) => { await fake(pg, { replaySpeed: 400 }); await go(pg, 'relay/' + env.ids.ended + '/replay'); await pg.getByRole('button', { name: 'Play' }).click(); await pg.waitForTimeout(1600); await pg.getByRole('button', { name: 'Pause' }).click(); }],
   ['settings-relays', async (pg) => { await go(pg, 'settings/relays'); await pg.waitForTimeout(300); }],
+  ['hub-frame-mic-blocked', async (pg, env) => {
+    await pg.goto(`http://127.0.0.1:${env.server.port}/dev/hub`);
+    const frame = await (await pg.waitForSelector('iframe')).contentFrame();
+    await frame.waitForSelector('.app');
+    await frame.evaluate((id) => { localStorage.setItem('rocket.relayRecOk', JSON.stringify([id])); location.hash = '#/relay/' + id; }, env.ids.voice);
+    await frame.locator('.rcard .btn.primary').click();
+    await frame.waitForSelector('.room-d[open] .room-bar');
+    await frame.getByRole('button', { name: 'Request to speak' }).click(); await pg.waitForTimeout(200); env.server.relayDev.accept(env.ids.voice);
+    await frame.waitForSelector('.rb.mic'); await frame.locator('.rb.mic').click(); await frame.waitForSelector('.merr');
+  }],
 ];
 
 const browser = await chromium.launch({ executablePath: SHELL });

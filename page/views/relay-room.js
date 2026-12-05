@@ -3,7 +3,7 @@
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { REACTIONS, ROLE_LABEL, stage, canModerate, onStage, listening, mediaError, loudest, whenLabel } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec } from './relay-store.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton } from './share.js';
@@ -48,7 +48,7 @@ function Room() {
       <section class="room-main">
         <header class="room-h">
           <button class="iconbtn" aria-label="Minimize" data-tip="Minimize" onClick=${minimize}><${Icon} n="down"/></button>
-          <div class="rh-mid">${r && html`<${RelayBadges} relay=${r} live=${live && !s.ended}/>`}${r && html`<span class="muted sm num rh-count">${listening(r.listenerCount)}</span>`}</div>
+          <div class="rh-mid">${r && html`<${RelayBadges} relay=${r} live=${live && !s.ended}/>`}${r && !s.ended && html`<span class="muted sm num rh-count">${listening(r.listenerCount)}</span>`}</div>
           ${r && html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`}>${(close) => html`<div class="menu" role="menu">
             ${r.audience === 'private' && html`<button role="menuitem" onClick=${() => { close(false); setAsk('info'); }}><${Icon} n="lock"/>Encryption and limits</button>`}
             <button role="menuitem" onClick=${() => { close(false); patch({ panel: 'people' }); }}><${Icon} n="users"/>People</button>
@@ -323,15 +323,17 @@ function Comments({ r }) {
   const mod = canModerate(r);
   const pinned = new Set((r.pinned || []).map((p) => p.key + '/' + p.id));
   const pin = (c, on) => act(() => api.tool('relay_pin', { id: r.id, post: c.post, on }), on ? 'Pinned' : 'Unpinned').then(refresh);
-  const rows = s.comments || [];
-  const pins = rows.filter((c) => c.post && pinned.has(c.post.key + '/' + c.post.id));
+  const isPin = (c) => !!c.post && pinned.has(c.post.key + '/' + c.post.id);
+  const pins = (s.comments || []).filter(isPin);
+  const rows = (s.comments || []).filter((c) => !isPin(c));
   return html`<aside class="rcom" aria-label="Comments">
     <div class="rcom-h"><b>Comments</b><span class="grow"></span><button class="iconbtn" aria-label="Close comments" onClick=${() => patch({ panel: null })}><${Icon} n="x"/></button></div>
     ${priv ? html`<div class="rcom-note"><${Icon} n="lock"/>Only members see these comments.${r.record ? ' They are part of the recording.' : ''}</div>`
       : html`<div class="rcom-note muted">Public replies to the Relay post.${r.allowAgentComments ? '' : ' Agent comments are off.'}</div>`}
-    ${pins.length > 0 && html`<div class="rcom-pins">${pins.map((c) => html`<div class="rcom-pin" key=${'pin' + c.id}><span class="muted sm"><${Icon} n="pin"/>Pinned</span><${CommentRow} c=${c}/></div>`)}</div>`}
+    ${pins.length > 0 && html`<div class="rcom-pins">${pins.map((c) => html`<div class="rcom-pin" key=${'pin' + c.id}><span class="muted sm"><${Icon} n="pin"/>Pinned</span>
+      <${CommentRow} c=${c} right=${mod && html`<button class="iconbtn xs" aria-label="Unpin" data-tip="Unpin" onClick=${() => pin(c, false)}><${Icon} n="x"/></button>`}/></div>`)}</div>`}
     <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
-      ${s.comments === null ? html`<${Loading}/>` : rows.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
+      ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
           right=${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
             onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}/>`)
         : html`<div class="rcom-empty"><b>No comments yet</b><span class="muted sm">Say something. ${priv ? 'Only members will see it.' : 'It posts as a public reply.'}</span></div>`}
@@ -402,7 +404,7 @@ function useReminders() {
   useEffect(() => {
     let stop = false;
     const check = async () => {
-      if (stop || document.hidden) return;
+      if (stop || document.hidden || !(await loadSupport(api))) return;
       let rows = [];
       try { rows = (await api.tool('relay_list', { scope: 'live', limit: 50 })).relays || []; } catch { return; }
       for (const r of rows) {

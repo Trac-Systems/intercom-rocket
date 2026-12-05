@@ -158,6 +158,12 @@ test('scheduled in Los Angeles shows the right local time in Tokyo; 30-day limit
   await tk.waitForSelector('button[aria-pressed="true"] >> text=Reminder set');
   assert.equal(r.reminder, true);
   await ctx.close();
+  // The host can cancel a scheduled Relay.
+  await la.pg.getByRole('button', { name: 'Cancel Relay' }).click();
+  await la.pg.locator('dialog[open]').getByRole('button', { name: 'Cancel Relay' }).click();
+  await la.pg.waitForSelector('.rcard .badge.bad >> text=Cancelled');
+  assert.equal(r.state, 'cancelled');
+  assert.deepEqual(la.pg.errors, []);
   await la.close();
 });
 
@@ -324,7 +330,7 @@ test('keyboard and motion: Join by keyboard, focus in the sheet, Escape minimize
   await close();
 });
 
-test('a node without Relays: no live bar, cards fall back to the post, start answers plainly', async () => {
+test('a node without Relays: no live bar, no Relay button, no Relay calls; cards fall back to the post', async () => {
   const a = await fresh();
   a.w.fail.relay_show = 'Unknown tool';
   await go(a.pg, 'p/@noor');
@@ -334,11 +340,13 @@ test('a node without Relays: no live bar, cards fall back to the post, start ans
   const b = await fresh({ server: { relays: false } });
   await b.pg.waitForSelector('main .composer');
   assert.equal(await b.pg.locator('.livebar').count(), 0);
-  await b.pg.locator('main .composer [aria-label="Start a Relay"]').click();
-  await b.pg.fill('#rs-title', 'Will fail');
-  await b.pg.locator('dialog[open] button[type=submit]').click();
-  await b.pg.waitForFunction(() => document.querySelector('.toast.on')?.textContent.length > 0);
-  assert.equal(b.pg.errors.filter((e) => !/404|Not Found/i.test(e)).length, 0, b.pg.errors.join('\n'));
+  assert.equal(await b.pg.locator('[aria-label="Start a Relay"]').count(), 0, 'no Relay button on a node without Relays');
+  await go(b.pg, 'relay/r_anything');
+  await b.pg.waitForSelector('.empty >> text=Relays aren’t available on this node yet');
+  await go(b.pg, 'settings/relays');
+  await b.pg.waitForSelector('.empty >> text=Relays aren’t available on this node yet');
+  assert.ok(!b.w.calls.some(([op]) => op.startsWith('relay_')), 'no Relay calls');
+  assert.deepEqual(b.pg.errors, []);
   await b.close();
 });
 

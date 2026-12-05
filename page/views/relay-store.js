@@ -1,6 +1,6 @@
 // Relays: the one Relay this page is in (room open or docked), the media engine and room events.
 // The engine is lib/relay-media.js (contract §4), loaded on first use; the fixture server serves the fake engine there.
-import { useState, useEffect, useRef, toast } from '../lib/ui.js';
+import { useState, useEffect, useRef, useApp, toast } from '../lib/ui.js';
 import { onStage } from '../lib/relay-format.js';
 
 const S = {
@@ -13,6 +13,22 @@ let levels = {};
 let engineP = null, engine = null, api = null, refreshT = 0, burstId = 0;
 
 export const session = () => S;
+
+// Does this node have Relays? Asked once per page load from GET /tools (a 0.1.15 node has no relay_* tools; the page
+// then makes no Relay calls and hides the Relay button).
+let supportP = null, support = null;
+export function loadSupport(a) {
+  supportP ??= a.tools().then((l) => { support = !!l?.tools?.some((t) => t.name === 'relay_list' || t.name === 'rocket_relay_list'); return support; },
+    () => { supportP = null; return false; });
+  return supportP;
+}
+/** true / false once known, null while asking. */
+export function useRelaySupport() {
+  const { api } = useApp();
+  const [v, setV] = useState(support);
+  useEffect(() => { if (v === null) loadSupport(api).then(setV); }, []);
+  return v;
+}
 export function patch(p) { Object.assign(S, p); for (const f of [...subs]) f(); }
 export function useSession() {
   const [, force] = useState(0);

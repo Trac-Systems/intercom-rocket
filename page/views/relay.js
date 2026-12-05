@@ -1,9 +1,9 @@
 // Relays in the feed: the Relay card on a Relay post (scheduled / live / ended), the live bar above Home, the
 // composer's Start / Schedule sheet and the deep-link page (#/relay/<id>).
-import { html, useApp, useState, useEffect, useMemo, useTool, Icon, Avatar, Modal, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useMemo, useTool, Icon, Avatar, Modal, Confirm, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
 import { count, at } from '../lib/format.js';
 import { TITLE_MAX, whenLabel, relative, validateSchedule, dateBounds, defaultStart, zoneId, zoneLabel, lengthLabel, stage, listening } from '../lib/relay-format.js';
-import { joinRelay, session, useSession, patch, openStart } from './relay-store.js';
+import { joinRelay, session, useSession, patch, openStart, useRelaySupport } from './relay-store.js';
 import { ShareButton } from './share.js';
 import { Head } from './feeds.js';
 export { openStart };
@@ -32,9 +32,11 @@ export const Faces = ({ people, size = 24, max = 4 }) => html`<span class="faces
 export function RelayCard({ post, compact }) {
   const { api } = useApp();
   const att = post.relay;
-  const s = useTool('relay_show', att?.id ? { id: att.id } : null, ['relays']);
+  const ok = useRelaySupport();
+  const s = useTool('relay_show', att?.id && ok ? { id: att.id } : null, ['relays']);
   const sess = useSession();
   const [busy, setBusy] = useState(false);
+  const [ask, setAsk] = useState(null);
   const relay = s.data?.relay || null;
   const r = relay || { id: att.id, title: att.title, kind: att.kind, startsAt: att.startsAt, record: att.record, state: att.startsAt && Date.parse(att.startsAt) > Date.now() ? 'scheduled' : 'unknown', audience: 'public' };
   const state = r.state;
@@ -67,7 +69,8 @@ export function RelayCard({ post, compact }) {
         <button class=${'btn sm ' + (r.reminder ? 'ghost on' : 'light')} aria-pressed=${!!r.reminder} disabled=${busy} onClick=${remind}>
           <${Icon} n=${r.reminder ? 'check' : 'bell'}/>${r.reminder ? 'Reminder set' : 'Set reminder'}</button>
         ${r.reminderCount > 0 && html`<span class="muted sm">${count(r.reminderCount)} ${r.reminderCount === 1 ? 'person' : 'people'} set a reminder</span>`}
-        ${relay.me?.role === 'host' && html`<button class="btn sm primary" onClick=${() => act(() => api.tool('relay_start', { id: r.id })).then((d) => d && joinRelay(api, r.id))}>Start now</button>`}`}
+        ${relay.me?.role === 'host' && html`<button class="btn sm primary" onClick=${() => act(() => api.tool('relay_start', { id: r.id })).then((d) => d && joinRelay(api, r.id))}>Start now</button>
+          <button class="btn sm ghost danger-t" onClick=${() => setAsk('cancel')}>Cancel Relay</button>`}`}
       ${isLive && html`<button class="btn sm primary" onClick=${() => joinRelay(api, r.id)}><${Icon} n=${r.kind === 'video' ? 'video' : 'relay'}/>${inIt ? 'Open' : 'Join'}</button>`}
       ${state === 'ended' && (relay?.recording?.available
         ? html`<a class="btn sm light" href=${'#/relay/' + encodeURIComponent(r.id) + '/replay'}><${Icon} n="play"/>Play recording</a><span class="muted sm">${lengthLabel(relay.recording.durationMs)}</span>`
@@ -75,6 +78,8 @@ export function RelayCard({ post, compact }) {
       <span class="grow"></span>
       ${!compact && html`<${ShareButton} kind="post" item=${post} cls="iconbtn"/>`}
     </div>
+    ${ask === 'cancel' && html`<${Confirm} title="Cancel this Relay?" body="People who set a reminder see it as cancelled." action="Cancel Relay" danger
+      onClose=${() => setAsk(null)} onYes=${() => act(() => api.tool('relay_cancel', { id: r.id }), 'Relay cancelled').then(s.reload)}/>`}
   </div>`;
 }
 
@@ -86,7 +91,8 @@ function askNotify() {
 /** Bubbles of live Relays above Home: people I follow first, my private Relays too. Hidden when there are none. */
 export function LiveBar() {
   const { api } = useApp();
-  const l = useTool('relay_list', { scope: 'live', limit: 12 }, ['relays']);
+  const ok = useRelaySupport();
+  const l = useTool('relay_list', ok ? { scope: 'live', limit: 12 } : null, ['relays']);
   const sess = useSession();
   const rows = l.data?.relays || [];
   if (!rows.length) return null;
@@ -102,8 +108,14 @@ export function LiveBar() {
 }
 
 /** Composer button (mic-wave icon). */
-export const RelayButton = ({ onBefore }) => html`<button class="iconbtn sm" type="button" aria-label="Start a Relay" data-tip="Relay"
-  onClick=${() => { onBefore?.(); openStart({}); }}><${Icon} n="relay"/></button>`;
+export function RelayButton({ onBefore }) {
+  if (useRelaySupport() !== true) return null;
+  return html`<button class="iconbtn sm" type="button" aria-label="Start a Relay" data-tip="Relay"
+    onClick=${() => { onBefore?.(); openStart({}); }}><${Icon} n="relay"/></button>`;
+}
+
+/** Shown on a node without Relays (Rocket 0.1.15 and older). */
+export const NO_RELAYS = { title: 'Relays aren’t available on this node yet', sub: 'Update Rocket to start, join and replay Relays.' };
 
 const SPEAK = [['everyone', 'Everyone'], ['following', 'People you follow'], ['invited', 'Only people you invite']];
 
@@ -192,9 +204,10 @@ export function InvitePicker({ chosen, onChange, exclude, label = 'Invite people
 
 /** Deep link #/relay/<id>: the Relay card, with Join for live Relays. */
 export function RelayPage({ id }) {
-  const s = useTool('relay_show', { id }, ['relays']);
+  const ok = useRelaySupport();
+  const s = useTool('relay_show', ok ? { id } : null, ['relays']);
   const r = s.data?.relay;
   return html`<${Head} title="Relay" back/>
-    ${s.loading ? html`<${Loading}/>` : !r ? html`<${Empty} title="Relay not found" sub="It may be private, or your node has not seen it yet."/>`
+    ${ok === false ? html`<${Empty} ...${NO_RELAYS}/>` : s.loading ? html`<${Loading}/>` : !r ? html`<${Empty} title="Relay not found" sub="It may be private, or your node has not seen it yet."/>`
       : html`<div class="relay-page"><${RelayCard} post=${{ key: r.post?.key || r.host.key, id: r.post?.id || r.id, relay: { id: r.id, title: r.title, kind: r.kind, startsAt: r.startsAt, record: r.record, host: r.host.key }, channel: 'soc/u/' + r.host.key }} compact=${!r.post}/></div>`}`;
 }

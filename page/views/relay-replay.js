@@ -1,8 +1,8 @@
 // Relays: the replay page (#/relay/<id>/replay) and Settings → Relays.
 import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loading, Empty, Err, Switch, Confirm, act } from '../lib/ui.js';
 import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel } from '../lib/relay-format.js';
-import { loadEngine } from './relay-store.js';
-import { RelayBadges } from './relay.js';
+import { loadEngine, useRelaySupport } from './relay-store.js';
+import { RelayBadges, NO_RELAYS } from './relay.js';
 import { CommentRow } from './relay-room.js';
 import { Head } from './feeds.js';
 import { at } from '../lib/format.js';
@@ -11,8 +11,9 @@ const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p
 
 export function Replay({ id }) {
   const { api } = useApp();
-  const s = useTool('relay_show', { id }, ['relays']);
-  const cm = useTool('relay_comments', { id, limit: 200 }, []);
+  const sup = useRelaySupport();
+  const s = useTool('relay_show', sup ? { id } : null, ['relays']);
+  const cm = useTool('relay_comments', sup ? { id, limit: 200 } : null, []);
   const r = s.data?.relay;
   const [pl, setPl] = useState(null);
   const [st, setSt] = useState({ ms: 0, dur: 0, playing: false, buffering: true, error: null, talk: [] });
@@ -37,6 +38,7 @@ export function Replay({ id }) {
   const people = r ? stage(r) : [];
   const shown = r?.kind === 'video' ? (st.talk[0] || r.host?.key) : null;
   useEffect(() => { if (!pl || !shown) return; pl.attachVideo(shown, canvas.current); return () => pl.attachVideo(shown, null); }, [pl, shown]);
+  if (sup === false) return html`<${Head} title="Recording" back/><${Empty} ...${NO_RELAYS}/>`;
   if (s.loading) return html`<${Head} title="Recording" back/><${Loading}/>`;
   if (!r) return html`<${Head} title="Recording" back/><${Empty} title="Recording not found" sub="It may be private, or your node has not seen it yet."/>`;
   const dur = st.dur || r.recording?.durationMs || 0;
@@ -79,11 +81,13 @@ const CAPS = [[1e9, '1 GB'], [2e9, '2 GB'], [5e9, '5 GB'], [10e9, '10 GB'], [20e
 
 export function RelaySettings() {
   const { api } = useApp();
-  const st = useTool('relay_settings', {}, ['relays']);
-  const rec = useTool('relay_recordings', { limit: 50 }, ['relays']);
+  const sup = useRelaySupport();
+  const st = useTool('relay_settings', sup ? {} : null, ['relays']);
+  const rec = useTool('relay_recordings', sup ? { limit: 50 } : null, ['relays']);
   const [dev, setDev] = useState(null);
   const [del, setDel] = useState(null);
-  useEffect(() => { loadEngine(api).then((e) => e.devices()).then(setDev, () => setDev(false)); }, []);
+  useEffect(() => { if (sup) loadEngine(api).then((e) => e.devices()).then(setDev, () => setDev(false)); }, [sup]);
+  if (sup === false) return html`<${Empty} ...${NO_RELAYS}/>`;
   if (st.loading) return html`<${Loading}/>`;
   if (st.error) return html`<${Err} e=${st.error} retry=${st.reload}/>`;
   const v = st.data;
