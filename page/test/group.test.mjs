@@ -26,3 +26,21 @@ test('Relay notifications keep their Relay id and never group', () => {
   ]);
   assert.deepEqual(g.map((x) => [x.kind, x.relay, x.keys[0]]), [['relay_invite', 'r1', 'a'], ['relay_reminder', 'r2', 'b'], ['relay_reminder', 'r3', 'b']]);
 });
+
+test('timelines show a post once with every reposter, mine first', async () => {
+  const { groupReposts } = await import('../lib/group.js');
+  const orig = { key: 'A', id: '1', kind: 'post', at: '2026-12-05T10:00:00Z' };
+  const rp = (key, at) => ({ key, id: 'r-' + key, kind: 'repost', target: { key: 'A', id: '1' }, at });
+  const other = { key: 'C', id: '9', kind: 'post', at: '2026-12-05T11:30:00Z' };
+  const rows = [rp('B', '2026-12-05T12:00:00Z'), other, rp('ME', '2026-12-05T11:00:00Z'), orig, rp('B', '2026-12-05T10:30:00Z')];
+  const out = groupReposts(rows, 'ME');
+  assert.equal(out.length, 2, 'the post shows once and the other post stays');
+  assert.equal(out[0].key, 'B');
+  assert.equal(out[0].kind, 'repost');
+  assert.deepEqual(out[0].reposters, ['ME', 'B']);
+  assert.equal(out[1], other);
+  // A post with no reposts and a single repost are unchanged.
+  assert.deepEqual(groupReposts([orig], 'ME'), [orig]);
+  const single = rp('B', '2026-12-05T12:00:00Z');
+  assert.deepEqual(groupReposts([single], 'ME'), [single]);
+});

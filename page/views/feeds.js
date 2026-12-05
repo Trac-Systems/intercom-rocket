@@ -8,6 +8,7 @@ import { at, shortKey, stamp } from '../lib/format.js';
 import { profileOf } from '../lib/accounts.js';
 import { ShareButton, copyText } from './share.js';
 import { LiveBar } from './relay.js';
+import { groupReposts } from '../lib/group.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
@@ -34,6 +35,7 @@ function useSeen(on) {
  * replies); thin filtered pages keep loading until enough rows show.
  */
 export function Feed({ args, empty, label = 'Posts', top, exclude, filter }) {
+  const { me } = useApp();
   // For You is a ranked local 48-hour view: one ranked page, no time cursor. A refresh (my new post, a live change)
   // keeps the rows the reader sees in place and puts new ones on top.
   const ranked = args?.scope === 'for_you';
@@ -43,6 +45,8 @@ export function Feed({ args, empty, label = 'Posts', top, exclude, filter }) {
   let rows = exclude ? f.rows.filter((p) => !(p.key === exclude.key && p.id === exclude.id && p.kind !== 'repost')) : f.rows;
   if (filter) rows = rows.filter(filter);
   rows = rows.filter((r) => !gone.has(r));
+  // Like X: a post shows once, however many people (me included) reposted it; the row names them all.
+  rows = useMemo(() => groupReposts(rows, me?.key), [rows, me?.key]);
   const thin = !!filter && !f.loading && !f.done && rows.length < 12;
   useEffect(() => { if (thin) f.more(); }, [thin, f.rows.length]);
   if (f.loading && !f.rows.length) return html`${top}<${Loading}/>`;

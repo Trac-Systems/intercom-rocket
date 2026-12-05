@@ -337,6 +337,34 @@ test('reports are signed; mute lists can be made and subscribed; trust seeds cha
   await pg.context().close();
 });
 
+test('a post reposted by me and others shows once in Home, naming every reposter with a link', async () => {
+  const w = env.server.world;
+  const target = w.posts.find((p) => p.kind === 'post' && !p.own && !p.parent && !p.target && p.untrustedText && !p.deleted);
+  const others = w.accounts.filter((a) => a.key !== w.me.key && a.key !== target.key).slice(0, 3);
+  const now = Date.now();
+  const added = [w.me, ...others].map((a, i) => ({ ...target, key: a.key, id: 'rp-e2e-' + i, handle: a.handle, author: a.untrustedName,
+    own: a.key === w.me.key || undefined, at: new Date(now - (i + 1) * 1000).toISOString(), kind: 'repost', target: { key: target.key, id: target.id },
+    untrustedOriginalText: target.untrustedText, channel: 'soc/u/' + a.key }));
+  w.posts.unshift(...added);
+  try {
+    const pg = await page({ route: '' });
+    await pg.getByRole('tab', { name: 'Latest' }).click();
+    await settle(pg);
+    const snippet = target.untrustedText.slice(0, 40);
+    await pg.waitForFunction((t) => [...document.querySelectorAll('main .post .ptext, main .post .txt, main .post')].some((e) => e.textContent.includes(t)), snippet);
+    const count = await pg.evaluate((t) => [...document.querySelectorAll('main .post')].filter((e) => e.querySelector('.ctx') && e.textContent.includes(t)).length, snippet);
+    assert.equal(count, 1, 'the reposted post shows once');
+    const ctx = pg.locator('main .post .ctx', { hasText: 'reposted' }).filter({ hasText: 'You' }).first();
+    assert.match(await ctx.textContent(), /^You and .+ and 2 others reposted$|^You and 3 others reposted$/);
+    const you = ctx.getByRole('link', { name: 'You' });
+    assert.equal(await you.getAttribute('href'), '#/p/' + w.me.key);
+    assert.equal(pg.errors.length, 0, pg.errors.join('; '));
+    await pg.context().close();
+  } finally {
+    for (const p of added) w.posts.splice(w.posts.indexOf(p), 1);
+  }
+});
+
 test('a community feed opens after joining', async () => {
   const w = env.server.world;
   const c = w.communities.find((x) => !x.joined);

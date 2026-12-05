@@ -25,3 +25,33 @@ export function groupNotes(items) {
   }
   return out;
 }
+
+const subjectOf = (p) => (p?.kind === 'repost' && p.target ? p.target : p);
+
+/**
+ * Timelines show each post once, like X: a post and its reposts (by me and by others) collapse into one row at the
+ * newest activity. The row is the newest repost when there is one (it carries the original) with `reposters`: every
+ * repost author, newest first, mine first. A post with no reposts is unchanged.
+ * @param {any[]} rows newest first
+ */
+export function groupReposts(rows, me) {
+  const groups = new Map();
+  const order = [];
+  for (const p of rows) {
+    const s = subjectOf(p);
+    if (!s?.key || s.id == null) { order.push({ only: p }); continue; }
+    const k = s.key + '/' + s.id;
+    let g = groups.get(k);
+    if (!g) { g = { rows: [] }; groups.set(k, g); order.push(g); }
+    g.rows.push(p);
+  }
+  return order.map((g) => {
+    if (g.only) return g.only;
+    if (g.rows.length === 1) return g.rows[0];
+    const reposts = g.rows.filter((p) => p.kind === 'repost');
+    if (!reposts.length) return g.rows[0];
+    const keys = [...new Set(reposts.map((p) => p.key))];
+    const reposters = me && keys.includes(me) ? [me, ...keys.filter((k) => k !== me)] : keys;
+    return { ...reposts[0], reposters };
+  });
+}

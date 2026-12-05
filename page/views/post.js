@@ -437,6 +437,16 @@ export function Quoted({ q }) {
  * A post card. `detail` = the focused post in a thread (bigger text, full time).
  * @param {{post:any, detail?:boolean, line?:boolean, under?:string}} props  `under`: id of the focused post in a thread
  */
+/** "Noor reposted", "You and Noor reposted", "Noor and 3 others reposted": each name links to the profile. */
+function Reposters({ keys, first }) {
+  const { profiles, me } = useApp();
+  const name = (k) => (k === me?.key ? 'You' : nameOf({ ...(profiles.get(k) || {}), ...(k === first.key ? first : { key: k }) }));
+  const link = (k) => html`<a href=${profileHref(k)} data-hc=${k} onClick=${(e) => e.stopPropagation()}>${name(k)}</a>`;
+  const shown = keys.length <= 2 ? keys : keys.slice(0, 1);
+  const rest = keys.length - shown.length;
+  return html`<div class="ctx muted"><${Icon} n="repost"/><span>${shown.map((k, i) => html`${i ? ' and ' : ''}${link(k)}`)}${rest > 0 && ` and ${rest} ${rest === 1 ? 'other' : 'others'}`} reposted</span></div>`;
+}
+
 export function Post({ post: p0, detail, line, under }) {
   const { profiles } = useApp();
   // A repost shows the original. Its own row (counts and my like/bookmark) loads while on screen; until then the
@@ -469,7 +479,7 @@ export function Post({ post: p0, detail, line, under }) {
   const quote = post === p0 || post.kind === 'quote' ? post.target || null : null;
   return html`<article class=${'post' + (detail ? ' detail' : '') + (line ? ' line' : '') + (post.hidden ? ' hidden-post' : '')} onClick=${open}
       aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
-    ${repost && html`<div class="ctx muted"><${Icon} n="repost"/>${nameOf({ ...(profiles.get(repost.key) || {}), ...repost })} reposted</div>`}
+    ${repost && html`<${Reposters} keys=${repost.reposters || [repost.key]} first=${repost}/>`}
     <div class="pbody">
       <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" data-hc=${post.key} onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
       <div class="pmain">
