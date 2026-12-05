@@ -22,7 +22,7 @@ export function addRelays(w, change) {
   let seq = 0;
   const joined = new Set();
   w.relays = relays;
-  w.relaySettings = { capBytes: 2e9, echoCancellation: true, noiseSuppression: true, mic: 'default', camera: 'facetime' };
+  w.relaySettings = { capBytes: 2 * 1024 ** 3, echoCancellation: true, noiseSuppression: true, mic: 'default', camera: 'facetime' };
   w.relayAuto = false;
 
   const push = (id, ev) => { const q = events.get(id) || []; q.push({ seq: ++seq, ev: { relay: id, ...ev } }); if (q.length > 200) q.shift(); events.set(id, q); };

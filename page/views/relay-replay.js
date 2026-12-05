@@ -78,7 +78,10 @@ export function Replay({ id }) {
     </section>`;
 }
 
-const CAPS = [[1e9, '1 GB'], [2e9, '2 GB'], [5e9, '5 GB'], [10e9, '10 GB'], [20e9, '20 GB'], [50e9, '50 GB']];
+// The node counts the cap in binary units (default 2 GiB, max 64 GiB): option values must match it exactly.
+const GIB = 1024 ** 3;
+const CAPS = [1, 2, 5, 10, 20, 50].map((n) => [n * GIB, n + ' GB']);
+const capLabel = (b) => CAPS.find(([v]) => v === b)?.[1] ?? bytesLabel(b);
 
 export function RelaySettings() {
   const { api } = useApp();
@@ -98,9 +101,9 @@ export function RelaySettings() {
   return html`
     <h2 class="sect">Kept copies</h2>
     <section class="card relay-set" aria-label="Kept copies">
-      <label class="setrow" for="rs-cap"><div><b>Storage for kept copies</b><div class="muted sm">Using ${bytesLabel(used)} of ${bytesLabel(cap)}. The oldest copies are removed when you go over.</div></div>
-        <select id="rs-cap" value=${v.capBytes} onChange=${(e) => save({ capBytes: +e.target.value })}>${CAPS.map(([b, l]) => html`<option value=${b}>${l}</option>`)}</select></label>
-      <div class="meter" role="meter" aria-label="Storage used" aria-valuemin="0" aria-valuemax=${cap} aria-valuenow=${used} aria-valuetext=${bytesLabel(used) + ' of ' + bytesLabel(cap)}><span style=${`width:${Math.min(100, (used / cap) * 100)}%`}></span></div>
+      <label class="setrow" for="rs-cap"><div><b>Storage for kept copies</b><div class="muted sm">Using ${bytesLabel(used)} of ${capLabel(cap)}. The oldest copies are removed when you go over.</div></div>
+        <select id="rs-cap" value=${v.capBytes} onChange=${(e) => save({ capBytes: +e.target.value })}>${(CAPS.some(([b]) => b === v.capBytes) ? CAPS : [...CAPS, [v.capBytes, capLabel(v.capBytes)]].sort((x, y) => x[0] - y[0])).map(([b, l]) => html`<option value=${b}>${l}</option>`)}</select></label>
+      <div class="meter" role="meter" aria-label="Storage used" aria-valuemin="0" aria-valuemax=${cap} aria-valuenow=${used} aria-valuetext=${bytesLabel(used) + ' of ' + capLabel(cap)}><span style=${`width:${Math.min(100, (used / cap) * 100)}%`}></span></div>
       ${rec.loading ? html`<${Loading}/>` : rows.length ? rows.map(({ relay: r, bytes, seeders }) => html`<div class="setrow kept" key=${r.id}>
           <div class="grow"><a class="lnk" href=${'#/relay/' + encodeURIComponent(r.id) + '/replay'}><b class="clamp">${r.title}</b></a>
             <div class="muted sm">${nameOf(r.host)} · ${r.startedAt ? whenLabel(r.startedAt) : ''} · ${bytesLabel(bytes)} · ${seeders} ${seeders === 1 ? 'peer' : 'peers'}${r.recording?.progress != null && r.recording.progress < 1 ? ' · copying ' + Math.round(r.recording.progress * 100) + '%' : ''}</div></div>

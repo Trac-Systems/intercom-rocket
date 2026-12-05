@@ -298,8 +298,8 @@ test('replay: play, scrub, comments at their time, peers', async () => {
 test('settings: storage cap, delete my copy, devices, echo and noise', async () => {
   const { pg, w, close } = await fresh();
   await go(pg, 'settings/relays');
-  await pg.selectOption('#rs-cap', String(5e9));
-  assert.ok(await until(() => w.relaySettings.capBytes === 5e9));
+  await pg.selectOption('#rs-cap', { label: '5 GB' });
+  assert.ok(await until(() => w.relaySettings.capBytes === 5 * 1024 ** 3));
   await pg.getByRole('switch', { name: 'Noise suppression' }).click();
   assert.ok(await until(() => w.relaySettings.noiseSuppression === false));
   await pg.selectOption('#rs-mic', 'usb');

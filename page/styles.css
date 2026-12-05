@@ -158,6 +158,8 @@ main { flex: 1 1 auto; min-width: 0; min-height: 100dvh; border-left: 1px solid 
 .info { display: inline-flex; color: var(--faint); cursor: help; }
 .info .i { width: 17px; height: 17px; }
 input:not([type=range]), textarea, select { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 9px 12px; outline: none; min-width: 0; }
+/* The open option list is drawn by the browser: give it the page's colours so it stays readable in both themes. */
+select option { background: var(--surface); color: var(--ink); }
 input:not([type=range]):focus, textarea:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 textarea { resize: vertical; }
 /* Fields show their own ring; the composer is borderless like X and relies on the caret. */

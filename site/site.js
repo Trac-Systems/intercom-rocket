@@ -7,6 +7,7 @@ const TITLES = {
   profile: 'Open this profile in your Rocket',
   community: 'Open this community in your Rocket',
   list: 'Open this list in your Rocket',
+  relay: 'Open this Relay in your Rocket',
 };
 
 function show() {

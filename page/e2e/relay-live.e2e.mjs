@@ -254,3 +254,31 @@ test('reminder card: an agent schedules in UTC, the page shows the reader\'s loc
     await until(async () => (await tool(a, 'relay_show', { id: relay.id })).relay.reminder === false, { timeout: 5000 });
   }
 });
+
+test('Settings → Relays on a real node: the storage cap shows its value (binary units) and the option list is readable', { timeout: 120000 }, async t => {
+  const env = await fixture(t, { name: 'relay-live-cap' });
+  const a = await env.node('solo');
+  for (const colorScheme of ['dark', 'light']) {
+    const dataDir = mkdtempSync(join(scratch, 'cap-http-'));
+    const http = await serve(a.extension, { port: 0, dataDir });
+    t.after(() => http.close());
+    const base = `http://127.0.0.1:${http.port}/`;
+    const token = readFileSync(join(dataDir, 'owner-token'), 'utf8').trim();
+    const res = await fetch(base + 'api/v1/ticket', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: '{}' });
+    const context = await browser.newContext({ ...DESKTOP, colorScheme });
+    t.after(() => context.close().catch(() => {}));
+    const pg = await context.newPage();
+    await pg.goto((await res.json()).data.url);
+    await pg.waitForSelector('.app');
+    await go(pg, 'settings/relays');
+    await pg.waitForSelector('#rs-cap');
+    const sel = await pg.evaluate(() => { const e = document.querySelector('#rs-cap'); const o = getComputedStyle(e.selectedOptions[0] ?? e);
+      return { text: e.selectedOptions[0]?.textContent, color: getComputedStyle(e).color, bg: getComputedStyle(e).backgroundColor, ocolor: o.color, obg: o.backgroundColor }; });
+    assert.equal(sel.text, '2 GB', colorScheme + ': the node default is selected');
+    assert.notEqual(sel.color, sel.bg);
+    assert.notEqual(sel.ocolor, sel.obg, colorScheme + ': option text differs from option background');
+    await pg.selectOption('#rs-cap', { label: '5 GB' });
+    await until(async () => (await tool(a, 'relay_settings', {})).capBytes === 5 * 1024 ** 3, { timeout: 5000 });
+    await tool(a, 'relay_settings', { set: { capBytes: 2 * 1024 ** 3 } });
+  }
+});
