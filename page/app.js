@@ -1,6 +1,7 @@
 // Rocket page entry. Same files standalone (`rocket open`) and inside the AgentHub iframe.
 import { html, render, Ctx, setApi, useState, useEffect, useCallback, useMemo, useRef, useRoute, useTool, invalidate, installTips, installTabKeys, Toasts, OutgoingLinks, Icon, Avatar, go } from './lib/ui.js';
 import { createApi, ticketFrom, stripTicket, ApiError } from './lib/api.js';
+import { setNameSource } from './lib/names.js';
 import { Home, Thread, Bookmarks, Profile } from './views/feeds.js';
 import { Explore, Side } from './views/people.js';
 import { Notifications, Messages } from './views/inbox.js';
@@ -132,6 +133,7 @@ function App({ me0 }) {
     messages: Math.max(0, (dms.data?.unread || 0) - (openConv && !openConv.request ? openConv.unread || 0 : 0)),
   };
 
+  setNameSource(profiles, wantProfile);
   const ctx = { api, me, profiles, wantProfile, compose: setCompose, mod, setMod, theme, setTheme, reloadMe, closed };
   const r = route;
   const view =

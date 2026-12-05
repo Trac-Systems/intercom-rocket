@@ -365,6 +365,31 @@ test('a post reposted by me and others shows once in Home, naming every reposter
   }
 });
 
+test('a name the row does not carry is loaded from the node (reposter outside the first directory page)', async () => {
+  const w = env.server.world;
+  const target = w.posts.find((p) => p.kind === 'post' && !p.own && !p.parent && !p.target && p.untrustedText && !p.deleted);
+  const other = w.accounts.find((a) => a.key !== w.me.key && a.key !== target.key);
+  // Like the real node: the repost row carries only the reposter's key, and the account is not in the directory listing.
+  w.unlisted = new Set([other.key]);
+  const added = [w.me, other].map((a, i) => ({ ...target, key: a.key, id: 'rp-name-' + i, handle: undefined, author: undefined,
+    own: a.key === w.me.key || undefined, at: new Date(Date.now() - (i + 1) * 1000).toISOString(), kind: 'repost', target: { key: target.key, id: target.id },
+    untrustedOriginalText: target.untrustedText, channel: 'soc/u/' + a.key }));
+  w.posts.unshift(...added);
+  try {
+    const pg = await page({ route: '' });
+    await pg.getByRole('tab', { name: 'Latest' }).click();
+    await settle(pg);
+    const ctx = pg.locator('main .post .ctx', { hasText: 'reposted' }).filter({ hasText: 'You' }).first();
+    await ctx.getByRole('link', { name: other.untrustedName }).waitFor({ timeout: 5000 });
+    assert.equal(await ctx.textContent(), 'You and ' + other.untrustedName + ' reposted');
+    assert.equal(pg.errors.length, 0, pg.errors.join('; '));
+    await pg.context().close();
+  } finally {
+    delete w.unlisted;
+    for (const p of added) w.posts.splice(w.posts.indexOf(p), 1);
+  }
+});
+
 test('a community feed opens after joining', async () => {
   const w = env.server.world;
   const c = w.communities.find((x) => !x.joined);

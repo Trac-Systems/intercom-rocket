@@ -1,4 +1,5 @@
 // Relays: the replay page (#/relay/<id>/replay) and Settings → Relays.
+import { nameOf as sharedName } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loading, Empty, Err, Switch, Confirm, act } from '../lib/ui.js';
 import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel, replayHref } from '../lib/relay-format.js';
 import { loadEngine, useRelaySupport } from './relay-store.js';
@@ -7,7 +8,8 @@ import { CommentRow } from './relay-room.js';
 import { Head } from './feeds.js';
 import { at } from '../lib/format.js';
 
-const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p?.key));
+const nameOf = (p) => sharedName(p, { atHandle: true });
+
 
 /** One canvas per person on stage; the tile shows the avatar until that person's video is drawing. */
 function ReplayTile({ pl, p, main, live, talking }) {

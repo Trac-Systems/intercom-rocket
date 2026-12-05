@@ -1,4 +1,5 @@
 // Follow buttons (optimistic, shared state), "Follows you", follower counts, the hover card and the
+import { handleOf } from '../lib/names.js';
 // followers / following pages.
 import { html, useApp, useState, useEffect, useRef, useLayoutEffect, useAreas, useTool, useCursorList, VList, Avatar, Icon, Loading, Err, Empty, toast, errText, profileHref } from '../lib/ui.js';
 import { createFollows, stillRunning, createProfileCache, countText, followersShown, profileOf } from '../lib/accounts.js';
@@ -45,7 +46,7 @@ export function FollowButton({ p, sm }) {
   if (!p?.key || p.key === me?.key) return null;
   const click = (e) => { e.preventDefault(); e.stopPropagation(); setFollow(api, p, !on); };
   return html`<button type="button" class=${'btn fbtn ' + (sm ? 'sm ' : '') + (on ? 'ghost following' : 'light')} aria-pressed=${on}
-    aria-label=${(on ? 'Unfollow ' : 'Follow ') + at(p.handle, p.key)} onClick=${click}>
+    aria-label=${(on ? 'Unfollow ' : 'Follow ') + handleOf(p, p.key)} onClick=${click}>
     <span class="fl-on">${on ? 'Following' : 'Follow'}</span>${on && html`<span class="fl-off" aria-hidden="true">Unfollow</span>`}</button>`;
 }
 
@@ -184,7 +185,7 @@ export function HoverCard() {
     style=${pos ? `top:${pos.top}px;left:${pos.left}px` : 'top:0;left:0;visibility:hidden'}>
     <div class="hc-top"><a href=${profileHref(p.key)} tabindex="-1" aria-hidden="true"><${Avatar} p=${p} size=${64}/></a><${FollowButton} p=${p} sm/></div>
     <a class="hc-name" href=${profileHref(p.key)}><b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}</a>
-    <div class="hc-h muted">${at(p.handle, p.key)}${p.followsYou && html`<${FollowsYou}/>`}</div>
+    <div class="hc-h muted">${handleOf(p, p.key)}${p.followsYou && html`<${FollowsYou}/>`}</div>
     ${p.untrustedBio && html`<p class="hc-bio"><${Rich} text=${p.untrustedBio}/></p>`}
     <${Counts} p=${p}/>
   </div>`;
@@ -199,13 +200,13 @@ export function Follows({ keyHex, dir }) {
   const p = profileOf(pr.data);
   const l = useCursorList('follows', { key: keyHex, direction: dir }, (d) => d.accounts, ['profiles', 'directory'], 30);
   const mine = keyHex === me?.key;
-  const who = p ? at(p.handle, p.key) : 'This account';
+  const who = p ? handleOf(p, p.key) : 'This account';
   const empty = dir === 'followers'
     ? (mine ? { title: 'No followers yet', sub: 'When someone follows you, they show up here.' }
       : { title: `${who} has no followers yet`, sub: 'None that your node has seen. Follows show up as your node sees them.' })
     : (mine ? { title: 'You aren’t following anyone yet', sub: 'Accounts you follow show up here. Find some in Explore.' }
       : { title: `${who} isn’t following anyone yet`, sub: 'None that your node has seen. Follows show up as your node sees them.' });
-  return html`<${Head} title=${p ? nameOf(p) : 'Profile'} sub=${p && at(p.handle, p.key)} back
+  return html`<${Head} title=${p ? nameOf(p) : 'Profile'} sub=${p && handleOf(p, p.key)} back
       right=${p?.counts?.observed && html`<span class="info" tabindex="0" data-tip=${OBSERVED}><${Icon} n="info"/></span>`}
       tabs=${html`<div class="tabs" role="tablist" aria-label="Follows">${DIRS.map(([k, label]) => html`<button role="tab" aria-selected=${dir === k} class=${dir === k ? 'on' : ''}
         onClick=${() => { if (dir !== k) location.replace('#/u/' + keyHex + '/' + k); }}>${label}</button>`)}</div>`}/>

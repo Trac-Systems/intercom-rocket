@@ -1,4 +1,5 @@
 // Explore (search + trending + who to follow), account rows, right column.
+import { handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useTool, VList, Avatar, Icon, Loading, Err, Empty, go, enc, profileHref } from '../lib/ui.js';
 import { Post, Verified, nameOf } from './post.js';
 import { Head } from './feeds.js';
@@ -10,7 +11,7 @@ export function Account({ p, compact }) {
     <${Avatar} p=${p} size=${40}/>
     <div class="acct-m">
       <div class="nmrow"><b class="nm">${nameOf(p)}</b>${p.verified && html`<${Verified}/>`}</div>
-      <div class="muted sm hrow"><span class="clamp">${at(p.handle, p.key)}</span>${!compact && p.followsYou && html`<${FollowsYou}/>`}</div>
+      <div class="muted sm hrow"><span class="clamp">${handleOf(p, p.key)}</span>${!compact && p.followsYou && html`<${FollowsYou}/>`}</div>
       ${!compact && p.untrustedBio && html`<div class="bio2">${p.untrustedBio}</div>`}
     </div>
     <${FollowButton} p=${p} sm/>

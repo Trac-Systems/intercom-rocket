@@ -1,4 +1,5 @@
 // Relays: the room sheet (voice and video), host controls, people, comments, private info, the dock (mini player)
+import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // and local reminders. One Relay at a time (relay-store.js).
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
@@ -8,7 +9,8 @@ import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton } from './share.js';
 
-const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p?.key));
+const nameOf = (p) => sharedName(p, { atHandle: true });
+
 
 /** Mounted once by the app: room sheet or dock, start sheet, reminders. */
 export function RelayHost() {
@@ -308,7 +310,7 @@ function People({ r, onClose }) {
   const tabs = [...(mod ? [['requests', 'Requests' + (r.requests?.length ? ` (${r.requests.length})` : '')]] : []), ['speakers', 'Speakers'], ['listeners', 'Listeners']];
   const answer = (k, accept) => act(() => api.tool('relay_answer', { id: r.id, key: k, accept }), accept ? 'Now a speaker' : 'Declined').then(refresh);
   const row = (p, right) => html`<div class="prow" key=${p.key}><${Avatar} p=${p} size=${40}/>
-    <div class="grow"><b class="clamp">${p.key === me?.key ? 'You' : nameOf(p)}</b><span class="muted sm clamp">${at(p.handle, p.key)}${p.role ? ' · ' + ROLE_LABEL[p.role] : ''}</span></div>${right}</div>`;
+    <div class="grow"><b class="clamp">${p.key === me?.key ? 'You' : nameOf(p)}</b><span class="muted sm clamp">${handleOf(p, p.key)}${p.role ? ' · ' + ROLE_LABEL[p.role] : ''}</span></div>${right}</div>`;
   return html`<${Modal} title="People" onClose=${onClose} cls="relay-people"
       action=${r.me?.role === 'host' && html`<button class="btn ghost sm" onClick=${() => setInv(inv ? null : [])}>${inv ? 'Done' : 'Invite'}</button>`}>
     ${inv && html`<div class="inv-box"><${InvitePicker} chosen=${inv} onChange=${setInv} exclude=${me?.key} label=${r.audience === 'private' ? 'Invite members (sealed invite)' : 'Invite people to listen'}/>
@@ -387,7 +389,7 @@ function atLink(r, c) {
 export function CommentRow({ c, right, time, href }) {
   return html`<div class="crow2">
     <${Avatar} p=${{ key: c.key, handle: c.handle, untrustedName: c.author }} size=${28}/>
-    <div class="grow"><div class="ch2"><b class="clamp">${c.author || at(c.handle, c.key)}</b>
+    <div class="grow"><div class="ch2"><b class="clamp">${c.author || handleOf(c, c.key)}</b>
       ${c.authorKind === 'agent' && html`<span class="badge agent" data-tip="Written by an agent" tabindex="0">Agent</span>`}
       ${href ? html`<a class="muted sm num c-at" href=${href} data-tip=${'Play the recording from ' + time}>${time}</a>`
         : html`<span class="muted sm">${time || ago(c.at)}</span>`}</div>

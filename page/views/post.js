@@ -21,8 +21,8 @@ export const inClosed = (closed, p) => !!closed && closed.has(communityOf(p));
 export const ClosedBar = ({ reply }) => html`<div class="closed-bar" role="note"><${Icon} n="lock"/>
   <span>${reply ? 'Replies are off because this community is closed.' : 'This community is closed. Posts stay readable; new posts and replies are off.'}</span></div>`;
 
-/** Display name: profile name, else the post's `author` (a name) unless it is just the key, else the handle. */
-export const nameOf = (p) => p?.untrustedName || (p?.author && p.author !== p.key && p.author !== p.handle ? p.author : null) || (p?.handle ? p.handle : at(null, p?.key));
+import { nameOf, handleOf } from '../lib/names.js';
+export { nameOf };
 
 /** Untrusted text → text nodes and safe links only. */
 export function Rich({ text }) {
@@ -138,8 +138,8 @@ function More({ post }) {
         act(() => api.tool('post_pin', me?.profile?.pinned?.id === post.id ? { remove: true } : { id: post.id }), 'Profile updated'))]);
       list.push(['Delete', 'trash', run(() => setAsk('delete')), true]);
     } else {
-      list.push([`Mute ${at(post.handle, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted').then((r) => { if (r) gone.author(post.key, true); }))]);
-      list.push([`Block ${at(post.handle, post.key)}`, 'block', run(() => setAsk('block')), true]);
+      list.push([`Mute ${handleOf(post, post.key)}`, 'mute', run(() => act(() => api.tool('mute', { key: post.key }), 'Muted').then((r) => { if (r) gone.author(post.key, true); }))]);
+      list.push([`Block ${handleOf(post, post.key)}`, 'block', run(() => setAsk('block')), true]);
       if (isPublic(post) && post.myNote == null) list.push(['Add context note', 'note', run(() => setAsk('note'))]);
       list.push(reported ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) { setRep(false); invalidate(['feed']); } }))]
         : ['Report', 'flag', run(() => setAsk('report')), true]);
@@ -153,7 +153,7 @@ function More({ post }) {
   <//>
   ${ask === 'delete' && html`<${Confirm} title="Delete post?" body="Other nodes may keep copies they already have." action="Delete" danger
      onYes=${() => act(() => api.tool('post_delete', ref), 'Deleted').then((r) => { if (r) gone.post(ref); })} onClose=${() => setAsk(null)}/>`}
-  ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(post.handle, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
+  ${ask === 'block' && html`<${Confirm} title=${'Block ' + handleOf(post, post.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
      onYes=${() => act(() => api.tool('block', { key: post.key }), 'Blocked').then((r) => { if (r) gone.author(post.key, true); })} onClose=${() => setAsk(null)}/>`}
   ${ask === 'report' && html`<${Confirm} title="Report post?" body=${isPublic(post) ? 'Your report is signed and shared. People who trust you see this post ranked lower.' : 'Ranks it far down your For You feed.'} action="Report" danger
      onYes=${() => report(api, post).then((r) => { if (r) { setRep(true); invalidate(['feed']); } })} onClose=${() => setAsk(null)}/>`}
@@ -279,7 +279,7 @@ function NoteCompose({ post, note, onClose, onSaved }) {
     if (r !== undefined) { NOTES.delete(post.key + '/' + post.id); onSaved?.(); onClose(); }
   };
   return html`<${Modal} title=${note ? 'Edit context note' : 'Add context note'} onClose=${onClose} cls="small">
-    <div class="ctxpost"><${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>
+    <div class="ctxpost"><${Avatar} p=${post} size=${20}/><b>${handleOf(post, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>
     <label class="sr" for="note-ta">Note</label>
     <textarea id="note-ta" rows="4" placeholder="Add facts and a source" value=${text} onInput=${(e) => setText(e.target.value)}
       onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
@@ -439,8 +439,8 @@ export function Quoted({ q }) {
  */
 /** "Noor reposted", "You and Noor reposted", "Noor and 3 others reposted": each name links to the profile. */
 function Reposters({ keys, first }) {
-  const { profiles, me } = useApp();
-  const name = (k) => (k === me?.key ? 'You' : nameOf({ ...(profiles.get(k) || {}), ...(k === first.key ? first : { key: k }) }));
+  const { me } = useApp();
+  const name = (k) => (k === me?.key ? 'You' : nameOf(k === first.key ? first : { key: k }));
   const link = (k) => html`<a href=${profileHref(k)} data-hc=${k} onClick=${(e) => e.stopPropagation()}>${name(k)}</a>`;
   const shown = keys.length <= 2 ? keys : keys.slice(0, 1);
   const rest = keys.length - shown.length;
@@ -478,7 +478,7 @@ export function Post({ post: p0, detail, line, under }) {
   // Quotes embed their target; a repost whose original the node lacks links to it.
   const quote = post === p0 || post.kind === 'quote' ? post.target || null : null;
   return html`<article class=${'post' + (detail ? ' detail' : '') + (line ? ' line' : '') + (post.hidden ? ' hidden-post' : '')} onClick=${open}
-      aria-label=${`${at(post.handle, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
+      aria-label=${`${handleOf(post, post.key)}: ${String(post.untrustedText || '').slice(0, 80)}`}>
     ${repost && html`<${Reposters} keys=${repost.reposters || [repost.key]} first=${repost}/>`}
     <div class="pbody">
       <a class="pav" href=${profileHref(post.key)} tabindex="-1" aria-hidden="true" data-hc=${post.key} onClick=${(e) => e.stopPropagation()}><${Avatar} p=${prof} size=${detail ? 44 : 40}/></a>
@@ -542,7 +542,7 @@ export function Composer({ mode = 'post', post, community, onDone, inline }) {
   const ph = mode === 'reply' ? 'Post your reply' : mode === 'quote' ? 'Add a comment' : community ? 'Post to this community' : 'What’s happening?';
   return html`<div class=${'composer' + (inline ? ' inline' : '')}>
     ${(mode === 'reply' || mode === 'quote') && post && !inline && html`<div class="ctxpost">
-      <${Avatar} p=${post} size=${20}/><b>${at(post.handle, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
+      <${Avatar} p=${post} size=${20}/><b>${handleOf(post, post.key)}</b><span class="muted clamp">${post.untrustedText}</span></div>`}
     <div class="crow">
       <${Avatar} p=${me?.profile} size=${40}/>
       <div class=${'cmain' + (dp.over ? ' dropping' : '')} ...${dp.zone}>

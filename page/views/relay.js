@@ -1,4 +1,5 @@
 // Relays in the feed: the Relay card on a Relay post (scheduled / live / ended), the live bar above Home, the
+import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // composer's Start / Schedule sheet and the deep-link page (#/relay/<id>).
 import { html, useApp, useState, useEffect, useMemo, useTool, Icon, Avatar, Modal, Confirm, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
 import { count, at } from '../lib/format.js';
@@ -9,7 +10,8 @@ import { Head } from './feeds.js';
 export { openStart };
 
 const KIND = { voice: ['relay', 'Voice'], video: ['video', 'Video'] };
-const nameOf = (p) => p?.author || (p?.handle ? '@' + p.handle : at(p?.handle, p?.key));
+const nameOf = (p) => sharedName(p, { atHandle: true });
+
 
 /** Small badges: kind, private, REC. */
 export function RelayBadges({ relay, live }) {
@@ -220,7 +222,7 @@ export function InvitePicker({ chosen, onChange, exclude, label = 'Invite people
     <input id="rs-inv" placeholder="Search people" value=${q} onInput=${(e) => setQ(e.target.value)} autocomplete="off"/>
     ${hits.length > 0 && html`<div class="inv-hits" role="listbox" aria-label="People">${hits.map((p) => html`<button type="button" role="option" key=${p.key} aria-selected=${chosen.includes(p.key)}
       onClick=${() => { onChange(chosen.includes(p.key) ? chosen.filter((x) => x !== p.key) : [...chosen, p.key].slice(0, 99)); setQ(''); }}>
-      <${Avatar} p=${p} size=${28}/><span class="grow"><b class="clamp">${p.untrustedName || at(p.handle, p.key)}</b><span class="muted sm clamp">${at(p.handle, p.key)}</span></span>
+      <${Avatar} p=${p} size=${28}/><span class="grow"><b class="clamp">${nameOf(p)}</b><span class="muted sm clamp">${handleOf(p, p.key)}</span></span>
       ${chosen.includes(p.key) && html`<${Icon} n="check"/>`}</button>`)}</div>`}
   </div>`;
 }

@@ -1,4 +1,5 @@
 // Lists and communities.
+import { handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Confirm, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
 import { Composer, ClosedBar } from './post.js';
@@ -118,7 +119,7 @@ function ListView({ id, by }) {
       : accts.length ? accts.map((a) => html`<div class="row member" key=${a.key}>${a.unknown
           ? html`<div class="acct compact"><${Avatar} p=${a} size=${40}/><div class="acct-m"><span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(a.key)}</span></div></div>`
           : html`<${Account} p=${a} compact/>`}
-          ${!theirs && html`<button class="iconbtn" aria-label=${'Remove ' + at(a.handle, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)
+          ${!theirs && html`<button class="iconbtn" aria-label=${'Remove ' + handleOf(a, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)
       : html`<${Empty} title="No accounts yet" sub=${theirs ? '' : 'Add accounts with Edit.'}/>`}
     ${edit && html`<${ListEdit} list=${x} onClose=${() => setEdit(false)}/>`}`;
 }

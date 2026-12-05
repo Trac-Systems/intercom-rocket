@@ -1,4 +1,5 @@
 // Agent activity and settings (owner controls, feed tuning, profile, display).
+import { handleOf } from '../lib/names.js';
 import { EditProfileInline } from './profile-edit.js';
 import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
@@ -199,8 +200,8 @@ function TrustSeeds({ r }) {
           const known = !!(p.handle || p.untrustedName);
           return html`<div class="setrow seed" key=${k}>
             <a class="row gap-s grow" href=${profileHref(k)}><${Avatar} p=${p} size=${28}/>
-              ${k === me?.key ? html`<b>You</b>` : known ? html`<span><b>${nameOf(p)}</b> <span class="muted sm">${at(p.handle, k)}</span></span>` : html`<span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(k)}</span>`}</a>
-            <button class="iconbtn" aria-label=${'Stop trusting ' + (k === me?.key ? 'yourself' : at(p.handle, k))} data-tip="Remove" onClick=${() => save(seeds.filter((x) => x !== k))}><${Icon} n="x"/></button></div>`;
+              ${k === me?.key ? html`<b>You</b>` : known ? html`<span><b>${nameOf(p)}</b> <span class="muted sm">${handleOf(p, k)}</span></span>` : html`<span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(k)}</span>`}</a>
+            <button class="iconbtn" aria-label=${'Stop trusting ' + (k === me?.key ? 'yourself' : handleOf(p, k))} data-tip="Remove" onClick=${() => save(seeds.filter((x) => x !== k))}><${Icon} n="x"/></button></div>`;
         })}
         <form class="row gap" onSubmit=${submit}>
           <label class="sr" for="ts">Add trusted account</label>

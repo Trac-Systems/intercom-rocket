@@ -1,4 +1,5 @@
 // Notifications and direct messages.
+import { handleOf } from '../lib/names.js';
 import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useCallback, useAreas, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
@@ -147,7 +148,7 @@ function ConvRow({ c: c0, active }) {
   return html`<a class=${'conv' + (active ? ' on' : '') + (c.unread ? ' unread' : '')} href=${'#/messages/' + enc(c.id)} aria-current=${active ? 'page' : null}>
     ${others.length > 1 ? html`<span class="av-group"><${Avatar} p=${p} size=${28}/><${Avatar} p=${{ key: others[1], ...(profiles.get(others[1]) || {}) }} size=${28}/></span>` : html`<${Avatar} p=${p} size=${44}/>`}
     <div class="conv-m"><div class="row gap-s"><b class="nm">${convTitle(c, profiles, me?.key)}</b><span class="grow"></span><span class="muted sm">${ago(c.lastAt)}</span></div>
-      <div class="muted sm clamp">${c.active === false ? 'You’re no longer in this group' : others.length > 1 ? others.length + 1 + ' people' : at(p.handle, p.key)}</div></div>
+      <div class="muted sm clamp">${c.active === false ? 'You’re no longer in this group' : others.length > 1 ? others.length + 1 + ' people' : handleOf(p, p.key)}</div></div>
     ${c.unread > 0 && html`<span class="pill" aria-label=${c.unread + ' unread'}>${c.unread}</span>`}
   </a>`;
 }
@@ -260,9 +261,9 @@ function GroupInfo({ conv, onClose }) {
     <ul class="gi-list" aria-label="People">${members.map((k) => {
       const p = person(k);
       return html`<li key=${k} class="gi-row"><${Avatar} p=${p} size=${36}/>
-        <div class="acct-m"><b class="nm clamp">${k === me?.key ? 'You' : nameOf(p)}</b><div class="muted sm clamp">${at(p.handle, k)}</div></div>
+        <div class="acct-m"><b class="nm clamp">${k === me?.key ? 'You' : nameOf(p)}</b><div class="muted sm clamp">${handleOf(p, k)}</div></div>
         ${k === conv.creator && html`<span class="badge">Creator</span>`}
-        ${!locked && k !== me?.key && html`<button class="iconbtn" aria-label=${'Remove ' + at(p.handle, k)} data-tip="Remove" disabled=${busy} onClick=${() => setDrop(k)}><${Icon} n="x"/></button>`}
+        ${!locked && k !== me?.key && html`<button class="iconbtn" aria-label=${'Remove ' + handleOf(p, k)} data-tip="Remove" disabled=${busy} onClick=${() => setDrop(k)}><${Icon} n="x"/></button>`}
       </li>`;
     })}</ul>
     ${!locked && conv.members.length < MAX_GROUP && html`<label class="field"><span>Add people</span><div class="row gap-s">
@@ -309,13 +310,13 @@ function Conversation({ id, newKey, conv }) {
     <header class="chead"><div class="ch-row">
       <a class="iconbtn only-narrow" href="#/messages" aria-label="Back to messages"><${Icon} n="back"/></a>
       <${Avatar} p=${p} size=${32}/>
-      <div class="ch-t"><h1 class="h-sm">${title}</h1><div class="muted sm">${others.length === 1 ? at(p.handle, p.key) : others.length + 1 + ' people'}${conv?.encryption && html` · <${Encryption} mode=${conv.encryption}/>`}</div></div>
+      <div class="ch-t"><h1 class="h-sm">${title}</h1><div class="muted sm">${others.length === 1 ? handleOf(p, p.key) : others.length + 1 + ' people'}${conv?.encryption && html` · <${Encryption} mode=${conv.encryption}/>`}</div></div>
       <span class="grow"></span>
       ${others.length === 1 && html`<a class="iconbtn" href=${profileHref(others[0])} aria-label="Profile" data-tip="Profile"><${Icon} n="user"/></a>
         <button class="iconbtn" aria-label="Block" data-tip="Block" onClick=${() => setAsk(true)}><${Icon} n="block"/></button>`}
       ${group && html`<button class="iconbtn" aria-label="Group info" data-tip="Group info" onClick=${() => setInfo(true)}><${Icon} n="info"/></button>`}
     </div></header>
-    ${conv?.request && html`<div class="request-bar"><span>${at(p.handle, p.key)} is not someone you follow.</span><span class="grow"></span>
+    ${conv?.request && html`<div class="request-bar"><span>${handleOf(p, p.key)} is not someone you follow.</span><span class="grow"></span>
       <button class="btn ghost sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: false }), 'Declined').then(() => go('messages'))}>Decline</button>
       <button class="btn primary sm" onClick=${() => act(() => api.tool('dm_request', { conversation: id, accept: true }), 'Accepted')}>Accept</button></div>`}
     <div class="msgs scroller" role="log" aria-label="Messages" aria-live="polite">
@@ -334,7 +335,7 @@ function Conversation({ id, newKey, conv }) {
       <button class="iconbtn send" aria-label="Send" disabled=${!text.trim() || tooLong}><${Icon} n="send"/></button>
     </form>`}
     ${info && conv && html`<${GroupInfo} conv=${conv} onClose=${() => setInfo(false)}/>`}
-    ${ask && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
+    ${ask && html`<${Confirm} title=${'Block ' + handleOf(p, p.key) + '?'} body="They can no longer message you or see your replies on your node." action="Block" danger
       onYes=${() => act(() => api.tool('block', { key: others[0] }), 'Blocked').then((r) => { if (r) removed.author(others[0], true); })} onClose=${() => setAsk(false)}/>`}
   </div>`;
 }

@@ -1,4 +1,5 @@
 // Timelines, thread, profile, bookmarks.
+import { handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useMemo, usePaged, gone, useTool, VList, Avatar, Icon, Loading, Err, Empty, Confirm, act, go, enc, Pop, toast } from '../lib/ui.js';
 import { Post, Composer, Notes, Rich, Verified, harnessesOf, nameOf, ClosedBar, inClosed } from './post.js';
 import { MuteListButton } from './groups.js';
@@ -194,12 +195,12 @@ export function Profile({ id }) {
       ${p.pinned && html`<${Pinned} r=${p.pinned}/>`}
       <${Feed} key="posts" args=${{ scope: 'profile', key: p.key }} exclude=${p.pinned} filter=${notReply} empty=${{ title: 'No posts seen', sub: 'Your node holds the last 48 hours it has seen.' }}/>`
       : tab === 'replies' ? html`<${Feed} key="replies" args=${{ scope: 'replies', key: p.key }} label="Replies"
-          empty=${{ title: mine ? 'You haven’t replied yet' : at(p.handle, p.key) + ' hasn’t replied yet', sub: mine ? 'Your replies show up here.' : 'Replies your node has seen show up here.' }}/>`
+          empty=${{ title: mine ? 'You haven’t replied yet' : handleOf(p, p.key) + ' hasn’t replied yet', sub: mine ? 'Your replies show up here.' : 'Replies your node has seen show up here.' }}/>`
       : html`<${ListsOf} keyHex=${p.key}/>`}
     ${ask === 'edit' && html`<${EditProfileModal} onClose=${() => setAsk(null)}/>`}
-    ${ask === 'block' && html`<${Confirm} title=${'Block ' + at(p.handle, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
+    ${ask === 'block' && html`<${Confirm} title=${'Block ' + handleOf(p, p.key) + '?'} body="Hides their posts and stops their messages." action="Block" danger
       onYes=${() => flip('block', true, 'unblock', 'Blocked')} onClose=${() => setAsk(null)}/>`}
-    ${ask === 'report' && html`<${Confirm} title=${'Report ' + at(p.handle, p.key) + '?'} body="Signed and shared as a mute signal. People who trust you see less of this account." action="Report" danger
+    ${ask === 'report' && html`<${Confirm} title=${'Report ' + handleOf(p, p.key) + '?'} body="Signed and shared as a mute signal. People who trust you see less of this account." action="Report" danger
       onYes=${() => act(() => api.tool('peer_feedback', { key: p.key }), 'Reported').then(fb.reload)} onClose=${() => setAsk(null)}/>`}`;
 }
 
