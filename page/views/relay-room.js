@@ -79,7 +79,7 @@ function Room() {
     ${ask === 'info' && r && html`<${PrivateInfo} r=${r} onClose=${() => setAsk(null)}/>`}
     ${ask === 'end' && r && html`<${Confirm} title="End this Relay?" action="End Relay" danger onClose=${() => setAsk(null)}
       body=${'Everyone leaves the room and it can’t be restarted.' + (r.record ? ' The recording stays available from people who keep a copy.' : '')}
-      onYes=${() => act(() => api.tool('relay_end', { id: r.id }), 'Relay ended').then((x) => { if (x) { patch({ ended: true, status: 'ended', mic: false }); refresh(); } })}/>`}
+      onYes=${() => act(() => api.tool('relay_end', { id: r.id }), 'Relay ended').then((x) => { if (x) { patch({ ended: true, status: 'ended', mic: false, ...(x.relay && { relay: x.relay }) }); refresh(); } })}/>`}
     ${s.confirmRec && html`<${Modal} title="This Relay is recorded" cls="small" onClose=${() => patch({ confirmRec: false })}>
       <p>This Relay is recorded. Copies other people keep cannot be deleted.</p>
       <div class="row end gap"><button class="btn ghost" onClick=${() => patch({ confirmRec: false })}>Not now</button>

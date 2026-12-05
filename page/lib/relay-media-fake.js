@@ -34,7 +34,7 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
   const granted = { mic: false, camera: false };
   const device = { mic: 'default', camera: 'facetime' };
   const canvases = new Map();
-  let relay = null, lastMuted = false, since = 0, pollT = 0, levelT = 0, drawT = 0, liveT = 0, gen = 0;
+  let relay = null, lastMuted = false, since = null, pollT = 0, levelT = 0, drawT = 0, liveT = 0, gen = 0;
 
   const on = (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); return () => listeners.get(type)?.delete(fn); };
   const off = (type, fn) => listeners.get(type)?.delete(fn);
@@ -115,8 +115,9 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
     ctx.fillRect(w / 2 - Math.min(w, h) * 0.26, h * 0.62, Math.min(w, h) * 0.52, h * 0.5);
     ctx.fillStyle = 'rgba(255,255,255,.92)';
     ctx.font = `600 ${Math.max(12, Math.round(h / 14))}px system-ui, sans-serif`;
-    ctx.textAlign = 'left';
-    ctx.fillText(nameOf(key), Math.round(h / 20), h - Math.round(h / 20));
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(nameOf(key), w - Math.round(h / 20), Math.round(h / 20));
   }
   function drawAll() {
     const t = now() / 1000;
@@ -136,7 +137,7 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
   async function join(id) {
     if (state.relayId) leave();
     const my = ++gen;
-    state.relayId = id; since = 0;
+    state.relayId = id; since = null;
     setStatus('connecting');
     if (config().join === 'error') { state.relayId = null; setStatus('idle'); const e = { code: 'unavailable', message: 'Could not reach this Relay' }; emit('error', e); throw e; }
     let d;

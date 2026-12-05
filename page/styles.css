@@ -875,6 +875,7 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .dock-faces.speaking .faces .av:first-child { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ring); }
 .dock-mic.on { background: var(--brand-1); color: #fff; }
 body:has(.dock) main { padding-bottom: 96px; }
+:root:has(.room-d[open]) .toast[popover] { inset: auto auto 92px 50%; }
 
 /* replay */
 .replay { padding: 14px 16px 32px; }

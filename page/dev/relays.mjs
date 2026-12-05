@@ -69,9 +69,9 @@ export function addRelays(w, change) {
       ...(r.startsAt && { startsAt: r.startsAt }), ...(r.startedAt && { startedAt: r.startedAt }), ...(r.endedAt && { endedAt: r.endedAt }),
       record: r.record, allowAgentComments: r.allowAgentComments, speakRequests: r.speakRequests,
       ...(r.post && { post: r.post }), pinned: r.pinned, reminder: r.reminder, reminderCount: r.reminderCount,
-      me: { role, requested: r.requested, muted: r.muted.has(me), camera: r.camera.has(me), invited: r.invited.has(me), keeping: r.keeping, removed: r.removed.has(me) },
+      me: { key: me, role, requested: r.requested, muted: r.muted.has(me), camera: r.camera.has(me), invited: r.invited.has(me), keeping: r.keeping, removed: r.removed.has(me) },
       ...(r.recording && { recording: { ...r.recording, kept: r.keeping } }),
-      // Not in contract §1 yet: the host's request queue (O1 report).
+      // Not in contract §1 yet (O1 report): `me.key` above, `muted`/`camera` on stage people, the host's request queue.
       ...(mod(r) && { requests: r.requests.map((k) => person(k, r)) }),
       ...(r.audience === 'private' && member(r) && { private: { members: r.members.map((k) => person(k, r)), memberCount: r.members.length, epoch: 3 } }),
     };
@@ -329,9 +329,9 @@ export function addRelays(w, change) {
     /** Fixture only: room events for the fake media engine. */
     relay_dev_events(a) {
       const q = events.get(a.id) || [];
-      const since = a.since || 0;
-      // A fresh join starts from now: old reactions do not replay.
-      if (!since) return { events: [], seq };
+      // A fresh join (`since` null) starts from now: old reactions do not replay.
+      if (a.since == null) return { events: [], seq };
+      const since = a.since;
       return { events: q.filter((x) => x.seq > since).map((x) => x.ev), seq };
     },
 
