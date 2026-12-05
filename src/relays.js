@@ -1,0 +1,1507 @@
+import { randomBytes } from 'node:crypto';
+import { RelayTopicPrivacy } from './relay-topic-privacy.js';
+import { RelayRoom, issueJoinToken, revokeJoinTokens, takeJoinToken } from './relay-room.js';
+import { RelayComments } from './relay-comments.js';
+import { RelayRecordings } from './relay-recordings.js';
+import { PUBLIC } from './network.js';
+import { shareUrl } from './share-link.js';
+import { ApiError, DAY, fields, id as eventId, iso, key, keys, object, requireThat, short } from './shared.js';
+import {
+  MAX_BLOCKS, MAX_EPOCH, MAX_MEMBERS, MAX_PRESENCE, MAX_REQUESTS, MAX_TERMS, PUBLIC_TYPE, RELAY_PREFIX,
+  RETENTION, ROOM_TYPE, active, audiences, b64, bytes, emojis, freshRevision, issueDelegation, kinds, makeId,
+  mediaTypes, open, randomKey, readJson, ref, relayChannel, relaySubkey, requests, seal, serial,
+  terminal, uint, validMeta, validSnapshot,
+} from './relay-wire.js';
+
+export { RelayRoom, takeJoinToken } from './relay-room.js';
+
+const MAX_RELAYS = 2048;
+const MAX_AUTHOR = 24;
+const MAX_REMINDERS = 512;
+const MAX_WAITING_COMMANDS = 16;
+const MAX_ROOM_AGE = DAY;
+const CHANNEL_RETRY_MS = 1000;
+const COMMENT_WAIT_MS = 6000;
+const COMMENT_WATCH_LIMIT = 2;
+const COMMENT_PENDING_LIMIT = 4;
+const COMMENT_PAYLOADS = ['comment', 'comment_page'];
+const COMMENT_FIRST_PAGE = [Number.MAX_SAFE_INTEGER, ''];
+const timingDefaults = {
+  tick: 1000, presence: 5000, missed: 17000, reconnect: 180000, publicHeartbeat: 60000,
+  publicExpiry: 135000, command: 7000,
+};
+
+const emptyBody = meta => ({
+  meta, cohosts: [], speakers: [], muted: [], members: [], memberEpochs: [], invited: [], blocked: [], requests: [], pinned: [],
+});
+const readyControl = (room, channel) => room.joined && room.channel === channel && !room.awaitingEpoch;
+const manager = role => role === 'host' || role === 'cohost';
+const canSpeak = role => manager(role) || role === 'speaker';
+const without = (items, member) => items.filter(key => key !== member);
+const memberLimit = (data, member) => data.meta.audience === 'public' || data.members.includes(member);
+const comparePresence = (a, b) => a[1].at - b[1].at || a[0].localeCompare(b[0]);
+
+function snapshot(data) {
+  const { meta, cohosts, speakers, muted, members, memberEpochs, invited, blocked, requests, pinned, next } = data;
+  return { meta, cohosts, speakers, muted, members, memberEpochs, invited, blocked, requests, pinned, next };
+}
+
+function startsAt(value, now) {
+  requireThat(typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value),
+  'invalid_argument', 'Choose an ISO date and time with a time zone');
+  const date = Date.parse(value);
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number);
+  const calendar = new Date(value.slice(0, 10) + 'T00:00:00.000Z');
+  requireThat(Number.isFinite(date) && calendar.getUTCFullYear() === year && calendar.getUTCMonth() === month - 1 &&
+    calendar.getUTCDate() === day && Number(value.slice(11, 13)) < 24 && date >= now && date <= now + RETENTION,
+  'invalid_argument', 'Choose a start time within the next 30 days');
+  return iso(date);
+}
+
+function localRead(value, secret, aad) {
+  const raw = open(Buffer.from(value, 'base64url'), secret, aad);
+  return raw && readJson(raw);
+}
+
+export class Relays {
+  #queue = Promise.resolve();
+  #pending = new Map();
+  #commentWatch = new Map();
+  #replay = 0;
+  #lastReplay = new Map();
+  #lastPrune = -Infinity;
+  #tickQueued = false;
+  #pendingControl = 0;
+  #closed = false;
+  #lastCatalogChange = -Infinity;
+  #listChanges = false;
+
+  constructor({ service, wallet, transport, timing }) {
+    this.service = service;
+    this.me = service.me;
+    this.sql = service.sql;
+    this.now = service.now;
+    this.log = service.log;
+    this.network = service.network;
+    this.transport = transport;
+    this.direct = service.direct;
+    this.wallet = wallet;
+    this.timing = { ...timingDefaults, ...timing };
+    this.storageKey = relaySubkey(wallet.secretKey.subarray(0, 32), 'local');
+    this.privacy = new RelayTopicPrivacy(transport);
+    this.recordings = new RelayRecordings(this);
+    this.thread = new RelayComments(this);
+  }
+
+  start() {
+    this.privacy.start();
+    this.recordings.start();
+    this.timer = setInterval(() => {
+      if (this.#tickQueued) return;
+      this.#tickQueued = true;
+      this.#run(() => this.tick()).catch(this.log).finally(() => { this.#tickQueued = false; });
+    }, this.timing.tick).unref();
+  }
+
+  async close() {
+    clearInterval(this.timer);
+    this.#closed = true;
+    await this.#queue;
+    for (const [channel, watch] of this.#commentWatch) {
+      for (const finish of watch.pending.values()) finish('conflict');
+      await this.#leaveChannel(channel);
+    }
+    this.#commentWatch.clear();
+    if (this.room) await this.#leave(this.room, { announce: false });
+    await this.recordings.close();
+    this.privacy.close();
+    this.storageKey.fill(0);
+  }
+
+  #run(operation) {
+    const next = this.#queue.then(() => {
+      requireThat(!this.#closed, 'conflict', 'Rocket is shutting down');
+      return operation();
+    });
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  #emit(room, type, fields = {}) {
+    room.emit('event', { relay: room.id, type, ...fields });
+  }
+
+  #change(...other) {
+    this.service.changed('relays', ...other);
+  }
+
+  #notify(data, kind, by, suffix) {
+    const relay = data.meta.id;
+    this.service.notify({ id: relay + '/' + kind + '/' + suffix, kind, key: by, ts: this.now(), relay });
+    this.#change('notifications');
+  }
+
+  #read(row) {
+    if (!row) return null;
+    const data = row.audience === 'private' ? localRead(row.body, this.storageKey, row.id) : readJson(row.body);
+    return data && { ...data, touched: row.touched };
+  }
+
+  row(relay) {
+    if (this.room?.id === relay) return this.room.data;
+    return this.#read(this.sql('SELECT * FROM rocket_relays WHERE id=?').get(relay));
+  }
+
+  #get(relay) {
+    const data = this.row(relay);
+    requireThat(data && !data.removed && !this.service.blocked(data.meta.origin) &&
+      !this.service.blocked(data.meta.root), 'not_found', 'Unknown Relay');
+    return data;
+  }
+
+  #room(relay) {
+    const data = this.#get(relay);
+    requireThat(this.room?.id === data.meta.id && this.room.joined, 'conflict', 'Join the Relay first');
+    return this.room;
+  }
+
+  roomFor(relay) { return this.room?.id === relay && this.room.joined ? this.room : null; }
+  takeJoinToken(token) { return takeJoinToken(token, this); }
+
+  #reserve(meta) {
+    if (this.sql('SELECT 1 FROM rocket_relays WHERE id=?').get(meta.id)) return true;
+    if (this.sql('SELECT 1 FROM rocket_relays WHERE origin=? LIMIT 1 OFFSET ?').get(meta.origin, MAX_AUTHOR - 1)) return false;
+    return !this.sql('SELECT 1 FROM rocket_relays LIMIT 1 OFFSET ?').get(MAX_RELAYS - 1);
+  }
+
+  #save(data, envelope) {
+    const { meta } = data;
+    const { touched, ...saved } = data;
+    const body = meta.audience === 'private' ?
+      seal(Buffer.from(serial(saved)), this.storageKey, meta.id).toString('base64url') : serial(saved);
+    const at = Math.max(envelope?.ts ?? 0, touched ?? 0, this.now());
+    const expires = (meta.endedAt ? Date.parse(meta.endedAt) : Math.max(at, meta.startsAt ? Date.parse(meta.startsAt) : 0)) + RETENTION;
+    const result = this.sql(`INSERT INTO rocket_relays(id,origin,audience,touched,expires,post_key,post_id,body,envelope,delivery_pending)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched,expires=excluded.expires,
+      body=excluded.body,envelope=coalesce(excluded.envelope,envelope),delivery_pending=excluded.delivery_pending`).run(meta.id, meta.origin, meta.audience, at, expires,
+      meta.post?.key ?? null, meta.post?.id ?? null, body, envelope ? serial(envelope) : null, +!!data.deliveryPending);
+    if (result.changes) data.touched = at;
+    return data;
+  }
+
+  #currentState(data, room) {
+    const { meta } = data;
+    if (!active(meta.state)) return meta.state;
+    const now = this.now();
+    const loss = room?.lostRootAt ?? (room || meta.root === this.me && this.room?.id === meta.id ? undefined :
+      (data.statusAt ?? data.touched) + (meta.state === 'reconnecting' ? 0 : this.timing.publicExpiry));
+    if (loss === undefined || loss > now) return meta.state;
+    return loss + this.timing.reconnect <= now ? 'ended' : 'reconnecting';
+  }
+
+  #person(key, authorOverride) {
+    const profile = this.service.social.profile(key);
+    const handle = profile?.handle ?? key.slice(0, 12);
+    return { key, handle, author: profile?.name ?? handle, ...(profile?.avatar && { avatar: profile.avatar }),
+      ...(profile?.verified && { verified: true }), ...(authorOverride && { authorKind: authorOverride }) };
+  }
+
+  #listeners(room) {
+    const { data } = room;
+    const stage = new Set([data.meta.root, ...data.cohosts, ...data.speakers, ...data.blocked]);
+    return [...room.presence.keys()].filter(member => !stage.has(member));
+  }
+
+  view(data, room = this.roomFor(data.meta.id)) {
+    const { meta } = data;
+    const { id, title, kind, audience, startsAt, startedAt, endedAt, record, allowAgentComments, speakRequests, post } = meta;
+    const state = this.#currentState(data, room);
+    const listeners = room && active(state) ? this.#listeners(room) : [];
+    const reminder = !!this.sql('SELECT 1 FROM rocket_relay_reminders WHERE relay=?').get(id);
+    const role = room?.role(this.me) ?? (meta.root === this.me ? 'host' : 'none');
+    const recording = record && this.recordings.view(data);
+    return {
+      id, title, kind, audience, state, host: this.#person(meta.root), cohosts: data.cohosts.map(member => this.#person(member)),
+      speakers: data.speakers.map(member => this.#person(member)), listenerCount: listeners.length,
+      listenersPreview: listeners.slice(0, 12).map(member => this.#person(member)), ...(startsAt && { startsAt }),
+      ...(startedAt && { startedAt }), ...(endedAt && { endedAt }), record, allowAgentComments, speakRequests,
+      ...(post && { post }), pinned: data.pinned, reminder, reminderCount: 0,
+      me: { role, requested: data.requests.includes(this.me), muted: data.muted.includes(this.me), camera: false,
+        invited: meta.root === this.me || !!data.invitedMe || data.members.includes(this.me) || data.invited.includes(this.me),
+        keeping: !!recording?.kept, removed: !!data.removed || data.blocked.includes(this.me) },
+      ...(recording && { recording }),
+      ...(audience === 'private' && { private: { members: data.members.map(member => this.#person(member)),
+        memberCount: data.members.length, epoch: meta.epoch } }),
+    };
+  }
+
+  forPost({ key, id }) {
+    const row = this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=?').get(key, id);
+    if (!row) return undefined;
+    const data = this.row(row.id);
+    return data && this.view(data);
+  }
+
+  list({ scope, before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
+    const relays = [];
+    for (const row of this.sql('SELECT * FROM rocket_relays WHERE touched<? ORDER BY touched DESC,id DESC').iterate(before)) {
+      const data = this.room?.id === row.id ? this.room.data : this.#read(row);
+      if (!data || data.removed && scope !== 'kept' || this.service.blocked(data.meta.origin) ||
+          this.service.blocked(data.meta.root)) continue;
+      const state = this.#currentState(data, this.roomFor(row.id));
+      if (scope === 'mine' ? data.meta.origin !== this.me && data.meta.root !== this.me && !data.invitedMe :
+          scope === 'kept' ? !this.recordings.view(data).kept : scope === 'live' ? !active(state) : state !== scope) continue;
+      relays.push(this.view(data));
+      if (relays.length >= limit) break;
+    }
+    return { relays };
+  }
+
+  show({ id }) {
+    const data = this.#get(id);
+    this.recordings.observe(data);
+    return { relay: this.view(data) };
+  }
+
+  checkReply({ key, id }) {
+    const row = this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=?').get(key, id);
+    if (row) requireThat(this.row(row.id)?.meta.allowAgentComments, 'forbidden', 'Agent comments are disabled for this Relay');
+  }
+
+  async #create(args, caller, scheduled) {
+    const { title, kind, audience = 'public', record = false, allowAgentComments = true, speakRequests = 'everyone',
+      invite = [] } = args;
+    requireThat(short(title, 70) && kinds.includes(kind) && audiences.includes(audience) && requests.includes(speakRequests),
+      'invalid_argument', 'Choose a title, Relay kind, audience and speak request setting');
+    requireThat(caller.kind === 'owner' || audience === 'public', 'forbidden', 'Agents may schedule public Relays');
+    const now = this.now();
+    const nonce = randomBytes(16).toString('base64url');
+    const meta = { id: makeId(this.me, nonce), origin: this.me, nonce, root: this.me, terms: [], title: title.trim(), kind,
+      audience, state: scheduled ? 'scheduled' : 'live', record, allowAgentComments, speakRequests, rev: 1,
+      epoch: audience === 'private' ? 1 : 0,
+      ...(scheduled ? { startsAt: startsAt(args.startsAt, now) } : { startedAt: iso(now) }) };
+    requireThat(this.#reserve(meta), 'rate_limited', 'Relay storage is full');
+    const data = emptyBody(meta);
+    if (audience === 'private') {
+      this.#setKey(data, randomKey());
+      data.members = [this.me];
+      data.memberEpochs = [meta.epoch];
+      data.memberSince = meta.epoch;
+    } else if (caller.kind !== 'owner') this.service.permit(caller, 'posting');
+    if (invite.length) this.#addInvitees(data, invite);
+    const room = scheduled ? null : await this.#activate(data);
+    try {
+      if (audience === 'public') {
+        const link = shareUrl({ kind: 'relay', id: meta.id });
+        const time = scheduled ? meta.startsAt.replace('T', ' ').slice(0, 16) + ' UTC' : null;
+        const text = '🎙 Relay: ' + meta.title + (scheduled ? ' · ' + time : ' · Live') + ' ' + link;
+        meta.post = (await this.service.publish({ text, card: false }, caller)).post;
+      }
+      this.#saveWithDelivery(data, invite, { invite: true });
+    } catch (error) {
+      if (room) await this.#leave(room, { announce: false });
+      throw error;
+    }
+    if (room) this.#begin(room);
+    else {
+      this.#publish(data);
+      this.#change('feed');
+    }
+    return { relay: this.view(data) };
+  }
+
+  schedule(args, caller) { return this.#run(() => this.#create(args, caller, true)); }
+
+  startRelay(args, caller) {
+    return this.#run(async () => {
+      if (!args.id) return this.#create(args, caller, false);
+      const old = this.#get(args.id);
+      this.#host(old);
+      requireThat(old.meta.state === 'scheduled', 'conflict', 'This Relay is already started or closed');
+      requireThat((args.audience === undefined || args.audience === old.meta.audience) &&
+        (args.kind === undefined || args.kind === old.meta.kind), 'conflict', 'A scheduled Relay keeps its kind and audience');
+      const data = structuredClone(old);
+      const invite = args.invite ?? [];
+      this.#patchMeta(data.meta, args);
+      if (invite.length) this.#addInvitees(data, invite);
+      Object.assign(data.meta, { state: 'live', startedAt: iso(this.now()), rev: data.meta.rev + 1 });
+      const room = await this.#activate(data);
+      try {
+        this.#saveWithDelivery(data, data.meta.audience === 'private' ? without(data.members, this.me) : invite,
+          { invite: invite.length > 0 });
+      } catch (error) {
+        await this.#leave(room, { announce: false });
+        throw error;
+      }
+      this.#begin(room);
+      return { relay: this.view(data) };
+    });
+  }
+
+  #saveWithDelivery(data, recipients, options) {
+    this.service.store.transaction(() => {
+      this.#deliver(data, recipients, options);
+      this.#save(data);
+    });
+  }
+
+  #begin(room) {
+    const { data } = room;
+    if (data.meta.record) {
+      this.#rememberRecordingKey(data);
+      this.recordings.begin(data);
+      this.#save(data);
+    }
+    this.#broadcastState(room);
+    this.#publish(data);
+    this.#fireReminders();
+    this.#change('feed');
+  }
+
+  #host(data) {
+    requireThat(data.meta.root === this.me, 'forbidden', 'Only the Relay host can do this');
+  }
+
+  #patchMeta(meta, { title, startsAt: start, record, allowAgentComments, speakRequests }) {
+    requireThat(title === undefined || short(title, 70), 'invalid_argument', 'Invalid Relay title');
+    if (start !== undefined) meta.startsAt = startsAt(start, this.now());
+    if (title !== undefined) meta.title = title.trim();
+    if (record !== undefined) meta.record = record;
+    if (allowAgentComments !== undefined) meta.allowAgentComments = allowAgentComments;
+    if (speakRequests !== undefined) meta.speakRequests = speakRequests;
+  }
+
+  edit({ id, ...args }) {
+    return this.#run(() => {
+      const current = this.#get(id);
+      this.#host(current);
+      const data = structuredClone(current);
+      const { meta } = data;
+      requireThat(!terminal(meta.state), 'conflict', 'This Relay is closed');
+      requireThat(meta.state === 'scheduled' || args.startsAt === undefined && args.record === undefined,
+        'conflict', 'Start time and recording can only change before the Relay starts');
+      this.#patchMeta(meta, args);
+      meta.rev++;
+      this.#saveWithDelivery(data, meta.audience === 'private' ? without(data.members, this.me) : []);
+      Object.assign(current, data);
+      const room = this.roomFor(id);
+      if (room) this.#stateChanged(room, 'state');
+      this.#publish(data);
+      this.#change('feed');
+      return { relay: this.view(data) };
+    });
+  }
+
+  cancel({ id }) { return this.#run(() => this.#finish(this.#get(id), 'cancelled')); }
+  end({ id }) { return this.#run(() => this.#finish(this.#get(id), 'ended')); }
+
+  async #finish(data, state) {
+    this.#host(data);
+    requireThat(state === 'cancelled' ? data.meta.state === 'scheduled' : active(data.meta.state),
+      'conflict', 'The Relay is in the wrong state');
+    const room = this.roomFor(data.meta.id);
+    if (data.meta.record && state === 'ended') this.recordings.finish(data);
+    Object.assign(data.meta, { state, endedAt: iso(this.now()) });
+    this.#revise(data, 'ended');
+    this.#publish(data);
+    if (data.meta.audience === 'private') this.#deliverTerminal(data);
+    if (room) await this.#leave(room, { announce: false });
+    this.#change('feed');
+    return { relay: this.view(data) };
+  }
+
+  #deliverTerminal(data) {
+    try {
+      data.deliveryPending = undefined;
+      this.#saveWithDelivery(data, without(data.members, this.me));
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 'rate_limited') this.log(error);
+      data.deliveryPending = true;
+      this.#save(data);
+    }
+  }
+
+  #publish(data) {
+    if (data.meta.audience !== 'public' || data.meta.root !== this.me) return;
+    if (this.roomFor(data.meta.id)) this.room.lastPublished = this.now();
+    const envelope = this.transport.sendEnvelope(PUBLIC, { t: PUBLIC_TYPE, v: 1, meta: data.meta });
+    if (envelope) {
+      data.statusAt = envelope.ts;
+      this.#save(data, envelope);
+    }
+  }
+
+  publicWant(author) {
+    const now = this.now();
+    if (now - (this.#lastReplay.get(author) ?? -Infinity) < 45_000) return;
+    const rows = this.sql(`SELECT envelope FROM rocket_relays WHERE envelope IS NOT NULL
+      AND (json_extract(envelope,'$.from')=? OR id IN
+        (SELECT relay FROM rocket_relay_recordings WHERE kept=1 AND count>0))
+      ORDER BY touched DESC,id LIMIT 12 OFFSET ?`).all(this.me, this.#replay);
+    this.#replay = rows.length === 12 ? this.#replay + 12 : 0;
+    if (!rows.length) return;
+    if (this.#lastReplay.size >= 128) this.#lastReplay.delete(this.#lastReplay.keys().next().value);
+    this.#lastReplay.set(author, now);
+    for (const row of rows) this.transport.rebroadcast(readJson(row.envelope));
+  }
+
+  receivePublic({ from, message, ts, ...rest }) {
+    if (from === this.me || this.service.manuallyBlocked(from) || message.v !== 1 || !validMeta(message.meta, this.now())) return;
+    const { meta } = message;
+    if (meta.audience !== 'public' || meta.root !== from || !this.#reserve(meta)) return;
+    const old = this.row(meta.id);
+    if (!freshRevision(old?.meta, meta) || old && meta.terms.length === old.meta.terms.length &&
+        (meta.rev < old.meta.rev || meta.rev === old.meta.rev && ts <= (old.statusAt ?? 0))) return;
+    if (this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=? AND id<>?').get(meta.post.key, meta.post.id, meta.id)) return;
+    const room = this.roomFor(meta.id);
+    // The full room snapshot carries the authenticated role and membership state for a joined node.
+    if (room && !this.#fromRoot(room, meta, from)) return;
+    if (room && !terminal(meta.state)) {
+      room.data.statusAt = ts;
+      this.#save(room.data, { from, message, ts, ...rest });
+      return;
+    }
+    const data = { ...(old ?? emptyBody(meta)), meta, statusAt: ts };
+    this.#save(data, { from, message, ts, ...rest });
+    if (room && terminal(meta.state)) {
+      room.data = data;
+      this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+    }
+    if (!old || old.meta.rev !== meta.rev || old.meta.state !== meta.state) this.#change('feed');
+  }
+
+  #validateInvite(invite) {
+    requireThat(keys(invite, MAX_MEMBERS) && invite.length && invite.every(member =>
+      member !== this.me && !this.service.blocked(member)), 'invalid_argument', 'Choose distinct, unblocked invitees');
+  }
+
+  invite({ id, keys: invite }) {
+    return this.#run(() => {
+      const data = this.#get(id);
+      this.#host(data);
+      requireThat(!terminal(data.meta.state), 'conflict', 'This Relay is closed');
+      this.#invite(data, invite);
+      return { relay: this.view(data) };
+    });
+  }
+
+  #addInvitees(data, invite) {
+    this.#validateInvite(invite);
+    requireThat(!invite.some(member => data.blocked.includes(member)), 'forbidden', 'A Relay invitee is blocked');
+    const privateRelay = data.meta.audience === 'private';
+    const list = privateRelay ? data.members : data.invited;
+    for (const member of invite) {
+      if (list.includes(member)) continue;
+      list.push(member);
+      if (privateRelay) data.memberEpochs.push(data.meta.epoch);
+    }
+    requireThat(list.length <= MAX_MEMBERS, 'conflict', 'This Relay has reached its invitation limit');
+  }
+
+  #invite(data, invite) {
+    const next = structuredClone(data);
+    this.#addInvitees(next, invite);
+    next.meta.rev++;
+    this.#saveWithDelivery(next, invite, { invite: true });
+    Object.assign(data, next);
+    const room = this.roomFor(data.meta.id);
+    if (room) this.#broadcastState(room);
+    this.#change();
+  }
+
+  #setKey(data, secret, future) {
+    data.secret = secret;
+    const seed = Buffer.from(secret, 'base64url');
+    data.recordTopic ??= relaySubkey(seed, 'recording-topic').toString('base64url');
+    seed.fill(0);
+    if (data.meta.record) this.#rememberRecordingKey(data);
+    if (future) data.awaitingSince = undefined;
+  }
+
+  #rememberRecordingKey(data) {
+    if (!data.secret) return;
+    data.recordKeys ??= {};
+    const seed = Buffer.from(data.secret, 'base64url');
+    data.recordKeys[data.meta.epoch] = {
+      recording: relaySubkey(seed, 'recording').toString('base64url'),
+      media: relaySubkey(seed, 'media').toString('base64url'),
+    };
+    seed.fill(0);
+  }
+
+  #revoke(data) {
+    data.removed = true;
+    data.invitedMe = false;
+    data.secret = undefined;
+    if (!this.recordings.retained(data.meta.id)) data.recordKeys = undefined;
+    data.members = [];
+    data.memberEpochs = [];
+  }
+
+  #deliver(data, recipients, { invite = false, removed = [], left = [], replace = false } = {}) {
+    const { meta, secret, recordTopic } = data;
+    if (!recipients.length && !removed.length && !left.length && !replace) return;
+    const shared = { meta, ...(secret && { secret, recordTopic }), ...(invite && { invite: true }) };
+    this.direct.queueRelay(meta.id, [
+      ...recipients.map(member => [member, { ...shared,
+        ...(secret && { since: data.memberEpochs[data.members.indexOf(member)] ?? meta.epoch }),
+      }]),
+      ...removed.map(member => [member, { meta, removed: true }]),
+      ...left.map(member => [member, { meta, left: true }]),
+    ], { replace });
+  }
+
+  receiveInvite(body, from) {
+    if (this.#closed || !fields(body, ['meta', 'secret', 'recordTopic', 'since', 'invite', 'removed', 'left']) ||
+        !validMeta(body.meta, this.now()) || body.meta.root !== from || this.service.blocked(from)) return false;
+    const { meta, secret, recordTopic, since, removed, left, invite } = body;
+    if ([invite, removed, left].some(value => value !== undefined && value !== true) || removed && left ||
+        !this.#reserve(meta)) return false;
+    const old = this.row(meta.id);
+    if (old && !freshRevision(old.meta, meta)) return true;
+    if ((removed || left) && (secret !== undefined || recordTopic !== undefined || since !== undefined || !old)) return !!(removed || left);
+    if (meta.audience === 'private' && !removed && !left && (!b64(secret, 32) || !b64(recordTopic, 32) || !uint(since, meta.epoch) || !since ||
+        old?.recordTopic && recordTopic !== old.recordTopic || old?.secret && old.meta.epoch === meta.epoch && old.secret !== secret)) return false;
+    if (meta.audience === 'public' && (secret !== undefined || recordTopic !== undefined || since !== undefined || removed || left)) return false;
+    if (meta.post && this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=? AND id<>?')
+      .get(meta.post.key, meta.post.id, meta.id)) return false;
+    if (old?.removed && old.meta.epoch >= meta.epoch && !invite) return true;
+    const room = this.roomFor(meta.id);
+    if (room && !this.#fromRoot(room, meta, from)) return false;
+    const rotate = !!room && (room.epoch !== meta.epoch || room.awaitingEpoch);
+    const data = { ...(old ?? emptyBody(meta)), meta, touched: this.now() };
+    if (removed || left) {
+      this.#revoke(data);
+      this.#save(data);
+      if (room) this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+      this.#change();
+      return true;
+    }
+    const notify = !old || !old.invitedMe && invite;
+    if (secret) {
+      data.recordTopic = recordTopic;
+      if (!data.secret || old.meta.epoch !== meta.epoch) this.#setKey(data, secret, true);
+      else if (data.meta.record && !data.recordKeys?.[data.meta.epoch]) this.#rememberRecordingKey(data);
+      const admissions = new Map(data.members.map((member, index) => [member, data.memberEpochs[index]]));
+      admissions.set(meta.root, admissions.get(meta.root) ?? since);
+      admissions.set(this.me, since);
+      data.members = [...admissions.keys()];
+      data.memberEpochs = [...admissions.values()];
+      data.memberSince = since;
+    }
+    data.invitedMe = true;
+    data.removed = false;
+    this.#save(data);
+    if (room) {
+      const priorRoot = room.rootKey();
+      room.data = data;
+      if (priorRoot !== meta.root) {
+        room.lostRootAt = undefined;
+        room.lastRoot = this.now();
+      }
+      if (terminal(meta.state)) this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+      else if (rotate) {
+        room.awaitingEpoch = true;
+        this.#run(() => this.#moveChannel(room)).catch(this.log);
+      }
+    }
+    if (notify) this.#notify(data, 'relay_invite', from, meta.epoch);
+    this.#fireReminders();
+    this.#change('feed');
+    return true;
+  }
+
+  async #activate(data) {
+    const id = data.meta.id;
+    if (this.roomFor(id)) return this.room;
+    if (this.room) await this.#leave(this.room);
+    const room = new RelayRoom(this, data);
+    room.channel = this.#channel(data);
+    // Install first so that a first snapshot delivered during subscription can be recognized.
+    this.room = room;
+    room.joined = true;
+    try {
+      requireThat(await this.#joinChannel(room.channel, data), 'conflict', 'No network channel is available for this Relay');
+    } catch (error) {
+      room.joined = false;
+      this.room = undefined;
+      throw error;
+    }
+    this.#presence(room, 'join');
+    if (room.audience === 'private' && !room.isHost) room.commentCursor = COMMENT_FIRST_PAGE;
+    this.#change();
+    return room;
+  }
+
+  #channel(data) {
+    return relayChannel(data.meta, data.secret ? Buffer.from(data.secret, 'base64url') : undefined);
+  }
+
+  async #joinChannel(channel, data) {
+    if (data.secret) {
+      const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), 'control-topic-proof');
+      const protectedChannel = this.privacy.protect(channel, secret, 'sidechannel/' + channel);
+      secret.fill(0);
+      if (!protectedChannel) return false;
+    }
+    try {
+      if (await this.network.join(channel)) return true;
+    } catch (error) {
+      this.privacy.release(channel);
+      throw error;
+    }
+    this.privacy.release(channel);
+    return false;
+  }
+
+  async #leaveChannel(channel) {
+    await this.network.leave(channel);
+    this.privacy.release(channel);
+  }
+
+  async #moveChannel(room) {
+    if (this.room !== room || !room.joined) return;
+    const next = this.#channel(room.data);
+    if (room.channel !== next) {
+      await this.#leaveChannel(room.channel);
+      room.channel = next;
+    }
+    if (!await this.#joinChannel(next, room.data)) {
+      room.channelRetryAt = this.now() + CHANNEL_RETRY_MS;
+      return;
+    }
+    room.channelRetryAt = undefined;
+    room.awaitingEpoch = false;
+    room.lastRoot = this.now();
+    room.appliedRev = undefined;
+    if (room.audience === 'private' && !room.isHost) room.commentCursor = COMMENT_FIRST_PAGE;
+    room.emit('epoch', room.epoch);
+    room.emit('roles');
+    this.#emit(room, 'state', { relayState: this.view(room.data, room) });
+    this.#presence(room, 'join');
+    if (room.isHost) this.#broadcastState(room);
+  }
+
+  join({ id }) {
+    return this.#run(async () => {
+      const data = this.#get(id);
+      requireThat(!data.blocked.includes(this.me), 'forbidden', 'You are blocked from this Relay');
+      requireThat(active(this.#currentState(data)), 'conflict', 'This Relay is not live');
+      requireThat(data.meta.audience === 'public' || data.secret && data.members.includes(this.me), 'not_found', 'Unknown Relay');
+      const room = await this.#activate(data);
+      if (room.isHost) {
+        if (data.meta.state === 'reconnecting') {
+          data.meta.state = 'live';
+          this.#revise(data, 'state');
+          this.#publish(data);
+        }
+        this.#broadcastState(room);
+      }
+      return { relay: this.view(data, room), media: { ws: 'relay/ws', token: issueJoinToken(room) } };
+    });
+  }
+
+  leave({ id }) {
+    return this.#run(async () => {
+      const room = this.roomFor(id);
+      if (room) await this.#leave(room);
+      return {};
+    });
+  }
+
+  async #leave(room, { announce = true } = {}) {
+    if (!room.joined) return;
+    if (announce && active(room.data.meta.state)) {
+      if (room.isHost) {
+        this.recordings.finish(room.data);
+        room.data.meta.state = 'reconnecting';
+        this.#revise(room.data, 'state');
+        this.#publish(room.data);
+        this.#send(room, 'depart', {});
+      } else {
+        this.#presence(room, 'leave');
+      }
+    }
+    room.joined = false;
+    if (this.room === room) this.room = undefined;
+    revokeJoinTokens(room);
+    for (const [id, pending] of this.#pending) {
+      if (pending.room === room) this.#settle(id, new ApiError('conflict', 'You left the Relay'));
+    }
+    if (terminal(room.data.meta.state)) {
+      this.#emit(room, 'ended', { relayState: this.view(room.data) });
+      room.emit('ended');
+    }
+    room.emit('left');
+    if (!this.#commentWatch.has(room.channel)) await this.#leaveChannel(room.channel);
+    this.#change();
+  }
+
+  #revise(data, type) {
+    data.meta.rev++;
+    this.#save(data);
+    const room = this.roomFor(data.meta.id);
+    if (room?.isHost) this.#stateChanged(room, type);
+    this.#change();
+  }
+
+  #stateChanged(room, type) {
+    const { data } = room;
+    this.#broadcastState(room);
+    if (type !== 'ended') this.#emit(room, type, { relayState: this.view(data, room), ...(
+      type === 'request' ? { requests: data.requests.map(member => this.#person(member)) } : {}
+    ) });
+    if (type === 'roles') room.emit('roles');
+    if (type === 'roles' || type === 'state') this.recordings.event(data, { type, ...(
+      type === 'roles' ? { host: data.meta.root, cohosts: data.cohosts, speakers: data.speakers } : { pinned: data.pinned }
+    ) });
+  }
+
+  #send(room, type, body, to, { previous } = {}) {
+    if (!room.joined || room.awaitingEpoch && !previous) return false;
+    const data = previous ?? room.data;
+    const channel = previous ? this.#channel(previous) : room.channel;
+    const packet = { type, body, ...(to && { to }) };
+    let message = { t: ROOM_TYPE, v: 1, packet };
+    if (room.audience === 'private') {
+      if (!data.secret) return false;
+      const comment = COMMENT_PAYLOADS.includes(type);
+      const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), comment ? 'comments' : 'control');
+      try {
+        message = { t: ROOM_TYPE, v: 1, epoch: data.meta.epoch, ...(comment && { comment: true }),
+          box: seal(Buffer.from(serial(packet)), secret, channel).toString('base64url') };
+      } finally { secret.fill(0); }
+    }
+    return !!this.transport.sendEnvelope(channel, message);
+  }
+
+  #broadcastState(room) {
+    if (!room.isHost) return;
+    room.lastState = this.now();
+    this.#send(room, 'state', snapshot(room.data));
+  }
+
+  #presence(room, action) {
+    room.lastPresence = this.now();
+    const presence = { action, ...(room.media !== undefined && { media: room.media }) };
+    if (action !== 'leave') this.#savePresence(room, this.me, presence, room.lastPresence);
+    return this.#send(room, 'presence', presence);
+  }
+
+  setPresence(room, media) {
+    requireThat(object(media) && bytes(media) <= 512, 'invalid_argument', 'Relay presence media must be an object of at most 512 bytes');
+    if (!room.joined) return false;
+    room.media = JSON.parse(serial(media));
+    if (this.now() - room.lastPresence >= 250) return this.#presence(room, 'heartbeat');
+    return true;
+  }
+
+  sendMedia(room, type, body, { to } = {}) {
+    requireThat(body !== undefined && bytes(body) <= 4096 && (to === undefined || key(to)), 'invalid_argument', 'Invalid Relay media control');
+    if (!room.joined || this.room !== room || room.lostRootAt !== undefined || !this.#limit(room, 'media/' + this.me, 16, 1000)) return false;
+    return this.#send(room, type, body, to);
+  }
+
+  #limit(room, name, maximum, ms) {
+    const now = this.now();
+    const window = (room.reactions.get(name) ?? []).filter(at => now - at < ms);
+    if (window.length >= maximum) return false;
+    if (room.reactions.size >= 2048) room.reactions.delete(room.reactions.keys().next().value);
+    room.reactions.set(name, [...window, now]);
+    return true;
+  }
+
+  #savePresence(room, from, body, ts) {
+    const prior = room.presence.get(from);
+    if (prior && ts < prior.ts) return;
+    if (!prior && room.presence.size >= MAX_PRESENCE) return;
+    const value = { at: this.now(), ts, media: body.media };
+    room.presence.set(from, value);
+    if (!room.joinOrder.has(from)) {
+      if (room.joinOrder.size >= MAX_PRESENCE) room.joinOrder.delete(room.joinOrder.keys().next().value);
+      room.joinOrder.set(from, value.at);
+    }
+    if (!prior || serial(prior.media) !== serial(body.media)) {
+      this.#emit(room, 'presence', { key: from, action: prior ? 'heartbeat' : 'join', media: body.media,
+        listenerCount: this.#listeners(room).length });
+      room.emit('presence', from, body.media, prior ? 'heartbeat' : 'join');
+    }
+  }
+
+  #forgetPresence(room, member) {
+    if (!room.presence.delete(member)) return false;
+    room.joinOrder.delete(member);
+    this.#emit(room, 'presence', { key: member, action: 'leave', listenerCount: this.#listeners(room).length });
+    room.emit('presence', member, undefined, 'leave');
+    return true;
+  }
+
+  receiveControl(channel, envelope) {
+    if (this.#closed || !channel.startsWith(RELAY_PREFIX) || envelope.from === this.me || this.service.manuallyBlocked(envelope.from)) return;
+    const watch = this.#commentWatch.get(channel);
+    if (watch) this.#receiveCommentReceipt(watch, channel, envelope);
+    const room = this.room;
+    if (!room || !readyControl(room, channel) || this.#pendingControl >= 512) return;
+    this.#pendingControl++;
+    this.#run(async () => {
+      if (!readyControl(room, channel)) return;
+      await this.#control(room, channel, envelope);
+    }).catch(this.log).finally(() => { this.#pendingControl--; });
+  }
+
+  #packet(room, channel, message) {
+    if (message.t !== ROOM_TYPE || message.v !== 1) return;
+    const { data } = room;
+    let packet = message.packet;
+    if (room.audience === 'private') {
+      if (!data.secret || message.epoch !== data.meta.epoch || typeof message.box !== 'string') return;
+      const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), message.comment === true ? 'comments' : 'control');
+      try { packet = localRead(message.box, secret, channel); } finally { secret.fill(0); }
+      if ((message.comment === true) !== COMMENT_PAYLOADS.includes(packet?.type)) return;
+    } else if (message.box !== undefined) return;
+    return packet;
+  }
+
+  async #control(room, channel, { from, message, ts }) {
+    const { data } = room;
+    if (!memberLimit(data, from) && from !== room.rootKey()) return;
+    const packet = this.#packet(room, channel, message);
+    if (!fields(packet, ['type', 'body', 'to']) || packet.to !== undefined && packet.to !== this.me ||
+        data.blocked.includes(from)) return;
+    const { type, body } = packet;
+    if (mediaTypes.includes(type)) {
+      const role = room.role(from);
+      if (body !== undefined && (type === 'media_hello' || role !== 'none') &&
+          (type !== 'media_assign' || from === room.rootKey()) &&
+          (type !== 'media_sig' || canSpeak(role)) &&
+          bytes(body) <= 4096 && this.#limit(room, 'media/' + from, 16, 1000)) room.emit('control', type, body, from);
+      return;
+    }
+    if (!object(body)) return;
+    if (type === 'state') return this.#receiveState(room, body, from);
+    if (type === 'depart' && from === room.rootKey()) {
+      room.lastRoot = this.now() - this.timing.missed;
+      return this.#lost(room);
+    }
+    if ((type === 'eject' || type === 'rotate') && from === room.rootKey()) {
+      if (!uint(body.rev) || body.rev <= data.meta.rev || !uint(body.epoch, MAX_EPOCH)) return;
+      if (type === 'eject') {
+        if (body.block === true && !data.blocked.includes(this.me)) data.blocked = [...data.blocked, this.me];
+        if (room.audience === 'private') {
+          this.#revoke(data);
+        }
+        this.#save(data);
+        await this.#leave(room, { announce: false });
+      } else if (body.epoch > room.epoch) {
+        room.awaitingEpoch = true;
+        room.emit('roles');
+        this.#emit(room, 'state', { relayState: { ...this.view(data, room), state: 'reconnecting' } });
+        await this.#leaveChannel(room.channel);
+      }
+      return;
+    }
+    if (type === 'presence') {
+      if (!fields(body, ['action', 'media']) || !['join', 'heartbeat', 'leave'].includes(body.action) ||
+          body.media !== undefined && (!object(body.media) || bytes(body.media) > 512)) return;
+      if (body.action === 'leave') {
+        this.#forgetPresence(room, from);
+        if (from === room.rootKey()) {
+          room.lastRoot = this.now() - this.timing.missed;
+          await this.#lost(room);
+        } else if (room.isHost) await this.#remove(room, from, false, true);
+      } else if (!room.ejected?.has(from)) {
+        this.#savePresence(room, from, body, ts);
+        if (room.isHost && body.action === 'join') {
+          // A new connection can have missed the first state broadcast.
+          room.lastState = Math.min(room.lastState ?? 0, this.now() - this.timing.presence);
+        }
+      }
+      return;
+    }
+    if (type === 'command' && room.isHost && room.presence.has(from)) return this.#receiveCommand(room, body, from);
+    if (type === 'result' && from === room.rootKey() && eventId(body.id)) {
+      const pending = this.#pending.get(body.id);
+      if (pending?.room === room && typeof body.ok === 'boolean') {
+        if (body.ok && uint(body.epoch, MAX_EPOCH) && body.epoch > room.epoch) {
+          pending.epoch = body.epoch;
+          return;
+        }
+        const error = body.ok ? null : new ApiError(['invalid_argument', 'not_found', 'forbidden', 'rate_limited', 'conflict']
+          .includes(body.code) ? body.code : 'conflict', 'The Relay host declined this change');
+        this.#settle(body.id, error);
+      }
+      return;
+    }
+    if (room.audience === 'private') {
+      if (type === 'comment') return this.#receiveComment(room, body, from);
+      if (type === 'comment_want' && room.isHost && room.presence.has(from) && this.#limit(room, 'thread/' + from, 4, 1000)) {
+        const page = this.thread.page(data, from, body.cursor);
+        if (page) this.#send(room, 'comment_page', page, from);
+        return;
+      }
+      if (type === 'comment_page' && from === room.rootKey() && room.commentCursor) {
+        this.#receiveCommentPage(room, body);
+        return;
+      }
+    }
+    if (!room.presence.has(from)) return;
+    if (type === 'reaction' && emojis.includes(body.emoji) &&
+        this.#limit(room, 'react/' + from, 2, 1000) && this.#limit(room, 'react/all', 256, 1000)) {
+      this.#emit(room, 'reaction', { key: from, emoji: body.emoji });
+    }
+  }
+
+  #fromRoot(room, meta, from) {
+    const current = room.data;
+    if (meta.terms.length === current.meta.terms.length) return from === current.meta.root;
+    // A prior co-host certificate cannot replace a root that is still sending room heartbeats.
+    return meta.terms.length === current.meta.terms.length + 1 && current.next?.[0] === from &&
+      current.next?.[1] === meta.terms.at(-1)?.[1] && this.now() - room.lastRoot >= this.timing.missed;
+  }
+
+  async #receiveState(room, body, from) {
+    if (!validSnapshot(body, this.now()) || body.meta.root !== from || body.meta.id !== room.id ||
+        !freshRevision(room.data.meta, body.meta) || !this.#fromRoot(room, body.meta, from)) return;
+    const { meta } = body;
+    const prior = room.data;
+    if (meta.epoch !== room.epoch) return;
+    if (room.audience === 'private' && !body.members.includes(this.me) || body.blocked.includes(this.me)) {
+      prior.blocked = body.blocked;
+      prior.removed = room.audience === 'private';
+      this.#save(prior);
+      await this.#leave(room, { announce: false });
+      return;
+    }
+    const changed = room.appliedRev !== meta.rev || room.lostRootAt !== undefined || prior.meta.root !== from;
+    room.lastRoot = this.now();
+    room.lostRootAt = undefined;
+    this.#savePresence(room, from, { media: room.presence.get(from)?.media }, this.now());
+    if (!changed) return;
+    const data = { ...prior, ...body, touched: this.now() };
+    room.data = data;
+    room.appliedRev = meta.rev;
+    this.#save(data);
+    for (const [id, pending] of this.#pending) {
+      if (pending.room === room && pending.epoch && pending.epoch <= room.epoch) this.#settle(id);
+    }
+    this.#emit(room, 'state', { relayState: this.view(data, room) });
+    if (serial([prior.meta.root, prior.cohosts, prior.speakers, prior.muted]) !==
+        serial([meta.root, data.cohosts, data.speakers, data.muted])) {
+      room.emit('roles');
+      this.#emit(room, 'roles', { relayState: this.view(data, room) });
+    }
+    if (serial(prior.requests) !== serial(data.requests)) {
+      this.#emit(room, 'request', { relayState: this.view(data, room), requests: data.requests.map(member => this.#person(member)) });
+    }
+    if (terminal(meta.state)) await this.#leave(room, { announce: false });
+    this.#fireReminders();
+    this.#change();
+  }
+
+  #settle(id, error) {
+    const pending = this.#pending.get(id);
+    if (!pending) return;
+    this.#pending.delete(id);
+    clearTimeout(pending.timer);
+    clearInterval(pending.retry);
+    if (error) pending.reject(error);
+    else pending.resolve({ relay: this.view(pending.room.data, pending.room) });
+  }
+
+  #command(id, op, args) {
+    const room = this.#room(id);
+    requireThat(active(room.data.meta.state) && room.lostRootAt === undefined && !room.awaitingEpoch,
+      'conflict', 'The Relay is reconnecting');
+    if (room.isHost) return this.#run(async () => {
+      requireThat(room.joined, 'conflict', 'Join the Relay first');
+      await this.#applyCommand(room, this.me, op, args);
+      return { relay: this.view(room.data, room) };
+    });
+    requireThat(this.#pending.size < MAX_WAITING_COMMANDS, 'rate_limited', 'Too many pending Relay changes');
+    const command = randomBytes(12).toString('base64url');
+    const send = () => this.#send(room, 'command', { id: command, op, args }, room.rootKey());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.#settle(command, new ApiError('conflict', 'The Relay host did not respond')),
+        this.timing.command).unref();
+      const retry = setInterval(send, 900).unref();
+      this.#pending.set(command, { room, timer, retry, resolve, reject });
+      send();
+    });
+  }
+
+  async #receiveCommand(room, body, from) {
+    if (!eventId(body.id) || typeof body.op !== 'string' || !object(body.args)) return;
+    room.commands ??= new Map();
+    const cacheKey = from + '/' + body.id;
+    let result = room.commands.get(cacheKey);
+    if (!result) {
+      try {
+        room.commandReply = body.op === 'remove' ? { to: from, id: body.id } : undefined;
+        await this.#applyCommand(room, from, body.op, body.args);
+        result = { id: body.id, ok: true };
+      } catch (error) {
+        result = { id: body.id, ok: false, code: error instanceof ApiError ? error.code : 'conflict' };
+        if (!(error instanceof ApiError)) this.log(error);
+      } finally {
+        room.commandReply = undefined;
+      }
+      room.commands.set(cacheKey, result);
+      if (room.commands.size > 512) room.commands.delete(room.commands.keys().next().value);
+    }
+    this.#broadcastState(room);
+    this.#send(room, 'result', result, from);
+  }
+
+  request({ id, on }) { return this.#command(id, 'request', { on }); }
+  role({ id, key, role }) { return this.#command(id, 'role', { key, role }); }
+  answer({ id, key, accept }) { return this.#command(id, 'answer', { key, accept }); }
+  mute({ id, key = this.me }) { return this.#command(id, 'mute', { key }); }
+  remove({ id, key, block = false }) { return this.#command(id, 'remove', { key, block }); }
+  pin({ id, post, on }) { return this.#command(id, 'pin', { post, on }); }
+
+  #stage(room, target, role) {
+    const { data } = room;
+    requireThat(target !== room.rootKey() && room.presence.has(target), 'not_found', 'That participant is unavailable');
+    const cohosts = without(data.cohosts, target);
+    const speakers = without(data.speakers, target);
+    if (role === 'cohost') cohosts.push(target);
+    if (role === 'speaker') speakers.push(target);
+    requireThat(cohosts.length <= 2 && speakers.length <= 13, 'conflict', 'The Relay stage is full');
+    cohosts.sort((a, b) => (room.joinOrder.get(a) ?? 0) - (room.joinOrder.get(b) ?? 0) || a.localeCompare(b));
+    Object.assign(data, { cohosts, speakers, requests: without(data.requests, target) });
+    if (role === 'listener') data.muted = without(data.muted, target);
+    this.#successor(room);
+    this.#revise(data, 'roles');
+  }
+
+  #successor(room) {
+    const { data } = room;
+    const former = new Set([data.meta.origin, ...data.meta.terms.map(([member]) => member)]);
+    const next = data.meta.terms.length < MAX_TERMS && data.cohosts.find(member => !former.has(member));
+    data.next = next ? issueDelegation(this.wallet, data.meta, next) : undefined;
+  }
+
+  async #applyCommand(room, from, op, args) {
+    const { data } = room;
+    const role = room.role(from);
+    const { key: target, on } = args;
+    requireThat(active(data.meta.state), 'conflict', 'This Relay is closed');
+    if (op === 'request') {
+      requireThat(typeof on === 'boolean', 'invalid_argument', 'Choose whether to request to speak');
+      requireThat(role === 'listener', 'conflict', 'Only listeners may request to speak');
+      if (on) {
+        const rule = data.meta.speakRequests;
+        requireThat(rule === 'everyone' || rule === 'following' && this.service.followed(from) ||
+          rule === 'invited' && (data.invited.includes(from) || data.members.includes(from)),
+        'forbidden', 'The host has restricted speak requests');
+        requireThat(data.requests.includes(from) || data.requests.length < MAX_REQUESTS, 'conflict', 'The speak request queue is full');
+        if (!data.requests.includes(from)) data.requests.push(from);
+      } else data.requests = without(data.requests, from);
+      this.#revise(data, 'request');
+      return;
+    }
+    if (op === 'mute') {
+      requireThat(key(target) && canSpeak(room.role(target)), 'conflict', 'That participant is not on stage');
+      requireThat(target === from || manager(role) &&
+        (room.role(target) === 'speaker' || role === 'host' && room.role(target) === 'cohost'), 'forbidden', 'You cannot mute that participant');
+      if (target === from && data.muted.includes(from)) data.muted = without(data.muted, from);
+      else if (!data.muted.includes(target)) data.muted.push(target);
+      this.#revise(data, 'roles');
+      return;
+    }
+    requireThat(manager(role), 'forbidden', 'Only the host or a co-host can do this');
+    if (op === 'pin') {
+      requireThat(ref(args.post) && typeof on === 'boolean', 'invalid_argument', 'Choose a public post and a pin state');
+      const post = this.service.getPost(args.post);
+      requireThat(!on || post && !post.deleted && (post.channel === PUBLIC || post.channel.startsWith('soc/u/')), 'not_found', 'Unknown public post');
+      const pinned = data.pinned.filter(item => item.key !== args.post.key || item.id !== args.post.id);
+      if (on) pinned.push(args.post);
+      requireThat(pinned.length <= 3, 'conflict', 'You can pin up to three posts');
+      data.pinned = pinned;
+      this.#revise(data, 'state');
+      return;
+    }
+    requireThat(key(target), 'invalid_argument', 'Choose a participant');
+    requireThat(!manager(room.role(target)) || role === 'host' && target !== room.rootKey(),
+      'forbidden', 'You cannot manage that participant');
+    if (op === 'role') {
+      requireThat(['cohost', 'speaker', 'listener'].includes(args.role), 'invalid_argument', 'Choose a stage role');
+      requireThat(args.role !== 'cohost' || role === 'host', 'forbidden', 'Only the host can appoint a co-host');
+      this.#stage(room, target, args.role);
+    } else if (op === 'answer') {
+      requireThat(typeof args.accept === 'boolean', 'invalid_argument', 'Choose whether to accept the speak request');
+      requireThat(data.requests.includes(target), 'not_found', 'Unknown speak request');
+      if (args.accept) this.#stage(room, target, 'speaker');
+      else {
+        data.requests = without(data.requests, target);
+        this.#revise(data, 'request');
+      }
+    } else if (op === 'remove') {
+      requireThat(typeof args.block === 'boolean', 'invalid_argument', 'Choose a block setting');
+      await this.#remove(room, target, args.block);
+    } else {
+      throw new ApiError('invalid_argument', 'Unknown Relay control');
+    }
+  }
+
+  async #remove(room, target, block, left = false) {
+    const old = room.data;
+    const privateRelay = room.audience === 'private';
+    if (left && !room.isHost) return;
+    const wasOnStage = old.cohosts.includes(target) || old.speakers.includes(target);
+    if (left && !privateRelay && !wasOnStage && !old.requests.includes(target)) return;
+    if (privateRelay && !old.members.includes(target)) return;
+    requireThat(left || room.presence.has(target) || old.members.includes(target) || old.invited.includes(target),
+      'not_found', 'Unknown Relay participant');
+    requireThat(!block || old.blocked.includes(target) || old.blocked.length < MAX_BLOCKS, 'conflict', 'The Relay block list is full');
+    const next = structuredClone(old);
+    next.memberEpochs = next.memberEpochs.filter((_, index) => next.members[index] !== target);
+    for (const name of ['members', 'invited', 'speakers', 'cohosts', 'muted', 'requests']) next[name] = without(next[name], target);
+    if (block && !next.blocked.includes(target)) next.blocked.push(target);
+    if (privateRelay) {
+      await this.#rotate(room, old, next, target, { block, left });
+    } else {
+      if (!left) {
+        this.#send(room, 'eject', { rev: next.meta.rev + 1, epoch: 0, block }, target);
+        room.ejected ??= new Map();
+        if (room.ejected.size >= MAX_BLOCKS) room.ejected.delete(room.ejected.keys().next().value);
+        room.ejected.set(target, this.now());
+      }
+      room.data = next;
+      this.#successor(room);
+      this.#revise(next, 'roles');
+    }
+    this.#forgetPresence(room, target);
+  }
+
+  async #rotate(room, old, next, target, { block, left }) {
+    requireThat(old.meta.epoch < MAX_EPOCH, 'conflict', 'This Relay has reached its key rotation limit');
+    next.meta.epoch = old.meta.epoch + 1;
+    next.meta.rev++;
+    this.#setKey(next, randomKey());
+    this.service.store.transaction(() => {
+      this.#deliver(next, without(next.members, this.me), {
+        removed: !left || block ? [target] : [], left: left && !block ? [target] : [], replace: true,
+      });
+      this.#save(next);
+    });
+    if (room.commandReply) this.#send(room, 'result', {
+      id: room.commandReply.id, ok: true, epoch: next.meta.epoch,
+    }, room.commandReply.to);
+    if (!left) this.#send(room, 'eject', { rev: next.meta.rev, epoch: next.meta.epoch, block }, target);
+    this.#send(room, 'rotate', { rev: next.meta.rev, epoch: next.meta.epoch });
+    room.data = next;
+    this.#successor(room);
+    this.#save(next);
+    room.awaitingEpoch = true;
+    room.emit('roles');
+    await this.#moveChannel(room);
+    this.#change();
+  }
+
+  react({ id, emoji }) {
+    const room = this.#room(id);
+    requireThat(room.lostRootAt === undefined && !room.awaitingEpoch, 'conflict', 'The Relay is reconnecting');
+    requireThat(emojis.includes(emoji), 'invalid_argument', 'Choose a Relay reaction');
+    requireThat(this.#limit(room, 'react/' + this.me, 2, 1000), 'rate_limited', 'Two Relay reactions per second');
+    requireThat(this.#send(room, 'reaction', { emoji }), 'conflict', 'The Relay could not send the reaction');
+    this.#emit(room, 'reaction', { key: this.me, emoji });
+    return {};
+  }
+
+  reminder({ id, on }) {
+    const data = this.#get(id);
+    if (on && !this.sql('SELECT 1 FROM rocket_relay_reminders WHERE relay=?').get(id)) {
+      requireThat(!terminal(this.#currentState(data)), 'conflict', 'This Relay is closed');
+      requireThat(!this.sql('SELECT 1 FROM rocket_relay_reminders LIMIT 1 OFFSET ?').get(MAX_REMINDERS - 1),
+        'rate_limited', 'Relay reminder storage is full');
+      this.sql('INSERT INTO rocket_relay_reminders(relay) VALUES(?)').run(id);
+      this.#fireReminders();
+    } else if (!on) this.sql('DELETE FROM rocket_relay_reminders WHERE relay=?').run(id);
+    this.#change('feed');
+    return { relay: this.view(data) };
+  }
+
+  #fireReminders() {
+    const now = this.now();
+    const reminders = this.sql('SELECT * FROM rocket_relay_reminders').all();
+    for (const row of reminders) {
+      const data = this.row(row.relay);
+      if (!data || data.removed || this.service.blocked(data.meta.origin) || this.service.blocked(data.meta.root)) continue;
+      const { meta } = data;
+      if (meta.startsAt && row.scheduled_at !== meta.startsAt && ['scheduled', 'live'].includes(meta.state) &&
+          Date.parse(meta.startsAt) <= now && Date.parse(meta.startsAt) > now - DAY) {
+        this.sql('UPDATE rocket_relay_reminders SET scheduled_at=? WHERE relay=?').run(meta.startsAt, row.relay);
+        this.#notify(data, 'relay_reminder', meta.root, 'scheduled/' + meta.startsAt);
+      }
+      if (!row.live_at && this.#currentState(data) === 'live') {
+        this.sql('UPDATE rocket_relay_reminders SET live_at=? WHERE relay=?').run(meta.startedAt, row.relay);
+        this.#notify(data, 'relay_reminder', meta.root, 'live');
+      }
+    }
+  }
+
+  #offset(data, at) { return data.meta.startedAt ? Math.max(0, at - Date.parse(data.meta.startedAt)) : 0; }
+
+  #publicComment(data, post) {
+    return { relay: data.meta.id, id: post.id, key: post.key, handle: post.handle, author: post.author, at: post.at,
+      authorKind: post.authorKind, text: post.untrustedText, atMs: this.#offset(data, Date.parse(post.at)),
+      post: { key: post.key, id: post.id } };
+  }
+
+  async comment({ id, text }, caller) {
+    const data = this.#get(id);
+    requireThat(short(text, 500), 'invalid_argument', 'Enter a Relay comment');
+    requireThat(caller.kind === 'owner' || data.meta.allowAgentComments, 'forbidden', 'Agent comments are disabled for this Relay');
+    if (caller.kind !== 'owner') this.service.permit(caller, 'replies');
+    if (data.meta.post) {
+      const { post } = await this.service.publish({ parent: data.meta.post, text, card: false }, caller);
+      return { comment: this.#publicComment(data, this.service.viewPost(this.service.getPost(post))) };
+    }
+    requireThat(active(this.#currentState(data)), 'conflict', 'Private Relay comments are sent while the room is live');
+    const room = this.roomFor(id);
+    const wire = this.thread.author(data, text, caller.kind);
+    if (room) {
+      requireThat(!room.awaitingEpoch && room.lostRootAt === undefined, 'conflict', 'The Relay is reconnecting');
+      requireThat(this.#limit(room, 'comment/' + this.me, 12, 60_000), 'rate_limited', 'Wait before sending another Relay comment');
+      requireThat(this.#send(room, 'comment', wire), 'conflict', 'The Relay could not send the comment');
+    } else await this.#commentWhileViewing(data, wire);
+    return { comment: this.#storeComment(data, wire, this.me, room) };
+  }
+
+  #storeComment(data, wire, from, room, historic = false) {
+    const { comment, stored } = this.thread.put(data, from, wire);
+    if (stored && room) {
+      if (!historic) this.recordings.event(data, { type: 'comment', comment });
+      this.#emit(room, 'comment', { comment });
+    }
+    return comment;
+  }
+
+  #receiveComment(room, body, from) {
+    const { data } = room;
+    if (!this.thread.valid(data, from, body, false)) {
+      if (room.isHost && body.authorKind === 'agent' && !data.meta.allowAgentComments && eventId(body.id))
+        this.#send(room, 'comment_receipt', { id: body.id, error: 'forbidden' }, from);
+      return;
+    }
+    if (!this.thread.stored(room.id, from, body)) {
+      if (!this.#limit(room, 'comment/' + from, 12, 60_000) || !this.#limit(room, 'comment/all', 64, 1000)) return;
+      this.#storeComment(data, body, from, room);
+    }
+    if (room.isHost && this.#limit(room, 'receipt/' + from, 4, 1000))
+      this.#send(room, 'comment_receipt', { id: body.id }, from);
+  }
+
+  #receiveCommentPage(room, body) {
+    if (!this.thread.validPage(body) || body.next && body.next[0] > room.commentCursor[0]) return;
+    for (const [author, wire] of body.comments) {
+      if (!this.service.manuallyBlocked(author) && this.thread.valid(room.data, author, wire, true))
+        this.#storeComment(room.data, wire, author, room, true);
+    }
+    room.commentCursor = body.next;
+  }
+
+  async #commentWhileViewing(data, wire) {
+    const channel = this.#channel(data);
+    let watch = this.#commentWatch.get(channel);
+    if (!watch) {
+      requireThat(this.#commentWatch.size < COMMENT_WATCH_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
+      watch = { data, channel, audience: 'private', pending: new Map() };
+      this.#commentWatch.set(channel, watch);
+      watch.ready = this.#joinChannel(channel, data);
+    }
+    try {
+      requireThat(await watch.ready, 'conflict', 'No network channel is available for this Relay');
+      watch.joined = true;
+      requireThat(!this.#closed && watch.pending.size < COMMENT_PENDING_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
+      const sent = await new Promise(resolve => {
+        const send = () => this.#send(watch, 'comment', wire);
+        const finish = error => {
+          clearTimeout(timer);
+          clearInterval(retry);
+          watch.pending.delete(wire.id);
+          resolve(error);
+        };
+        const timer = setTimeout(() => finish('conflict'), COMMENT_WAIT_MS).unref();
+        const retry = setInterval(send, 1000).unref();
+        watch.pending.set(wire.id, finish);
+        send();
+      });
+      requireThat(!sent, sent, sent === 'forbidden' ? 'Agent comments are disabled for this Relay' :
+        'The Relay host did not receive the comment');
+    } finally {
+      if (!watch.pending.size && this.#commentWatch.get(channel) === watch) {
+        this.#commentWatch.delete(channel);
+        if (this.room?.channel !== channel) await this.#leaveChannel(channel);
+      }
+    }
+  }
+
+  #receiveCommentReceipt(watch, channel, { from, message }) {
+    if (from !== watch.data.meta.root) return;
+    const packet = this.#packet(watch, channel, message);
+    if (packet?.to !== this.me || packet.type !== 'comment_receipt' || !fields(packet.body, ['id', 'error'])) return;
+    watch.pending.get(packet.body.id)?.(packet.body.error === 'forbidden' ? 'forbidden' : undefined);
+  }
+
+  comments({ id, before = Number.MAX_SAFE_INTEGER, limit = 20 }, caller) {
+    const data = this.#get(id);
+    if (!data.meta.post) {
+      return { comments: this.thread.list(id, before, limit) };
+    }
+    const { post } = data.meta;
+    const rules = this.service.visibilityRules(this.service.callerId(caller));
+    const comments = [];
+    for (const row of this.sql(`SELECT key,id FROM posts WHERE parent_key=? AND parent_id=? AND t='reply' AND ts<?
+      ORDER BY ts DESC,id DESC,key DESC LIMIT ?`).iterate(post.key, post.id, before, limit * 8)) {
+      const reply = this.service.getPost(row);
+      if (!this.service.filtered(reply, rules) && reply.untrustedText)
+        comments.push(this.#publicComment(data, this.service.viewPost(reply)));
+      if (comments.length >= limit) break;
+    }
+    return { comments };
+  }
+
+  async #lost(room) {
+    if (room.isHost || room.awaitingEpoch || !room.joined || terminal(room.data.meta.state)) return;
+    const old = room.data;
+    if (old.next?.[0] === this.me && room.epoch < MAX_EPOCH) {
+      const next = structuredClone(old);
+      const former = next.meta.root;
+      next.meta.root = this.me;
+      next.meta.terms.push(next.next);
+      next.meta.rev++;
+      next.meta.state = 'live';
+      next.cohosts = without(next.cohosts, this.me);
+      next.muted = without(next.muted, former);
+      next.next = undefined;
+      room.data = next;
+      room.lostRootAt = undefined;
+      this.#forgetPresence(room, former);
+      this.#successor(room);
+      this.#save(next);
+      this.#broadcastState(room);
+      if (room.audience === 'private') await this.#remove(room, former, false, true);
+      this.#publish(room.data);
+      room.emit('roles');
+      this.#emit(room, 'roles', { relayState: this.view(room.data, room) });
+      this.#change('feed');
+      return;
+    }
+    if (room.lostRootAt === undefined) {
+      room.lostRootAt = this.now();
+      room.emit('roles');
+      this.#emit(room, 'state', { relayState: this.view(old, room) });
+      this.#change('feed');
+    } else if (this.now() - room.lostRootAt >= this.timing.reconnect) {
+      old.meta = { ...old.meta, state: 'ended', endedAt: iso(this.now()) };
+      this.#save(old);
+      await this.#leave(room, { announce: false });
+      this.#change('feed');
+    }
+  }
+
+  async tick() {
+    const now = this.now();
+    const room = this.room;
+    if (room?.joined && !room.isHost && room.joinLease && room.joinLease <= Date.now()) await this.#leave(room);
+    if (room?.joined) {
+      const { data } = room;
+      if (room.channelRetryAt && room.channelRetryAt <= now) await this.#moveChannel(room);
+      if (!room.awaitingEpoch) {
+        if (now - room.lastPresence >= this.timing.presence) this.#presence(room, 'heartbeat');
+        if (room.commentCursor && room.appliedRev && now - (room.lastCommentWant ?? -Infinity) >= 450) {
+          room.lastCommentWant = now;
+          this.#send(room, 'comment_want', { cursor: room.commentCursor }, room.rootKey());
+        }
+        for (const [member, presence] of [...room.presence].sort(comparePresence)) {
+          if (member === this.me || now - presence.at < this.timing.missed) continue;
+          this.#forgetPresence(room, member);
+          if (room.isHost && (room.audience === 'private' || data.cohosts.includes(member) || data.speakers.includes(member) || data.requests.includes(member)))
+            await this.#remove(room, member, false, true);
+        }
+        for (const [member, ejected] of room.ejected ?? []) if (now - ejected >= this.timing.missed) room.ejected.delete(member);
+        if (room.joined && room.isHost) {
+          if (now - Date.parse(data.meta.startedAt) >= MAX_ROOM_AGE) await this.#finish(room.data, 'ended');
+          else {
+            if (now - (room.lastState ?? -Infinity) >= this.timing.presence) this.#broadcastState(room);
+            if (now - (room.lastPublished ?? -Infinity) >= this.timing.publicHeartbeat) {
+              room.lastPublished = now;
+              this.#publish(room.data);
+            }
+          }
+        } else if (now - room.lastRoot >= this.timing.missed) await this.#lost(room);
+      }
+    }
+    const reminders = this.sql('SELECT 1 FROM rocket_relay_reminders LIMIT 1').get();
+    if (reminders) this.#fireReminders();
+    if (now - this.#lastPrune >= 60_000) {
+      this.#lastPrune = now;
+      for (const row of this.sql('SELECT * FROM rocket_relays WHERE delivery_pending=1 LIMIT 8').all()) {
+        const candidate = this.#read(row);
+        if (candidate?.meta.root === this.me) this.#deliverTerminal(candidate);
+      }
+      // Kept copies protect their Relay entry. Hosts' unkept archives follow the ordinary retention period.
+      const expired = this.sql(`SELECT r.id FROM rocket_relays r LEFT JOIN rocket_relay_recordings c ON c.relay=r.id
+        WHERE r.expires<? AND coalesce(c.kept,0)=0 LIMIT 64`).all(now);
+      for (const { id } of expired) {
+        if (this.room?.id === id) continue;
+        this.recordings.prune(id);
+        this.sql('DELETE FROM rocket_relays WHERE id=?').run(id);
+        this.sql("DELETE FROM rocket_notifications WHERE kind IN ('relay_reminder','relay_invite') AND conversation=?").run(id);
+      }
+      if (expired.length) this.#change('feed', 'notifications');
+    }
+    if (now - this.#lastCatalogChange >= 15_000) {
+      this.#lastCatalogChange = now;
+      const live = !!this.sql("SELECT 1 FROM rocket_relays WHERE audience='public' AND json_extract(body,'$.meta.state')='live' LIMIT 1").get();
+      if (live || this.#listChanges) this.#change();
+      this.#listChanges = live;
+    }
+    this.recordings.tick();
+  }
+
+  keep({ id, on }) {
+    const data = on ? this.#get(id) : this.#recordData(id);
+    requireThat(data.meta.record && data.meta.startedAt, 'conflict', 'The host is not recording this Relay');
+    this.recordings.keep(data, on);
+    const room = this.roomFor(id);
+    if (room) room.keeping = on;
+    this.#change();
+    return { relay: this.view(data) };
+  }
+
+  recordList(args) { return this.recordings.list(args); }
+  settings(args) { return this.recordings.settings(args); }
+  #recordData(id) {
+    const data = this.row(id);
+    if (data?.removed && this.recordings.retained(id)) return data;
+    return this.#get(id);
+  }
+
+  recordSource(id) { return this.recordings.source(this.#recordData(id)); }
+  recordEvents(id) { return this.recordings.events(this.#recordData(id)); }
+  recordItems(id) { return this.recordings.items(this.#recordData(id)); }
+  recordMediaKey(id, epoch) {
+    const encoded = this.#recordData(id).recordKeys?.[epoch]?.media;
+    return encoded && Buffer.from(encoded, 'base64url');
+  }
+
+  recordingChanged(data) {
+    if (!data) return;
+    const room = this.roomFor(data.meta.id);
+    if (room) this.#emit(room, 'recording', { recording: this.recordings.view(data) });
+    this.#change();
+  }
+
+  recordingHead(data, summary) {
+    data.meta.recording = summary;
+    data.meta.rev++;
+    this.#save(data);
+    const room = this.roomFor(data.meta.id);
+    if (room?.isHost) this.#broadcastState(room);
+    this.recordingChanged(data);
+  }
+}
