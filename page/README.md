@@ -56,6 +56,10 @@ fixture-only `relay_dev_events` tool. Dev switch in `localStorage['rocket.relayF
 `allow="microphone; camera; autoplay; fullscreen"`. `npm run dev` scripts some room activity (`--quiet-relays` turns it
 off). Times are ISO UTC on the wire and shown with `Intl.DateTimeFormat(undefined, …)` (`lib/relay-format.js`). A node
 without `relay_*` tools in `GET /tools` gets no Relay calls and no Relay button.
+My own mic state reaches the node with `relay_mute {id}` (no `key` = toggle my own mute; with `key` a host or co-host
+mutes that speaker). Notifications show the node's `relay_invite` / `relay_reminder` rows (`{id, kind, key, at, relay}`)
+with the Relay read through `relay_show`; the fixture has one of each, plus ended, cancelled and missing Relays. The host
+edits a scheduled Relay from its card (`relay_edit`, changed fields only; kind and audience are fixed).
 `node e2e/relay-shots.mjs [dir] [filter]` takes every Relay surface; `e2e/relay.e2e.mjs` holds the flows.
 
 ## API notes
