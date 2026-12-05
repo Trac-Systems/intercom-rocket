@@ -172,6 +172,7 @@ export function receivedEnvelope(content, wire) {
 export class SidechannelTransport extends EventEmitter {
   #side;
   #swarm;
+  #wallet;
   #starting;
   #closing;
   #rootKey;
@@ -192,6 +193,7 @@ export class SidechannelTransport extends EventEmitter {
     integer(relayTtl, 'relayTtl', 0, Number.MAX_SAFE_INTEGER);
     relayTtl = Math.min(relayTtl, MAX_RELAY_TTL);
     this.publicKey = wallet.publicKey.toString('hex');
+    this.#wallet = wallet;
     this.#rootKey = rootKey;
     this.#skipPow = skipPow;
     const peer = { wallet };
@@ -306,6 +308,17 @@ export class SidechannelTransport extends EventEmitter {
 
   peerCount() {
     return this.#closing ? 0 : this.#swarm.connections.size;
+  }
+
+  /** Existing Protomux connections and explicit peer leases for Rocket media. */
+  get swarm() { return this.#swarm; }
+
+  /** Sign a domain-separated application message without exposing the identity secret. */
+  sign(message) { return this.#wallet.sign(message); }
+
+  /** The blind-relay feature tracks HyperDHT's outbound and inbound raw routes. */
+  isRelayed(connection) {
+    return !!(this.#relay?.routes.get(connection) || this.#relay?.rawRoutes.get(connection.rawStream));
   }
 
   /** A relay that serves must start (fail loudly); a client that cannot install the fallback runs direct-only. */

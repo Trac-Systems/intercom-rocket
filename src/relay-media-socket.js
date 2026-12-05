@@ -1,0 +1,200 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { WebSocket, WebSocketServer } from 'ws';
+import { RelayMedia, readStreamMap, relayPattern } from './relay-media.js';
+import { AUDIO, KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, openFrame } from './relay-media-wire.js';
+
+const PATH = '/api/v1/relay/ws';
+const PAGE_BUFFER = 256 * 1024;
+const TOKEN = /^[a-zA-Z0-9_-]{22,128}$/u;
+const reject = (socket, code, message) => socket.end('HTTP/1.1 ' + code + ' ' + message +
+  '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+
+function sendEvent(ws, event) {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  const text = JSON.stringify(event);
+  if (ws.bufferedAmount + Buffer.byteLength(text) <= PAGE_BUFFER) ws.send(text);
+  else ws.close(1013, 'Page is too slow');
+}
+
+function liveSocket(ws, plane) {
+  const waiting = new Set();
+  const frame = wire => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const frame = decodeFrame(wire);
+    const track = frame.stream * 4 + frame.layer;
+    if (ws.bufferedAmount + wire.length > PAGE_BUFFER) {
+      if (frame.layer !== AUDIO) {
+        waiting.add(track);
+        plane.requestKey();
+      }
+      return;
+    }
+    if (waiting.has(track) && !(frame.flags & KEY)) return;
+    waiting.delete(track);
+    ws.send(wire);
+  };
+  const event = data => sendEvent(ws, data);
+  const status = data => sendEvent(ws, { type: 'level', status: data });
+  const keyreq = () => sendEvent(ws, { type: 'level', keyreq: true });
+  const ended = () => ws.close(1000, 'Relay ended');
+  plane.on('frame', frame);
+  plane.on('event', event);
+  plane.on('status', status);
+  plane.on('keyreq', keyreq);
+  plane.on('close', ended);
+  ws.once('close', () => {
+    plane.off('frame', frame);
+    plane.off('event', event);
+    plane.off('status', status);
+    plane.off('keyreq', keyreq);
+    plane.off('close', ended);
+    plane.setLocalViewer(false);
+  });
+  let greeted = false;
+  ws.on('message', (wire, binary) => {
+    if (binary) {
+      if (!greeted || !plane.publish(wire)) {
+        if (!plane.room.speakers().includes(plane.room.me)) ws.close(1008, 'Speaker role required');
+      }
+      return;
+    }
+    if (greeted || wire.length > 1024) return ws.close(1008, 'Invalid media hello');
+    let body;
+    try { body = JSON.parse(wire.toString()); } catch { /* invalid hello */ }
+    if (body?.type !== 'hello' || body.relay !== plane.room.id || typeof body.caps?.audio !== 'boolean' ||
+        typeof body.caps?.video !== 'boolean' || !Array.isArray(body.caps?.codecs)) return ws.close(1008, 'Invalid media hello');
+    greeted = true;
+    plane.hello(body.caps);
+  });
+  event(plane.streamEvent());
+  status(plane.status());
+}
+
+async function replaySocket(ws, room, relay, fromMs, log) {
+  const stop = new AbortController();
+  ws.once('close', () => stop.abort());
+  ws.on('message', () => ws.close(1008, 'Recording is read-only'));
+  const signal = stop.signal;
+  const waiting = new Set();
+  let first;
+  let playAt;
+  let slots;
+  let sentSlots;
+  let lastElapsed = -250;
+  try {
+    for await (const encrypted of await room.recordSource(relay)) {
+      if (signal.aborted) break;
+      const frame = decodeFrame(encrypted);
+      if (!frame) throw new Error('Invalid recording frame');
+      const wire = room.audience === 'private' ? openFrame(encrypted, frame, epoch => room.mediaKey(epoch)) : encrypted;
+      if (!wire) throw new Error('Recording key unavailable');
+      first ??= frame.tsMs;
+      if (frame.stream === STREAM_MAP) {
+        slots = readStreamMap(decodeFrame(wire).payload);
+        if (!slots) throw new Error('Invalid recording stream map');
+        continue;
+      }
+      const elapsed = Math.max(0, (frame.tsMs - first) | 0);
+      if (elapsed < fromMs) {
+        if (frame.layer !== AUDIO) waiting.add(frame.stream * 4 + frame.layer);
+        continue;
+      }
+      playAt ??= Date.now() - elapsed;
+      const wait = elapsed - (Date.now() - playAt);
+      if (wait > 0) await delay(wait, undefined, { signal });
+      if (ws.readyState !== WebSocket.OPEN) break;
+      const track = frame.stream * 4 + frame.layer;
+      if (ws.bufferedAmount + wire.length > PAGE_BUFFER) {
+        if (frame.layer !== AUDIO) waiting.add(track);
+        continue;
+      }
+      if (waiting.has(track) && !(frame.flags & KEY)) continue;
+      waiting.delete(track);
+      if (slots !== sentSlots) {
+        sendEvent(ws, { relay, type: 'state', media: { streams: slots } });
+        sentSlots = slots;
+      }
+      ws.send(wire);
+      if (elapsed - lastElapsed >= 250) {
+        lastElapsed = elapsed;
+        sendEvent(ws, { type: 'level', timeMs: elapsed });
+      }
+    }
+    if (!signal.aborted && ws.readyState === WebSocket.OPEN) {
+      sendEvent(ws, { relay, type: 'ended' });
+      ws.close(1000);
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      log(error);
+      sendEvent(ws, { type: 'level', error: { code: 'recording', message: 'Recording unavailable' } });
+      ws.close(1011);
+    }
+  }
+}
+
+export function installRelaySocket({ server, service, authorize, active }) {
+  const upgrade = new WebSocketServer({ noServer: true, clientTracking: false, perMessageDeflate: false, maxPayload: MAX_FRAME_BYTES });
+  const sockets = new Map();
+  let ownMedia;
+  let closing = false;
+  const log = service.log ?? (() => {});
+  const mediaFor = () => service.relayMedia ?? (ownMedia ??= new RelayMedia({
+    relays: service.relays, transport: service.network?.transport, log,
+  }));
+  const timer = setInterval(() => {
+    for (const { ws, auth } of sockets.values()) if (!active(auth)) ws.terminate();
+  }, 5000).unref();
+  server.on('upgrade', async (req, socket, head) => {
+    socket.on('error', () => {});
+    try {
+      const { auth, url } = authorize(req);
+      if (req.method !== 'GET' || url.pathname !== PATH) return reject(socket, 404, 'Not Found');
+      const relay = url.searchParams.get('replay');
+      let accept;
+      if (relay !== null) {
+        const from = url.searchParams.get('from') ?? '0';
+        if (!relayPattern.test(relay) || !/^\d{1,10}$/u.test(from)) return reject(socket, 400, 'Bad Request');
+        // G1 owns recording access and old epoch keys, including after leaving a live room.
+        const room = await service.relays?.recordRoom?.(relay);
+        if (!room?.recordSource) return reject(socket, 404, 'Not Found');
+        accept = ws => replaySocket(ws, room, relay, Number(from), log);
+      } else {
+        const token = url.searchParams.get('token');
+        if (!TOKEN.test(token ?? '')) return reject(socket, 401, 'Unauthorized');
+        const result = await service.relays?.takeJoinToken?.(token);
+        const room = result?.room ?? result;
+        if (!room?.on) return reject(socket, 401, 'Unauthorized');
+        accept = ws => {
+          const plane = mediaFor().enter(room);
+          if (!plane) return ws.close(1011, 'Media transport unavailable');
+          liveSocket(ws, plane);
+        };
+      }
+      if (closing || socket.destroyed || !active(auth)) return socket.destroy();
+      upgrade.handleUpgrade(req, socket, head, ws => {
+        ws.on('error', () => {});
+        const previous = sockets.get(auth.session);
+        previous?.ws.terminate();
+        sockets.set(auth.session, { ws, auth });
+        ws.once('close', () => {
+          if (sockets.get(auth.session)?.ws === ws) sockets.delete(auth.session);
+        });
+        accept(ws);
+      });
+    } catch (error) {
+      const status = { unauthorized: [401, 'Unauthorized'], forbidden: [403, 'Forbidden'],
+        bad_host: [421, 'Misdirected Request'], invalid_argument: [400, 'Bad Request'] }[error.code];
+      if (!status) log(error);
+      if (!socket.destroyed) reject(socket, ...(status ?? [500, 'Internal Server Error']));
+    }
+  });
+  return () => {
+    closing = true;
+    clearInterval(timer);
+    for (const { ws } of sockets.values()) ws.terminate();
+    sockets.clear();
+    upgrade.close();
+    ownMedia?.close();
+  };
+}

@@ -24,7 +24,7 @@ export class RelaySendQueue {
     if (this.layer === layer) return;
     this.layer = layer;
     for (const entry of this.items) {
-      if (entry.frame.layer !== AUDIO && entry.frame.layer !== layer) this.#forget(entry);
+      if (entry.frame.layer !== AUDIO && !(entry.frame.layer & layer)) this.#forget(entry);
     }
     this.items = this.items.filter(entry => entry.queued);
     // A previous GOP from this layer may no longer be decodable.
@@ -36,10 +36,11 @@ export class RelaySendQueue {
   push(entry, now) {
     this.trim(now);
     const { frame, wire } = entry;
-    if (frame.layer !== AUDIO && frame.layer !== this.layer) return;
+    if (frame.layer !== AUDIO && !(frame.layer & this.layer)) return;
     if (frame.layer !== AUDIO) {
-      if (frame.flags & KEY) this.waiting.add(frame.stream);
-      else if ((this.waitForKey || this.lagged) && !this.waiting.has(frame.stream)) return;
+      const track = frame.stream * 4 + frame.layer;
+      if (frame.flags & KEY) this.waiting.add(track);
+      else if ((this.waitForKey || this.lagged) && !this.waiting.has(track)) return;
     }
     this.bytes += wire.length;
     this.items.push({ ...entry, at: now, queued: true });
@@ -50,7 +51,7 @@ export class RelaySendQueue {
   congested() {
     if (this.lagged) return;
     this.lagged = true;
-    if (this.layer === HIGH) this.#select(LOW);
+    if (this.layer & HIGH) this.#select(LOW);
     else this.keyframe();
     this.waitForKey = true;
     this.waiting.clear();
@@ -67,13 +68,12 @@ export class RelaySendQueue {
 
   trim(now) {
     // Drop old audio and abandon the GOP when a video frame misses its deadline.
+    if (this.items.some(entry => entry.frame.layer !== AUDIO && now - entry.at >= 300)) this.congested();
     for (const entry of this.items) {
-      if (now - entry.at < (entry.frame.layer === AUDIO ? AUDIO_QUEUE_MS : 300)) break;
-      if (entry.frame.layer !== AUDIO) {
-        this.congested();
-        break;
+      if (now - entry.at >= (entry.frame.layer === AUDIO ? AUDIO_QUEUE_MS : 300)) {
+        if (entry.frame.layer !== AUDIO) this.waiting.delete(entry.frame.stream * 4 + entry.frame.layer);
+        this.#forget(entry);
       }
-      this.#forget(entry);
     }
     this.items = this.items.filter(entry => entry.queued);
   }

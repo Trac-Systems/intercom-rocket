@@ -1,0 +1,717 @@
+import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import { RelayLink, LINK_TIMEOUT } from './relay-media-link.js';
+import { assignTree, maxFanout, startFanout } from './relay-media-tree.js';
+import {
+  AUDIO, HIGH, LOW, KEY, HEADER_BYTES, MAX_FRAME_BYTES, MAX_STREAMS, MAX_BATCH, PROTOCOL, STREAM_MAP,
+  batchContains, channelId, channelProof, checkProof, decodeFrame, encodeFrame, newNoncePrefix, openFrame,
+  sealFrame, signBatch, verifyBatch,
+} from './relay-media-wire.js';
+
+const keyPattern = /^[a-f0-9]{64}$/u;
+const instancePattern = /^[a-f0-9]{32}$/u;
+const relayPattern = /^r_[a-zA-Z0-9_-]{32}$/u;
+const PRESENCE_MS = 8500;
+const STALE_MS = 30_000;
+const FAILURE_MS = 5000;
+const BATCH_MS = 90;
+const PRIVATE_OVERHEAD = 36;
+const MAX_MEMBERS = 1600;
+const speakerRoles = new Set(['host', 'cohost', 'speaker']);
+const isKey = key => typeof key === 'string' && keyPattern.test(key);
+const encodeMap = slots => Buffer.from(JSON.stringify(slots));
+
+export function readStreamMap(payload) {
+  try {
+    const slots = JSON.parse(payload.toString());
+    if (Array.isArray(slots) && slots.length <= MAX_STREAMS && slots.every(key => key === null || isKey(key)) &&
+        new Set(slots.filter(Boolean)).size === slots.filter(Boolean).length) return slots;
+  } catch { /* invalid stream map */ }
+  return null;
+}
+
+function control(plane, type, value, to) {
+  try {
+    Promise.resolve(plane.room.sendControl(type, value, to ? { to } : undefined)).catch(plane.log);
+  } catch (error) { plane.log(error); }
+}
+
+class MediaRoom extends EventEmitter {
+  members = new Map();
+  edges = new Map();
+  links = new Map();
+  paired = new Map();
+  leases = new Set();
+  failures = new Map();
+  nextDial = new Map();
+  seen = new Map();
+  progress = new Map();
+  slots = [];
+  seq = 0;
+  mapSeq = 0;
+  roleVideo = LOW;
+  localVideo = 0;
+  batch = [];
+  checkpoint = [];
+  future = [];
+  futureBytes = 0;
+  prefix = newNoncePrefix();
+  revision = 0;
+  relayed = false;
+  parent = null;
+  recordedSlots = null;
+
+  constructor(media, room) {
+    super();
+    this.media = media;
+    this.room = room;
+    this.log = media.log;
+    this.private = room.audience === 'private';
+    this.fanout = startFanout(room.kind);
+    this.onControl = (type, body, from) => this.receiveControl(type, body, from);
+    this.onRoles = () => this.updateRoles();
+    this.onEpoch = () => this.retryEpoch();
+    this.onEnded = () => { this.emit('event', { relay: room.id, type: 'ended' }); this.close(); };
+    this.onRoomEvent = event => this.emit('event', event);
+    this.onLeft = () => this.close();
+    room.on('control', this.onControl);
+    room.on('roles', this.onRoles);
+    room.on('epoch', this.onEpoch);
+    room.on('ended', this.onEnded);
+    room.on('event', this.onRoomEvent);
+    room.on('left', this.onLeft);
+    this.timer = setInterval(() => this.tick(), 50).unref();
+    this.announceAt = 0;
+    this.probeAt = Date.now();
+    this.rootChanged();
+    this.announce({ want: true });
+    if (this.root) this.scheduleTree();
+  }
+
+  get root() { return this.rootKey === this.room.me; }
+  get slot() { return this.slots.indexOf(this.room.me); }
+
+  status() {
+    return { state: this.root || this.parent ? 'live' : 'reconnecting',
+      peers: [...this.links.values()].filter(link => link.ready).length, relayed: this.relayed };
+  }
+
+  hello(caps) {
+    this.localVideo = this.room.kind === 'video' && caps?.video ? HIGH : 0;
+    this.updateSubscription();
+    this.emitStatus();
+  }
+
+  setLocalViewer(on) {
+    if (!on) {
+      this.localVideo = 0;
+      this.updateSubscription();
+    }
+  }
+
+  emitStatus() {
+    const status = this.status();
+    const fingerprint = JSON.stringify(status);
+    if (fingerprint === this.lastStatus) return;
+    this.lastStatus = fingerprint;
+    this.emit('status', status);
+  }
+
+  announce(extra = {}) {
+    const { room, media } = this;
+    const value = { swarmKey: media.swarmKey, fanout: this.fanout, relayed: this.relayed,
+      upKbps: this.upKbps ?? 0, natOpen: !this.relayed, instance: this.prefix.toString('hex') };
+    this.members.set(room.me, { ...value, at: Date.now() });
+    this.announceAt = Date.now() + PRESENCE_MS + Math.random() * 1800;
+    control(this, 'media_hello', { media: value, ...extra });
+  }
+
+  rootChanged() {
+    const next = this.room.rootKey();
+    if (this.rootKey === next) return false;
+    this.rootKey = next;
+    this.edges.clear();
+    this.revision = 0;
+    this.parent = null;
+    this.failedParent = null;
+    this.failures.clear();
+    this.recordedSlots = null;
+    this.slotsReceived = false;
+    return true;
+  }
+
+  updateRoles() {
+    if (this.rootChanged()) this.announce({ want: true });
+    if (this.root) this.scheduleTree();
+    this.sync();
+    this.emit('event', { relay: this.room.id, type: 'roles' });
+  }
+
+  receiveControl(type, body, from) {
+    if (this.closed || !body || !isKey(from) || from === this.room.me || !this.room.role(from) ||
+        this.room.role(from) === 'none') return;
+    if (type === 'media_hello') {
+      const { media, failed, want } = body;
+      if (!media || !isKey(media.swarmKey) || media.swarmKey === this.media.swarmKey || typeof media.instance !== 'string' || !instancePattern.test(media.instance) ||
+          !this.members.has(from) && this.members.size >= MAX_MEMBERS) return;
+      const before = this.members.get(from);
+      const next = { swarmKey: media.swarmKey, upKbps: Number.isFinite(media.upKbps) && media.upKbps > 0
+        ? Math.min(media.upKbps, 1_000_000) : 0, fanout: Number.isInteger(media.fanout) ? media.fanout : undefined,
+      instance: media.instance, relayed: media.relayed === true, weak: media.weak === true, at: Date.now() };
+      if (before && before.instance !== next.instance) {
+        this.resetTrack(from);
+        this.progress.delete(from);
+        for (const link of this.links.values()) link.proofs.delete(this.slots.indexOf(from));
+      }
+      this.members.set(from, next);
+      if (this.root) {
+        const edge = this.edges.get(from);
+        if (isKey(failed) && edge?.parent === failed) this.failures.set(from, { key: failed, until: Date.now() + FAILURE_MS });
+        if (want === true && edge && (!before || Date.now() - (before.resend ?? 0) > 500)) {
+          next.resend = Date.now();
+          this.sendEdge(from, edge, from);
+          this.sendSlots(from);
+        }
+        next.resend ??= before?.resend;
+        if (!before || next.swarmKey !== before.swarmKey || next.relayed !== before.relayed ||
+            next.fanout !== before.fanout || next.upKbps !== before.upKbps || next.weak !== before.weak || failed) this.scheduleTree();
+      }
+      this.sync();
+    } else if (type === 'media_assign' && from === this.rootKey) {
+      this.receiveAssignment(body);
+    } else if (type === 'media_keyreq' && speakerRoles.has(this.room.role(this.room.me))) {
+      if (body.key && body.key !== this.room.me) return;
+      this.requestLocalKey();
+    } else if (type === 'media_sig' && !this.private && this.room.speakers().includes(from)) {
+      this.verifyCheckpoint(from, body);
+    }
+  }
+
+  resetTrack(key) {
+    const slot = this.slots.indexOf(key);
+    for (const layer of [AUDIO, LOW, HIGH]) this.seen.delete(slot * 4 + layer);
+  }
+
+  scheduleTree() {
+    this.treeTimer ??= setTimeout(() => {
+      this.treeTimer = null;
+      if (!this.closed && this.root) this.rebuild();
+    }, 40).unref();
+  }
+
+  rebuild() {
+    const now = Date.now();
+    const members = new Map();
+    const failed = new Map();
+    for (const [key, member] of this.members) {
+      const role = this.room.role(key);
+      if (!role || role === 'none' || now - member.at > STALE_MS) continue;
+      members.set(key, { ...member, direct: speakerRoles.has(role) });
+      const failure = this.failures.get(key);
+      if (failure?.until > now) failed.set(key, failure.key);
+    }
+    const slots = this.slots.map(key => key && speakerRoles.has(this.room.role(key)) ? key : null);
+    for (const key of this.room.speakers()) {
+      if (slots.includes(key) || !isKey(key)) continue;
+      const hole = slots.indexOf(null);
+      if (hole !== -1) slots[hole] = key;
+      else if (slots.length < MAX_STREAMS) slots.push(key);
+    }
+    if (this.setSlots(slots) || !this.slotsReceived) this.sendSlots();
+    const activeSpeakers = Math.max(1, this.room.speakers().length);
+    const streamKbps = this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32;
+    const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, kind: this.room.kind, streamKbps });
+    const old = this.edges;
+    this.edges = edges;
+    for (const [key, edge] of edges) {
+      const before = old.get(key);
+      if (before?.parent !== edge.parent || before?.standby !== edge.standby) this.sendEdge(key, edge);
+    }
+    for (const key of old.keys()) if (!edges.has(key)) this.sendEdge(key, { parent: null, standby: null });
+    this.sync();
+  }
+
+  sendEdge(key, edge, to) {
+    control(this, 'media_assign', { key, ...edge, revision: ++this.revision }, to);
+  }
+
+  sendSlots(to) {
+    this.slotsReceived = true;
+    control(this, 'media_assign', { streams: this.slots, revision: ++this.revision }, to);
+  }
+
+  setSlots(slots) {
+    if (JSON.stringify(this.slots) === JSON.stringify(slots)) return false;
+    this.flushBatch();
+    for (let slot = 0; slot < MAX_STREAMS; slot++) {
+      if (slots[slot] === this.slots[slot]) continue;
+      for (const layer of [AUDIO, LOW, HIGH]) this.seen.delete(slot * 4 + layer);
+      for (const link of this.links.values()) link.proofs.delete(slot);
+    }
+    this.slots = slots;
+    this.emit('event', this.streamEvent());
+    return true;
+  }
+
+  streamEvent() {
+    return { relay: this.room.id, type: 'state', media: { streams: this.slots } };
+  }
+
+  receiveAssignment(body) {
+    const { revision, key, parent, standby, streams } = body;
+    if (!Number.isSafeInteger(revision) || revision <= 0) return;
+    if (Array.isArray(streams)) {
+      if (revision <= (this.slotsRevision ?? 0) && this.slotsReceived || streams.length > MAX_STREAMS) return;
+      const slots = readStreamMap(encodeMap(streams));
+      if (!slots) return;
+      this.slotsRevision = revision;
+      this.slotsReceived = true;
+      this.setSlots(slots);
+      return;
+    }
+    if (!isKey(key) || parent !== null && !isKey(parent) || standby !== null && !isKey(standby) ||
+        parent === key || standby === key || parent && parent === standby) return;
+    const before = this.edges.get(key);
+    if (before && before.revision >= revision) return;
+    const me = this.room.me;
+    if (key !== me && parent !== me && standby !== me && !before) return;
+    if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby, revision });
+    else this.edges.delete(key);
+    if (key === me && before?.parent !== parent) this.failedParent = null;
+    this.sync();
+  }
+
+  connect(stream) {
+    if (this.closed || !stream.userData?.isProtomux || !stream.remotePublicKey) return;
+    const old = this.paired.get(stream);
+    const key = this.private ? this.room.mediaKey() : null;
+    if (this.private && !Buffer.isBuffer(key)) return;
+    const id = channelId(this.room.id, key);
+    if (!old?.equals(id)) {
+      if (old) stream.userData.unpair({ protocol: PROTOCOL, id: old });
+      stream.userData.pair({ protocol: PROTOCOL, id }, () => this.openLink(stream, id, key));
+      this.paired.set(stream, id);
+    }
+    const keyHex = stream.remotePublicKey.toString('hex');
+    const edge = this.edges.get(this.room.me);
+    if ([edge?.parent, edge?.standby].some(peer => this.members.get(peer)?.swarmKey === keyHex) &&
+        Date.now() >= (this.nextDial.get(keyHex) ?? 0)) this.openLink(stream, id, key);
+  }
+
+  openLink(stream, id, key) {
+    const remoteSwarm = stream.remotePublicKey.toString('hex');
+    const me = this.room.me;
+    const ownEdge = this.edges.get(me);
+    let peer = [ownEdge?.parent, ownEdge?.standby].find(who => this.members.get(who)?.swarmKey === remoteSwarm);
+    if (!peer) {
+      for (const [child, edge] of this.edges) {
+        if ((edge.parent === me || edge.standby === me) && this.members.get(child)?.swarmKey === remoteSwarm) {
+          peer = child;
+          break;
+        }
+      }
+    }
+    if (!peer || this.links.has(peer) || this.room.role(peer) === 'none') return;
+    const epoch = this.room.epoch;
+    const proof = key ? Buffer.alloc(36) : Buffer.alloc(0);
+    if (key) {
+      proof.writeUInt32LE(epoch);
+      channelProof(this.room.id, epoch, key, this.media.swarmKey, remoteSwarm).copy(proof, 4);
+    }
+    const link = new RelayLink({
+      mux: stream.userData, id, handshake: proof,
+      verify: actual => key ? actual?.length === 36 && actual.readUInt32LE() === epoch &&
+        checkProof(actual.subarray(4), channelProof(this.room.id, epoch, key, remoteSwarm, this.media.swarmKey)) : actual?.length === 0,
+      open: connected => {
+        connected.relayed = this.media.transport.isRelayed?.(stream) ?? false;
+        if (speakerRoles.has(this.room.role(me)) && ownEdge?.parent === peer) connected.queue.setLayer(LOW | HIGH);
+        this.selectParent();
+        this.emitStatus();
+      },
+      close: disconnected => {
+        if (this.links.get(peer) !== disconnected) return;
+        this.links.delete(peer);
+        this.nextDial.set(remoteSwarm, Date.now() + 350);
+        if (this.parent === peer) this.loseParent(peer);
+        this.emitStatus();
+      },
+      message: (type, wire) => this.receiveLink(peer, type, wire),
+      keyframe: () => { this.updateSubscription(); this.requestKey(); },
+    });
+    if (!link.channel) return;
+    link.swarmKey = remoteSwarm;
+    link.stream = stream;
+    this.links.set(peer, link);
+  }
+
+  sync() {
+    const me = this.room.me;
+    const edge = this.edges.get(me);
+    const upstream = new Set([edge?.parent, edge?.standby].filter(Boolean));
+    const needed = new Set(upstream);
+    for (const [child, assignment] of this.edges) {
+      if (assignment.parent === me || assignment.standby === me) needed.add(child);
+    }
+    for (const [key, link] of this.links) {
+      if (needed.has(key) && this.members.get(key)?.swarmKey === link.swarmKey && this.room.role(key) !== 'none') continue;
+      this.links.delete(key);
+      link.close();
+    }
+    const leases = new Set([...upstream].map(key => this.members.get(key)?.swarmKey).filter(Boolean));
+    for (const key of this.leases) if (!leases.has(key)) this.media.release(key);
+    for (const key of leases) if (!this.leases.has(key)) this.media.acquire(key);
+    this.leases = leases;
+    for (const stream of this.media.swarm?.connections ?? []) this.connect(stream);
+    this.selectParent();
+  }
+
+  selectParent() {
+    const edge = this.edges.get(this.room.me);
+    const before = this.parent;
+    this.parent = [edge?.parent, edge?.standby].find(key => key && key !== this.failedParent && this.links.get(key)?.ready) ?? null;
+    if (before !== this.parent) {
+      this.links.get(before)?.subscribe(false, 0);
+      this.subscription = undefined;
+      this.updateSubscription();
+      const relayed = this.parent ? this.links.get(this.parent).relayed : this.relayed;
+      if (relayed !== this.relayed) {
+        this.relayed = relayed;
+        this.announce();
+      }
+      this.requestKey();
+    }
+    this.emitStatus();
+  }
+
+  loseParent(peer) {
+    this.failedParent = peer;
+    this.selectParent();
+    this.announce({ failed: peer, want: true });
+  }
+
+  updateSubscription() {
+    const link = this.links.get(this.parent);
+    if (!link?.ready) return;
+    let layer = this.localVideo;
+    if (this.room.recordSink && this.root) layer |= HIGH;
+    for (const [key, child] of this.links) if (child.active && key !== this.parent) layer |= child.queue.layer;
+    if (layer === this.subscription) return;
+    this.subscription = layer;
+    link.subscribe(true, layer);
+  }
+
+  receiveLink(peer, type, wire) {
+    const link = this.links.get(peer);
+    if (!link?.ready || this.room.role(peer) === 'none') return;
+    const child = this.edges.get(peer);
+    const downstream = child?.parent === this.room.me || child?.standby === this.room.me;
+    const directs = this.root && downstream && speakerRoles.has(this.room.role(peer));
+    // A direct speaker can upload whether or not its browser is receiving.
+    if (type === 'subscribe') {
+      if (!downstream) return;
+      link.active = wire[0] === 1;
+      link.queue.setLayer(wire[1]);
+      if (link.active) this.requestKey();
+      this.updateSubscription();
+      return;
+    }
+    if (!directs && peer !== this.parent) return;
+    if (type === 'proof') {
+      if (this.private) return;
+      const key = this.slots[wire[0]];
+      const instance = this.members.get(key)?.instance;
+      if (!key || !instance || directs && key !== peer || !this.room.speakers().includes(key)) return;
+      const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
+      if (!batch) return this.badLink(peer, link);
+      link.proofs.set(batch.stream, batch);
+      if (!this.progress.has(key)) this.progress.set(key, new Map());
+      const progress = this.progress.get(key);
+      progress.set(batch.seq, wire);
+      if (progress.size > 24) progress.delete(progress.keys().next().value);
+      return;
+    }
+    const frame = decodeFrame(wire);
+    if (!frame || frame.stream === STREAM_MAP || frame.layer !== AUDIO && this.room.kind !== 'video') return;
+    const source = this.slots[frame.stream];
+    if (!source || source === this.room.me || !this.room.speakers().includes(source) || directs && source !== peer) return;
+    const track = frame.stream * 4 + frame.layer;
+    if (frame.seq <= (this.seen.get(track) ?? -1)) return;
+    const batch = link.proofs.get(frame.stream);
+    if (!this.private && !batchContains(batch, wire, frame)) return this.badLink(peer, link);
+    const plain = this.private ? openFrame(wire, frame, epoch => this.room.mediaKey(epoch)) : wire;
+    if (!plain) {
+      // A frame from an unavailable epoch may precede the sealed epoch update.
+      const epoch = frame.payload.length >= 4 ? frame.payload.readUInt32LE() : -1;
+      if (epoch === this.room.epoch + 1) {
+        if (this.futureBytes + wire.length <= 512 * 1024) {
+          this.future.push({ peer, wire, at: Date.now() });
+          this.futureBytes += wire.length;
+        }
+        return;
+      }
+      if (epoch >= 0 && !this.room.mediaKey(epoch)) return;
+      return this.badLink(peer, link);
+    }
+    this.seen.set(track, frame.seq);
+    this.distribute({ frame, wire, proof: batch?.proof }, plain, peer);
+  }
+
+  retryEpoch() {
+    this.sync();
+    const waiting = this.future.splice(0);
+    this.futureBytes = 0;
+    for (const { peer, wire, at } of waiting) {
+      if (Date.now() - at <= 500) this.receiveLink(peer, 'frame', wire);
+    }
+  }
+
+  badLink(peer, link) {
+    if (this.parent === peer) this.loseParent(peer);
+    link.close();
+  }
+
+  publish(wire) {
+    const frame = decodeFrame(wire);
+    if (!frame || frame.stream === STREAM_MAP || this.slot === -1 ||
+        !this.room.speakers().includes(this.room.me) ||
+        frame.layer !== AUDIO && this.room.kind !== 'video' || this.seq > 0xffffffff ||
+        this.private && wire.length + PRIVATE_OVERHEAD > MAX_FRAME_BYTES) return false;
+    const now = Date.now();
+    if (this.acceptSecond !== Math.floor(now / 1000)) {
+      this.acceptSecond = Math.floor(now / 1000);
+      this.accepted = 0;
+      this.acceptedBytes = 0;
+    }
+    if (++this.accepted > 160 || (this.acceptedBytes += wire.length) > 600 * 1024) return false;
+    frame.stream = this.slot;
+    frame.seq = this.seq++;
+    const plain = encodeFrame(frame);
+    if (this.private) {
+      const key = this.room.mediaKey();
+      if (!key) return false;
+      const sealed = sealFrame(plain, frame, this.room.epoch, key, this.prefix);
+      this.sendPublished({ frame, wire: sealed }, plain);
+    } else {
+      this.batch.push({ frame, wire: plain });
+      if (this.batch.length >= MAX_BATCH) this.flushBatch();
+      else this.batchTimer ??= setTimeout(() => this.flushBatch(), BATCH_MS).unref();
+    }
+    return true;
+  }
+
+  flushBatch() {
+    clearTimeout(this.batchTimer);
+    this.batchTimer = null;
+    if (!this.batch.length) return;
+    const entries = this.batch.splice(0);
+    const proof = signBatch(this.room.id + '/' + this.prefix.toString('hex'), entries,
+      bytes => this.media.transport.sign(bytes));
+    this.checkpoint.push(proof);
+    for (const entry of entries) this.sendPublished({ ...entry, proof }, entry.wire);
+  }
+
+  sendPublished(entry, plain) {
+    if (!this.room.speakers().includes(this.room.me) || this.slots[entry.frame.stream] !== this.room.me) return;
+    if (this.root) this.distribute(entry, plain);
+    else this.enqueue(this.links.get(this.parent), entry);
+  }
+
+  enqueue(link, entry) {
+    if (!link?.ready) return;
+    if (this.parent && link === this.links.get(this.parent) && link.queue.preferred !== (LOW | HIGH)) {
+      link.queue.setLayer(LOW | HIGH);
+    }
+    link.queue.push(entry, Date.now());
+    link.pump();
+  }
+
+  distribute(entry, plain, peer) {
+    if (peer) this.emit('frame', plain);
+    for (const [key, link] of this.links) {
+      if (link.active && key !== peer && key !== this.parent) this.enqueue(link, entry);
+    }
+    if (!this.root || !this.room.recordSink || entry.frame.layer === LOW) return;
+    this.record(entry);
+  }
+
+  record(entry) {
+    const sink = this.room.recordSink;
+    if (this.recordedSlots !== this.slots || this.recordedSink !== sink) {
+      const frame = { stream: STREAM_MAP, layer: STREAM_MAP, seq: this.mapSeq++, tsMs: entry.frame.tsMs, payload: encodeMap(this.slots) };
+      let map = encodeFrame(frame);
+      if (this.private) {
+        const key = this.room.mediaKey();
+        if (!key) return;
+        map = sealFrame(map, frame, this.room.epoch, key, this.prefix);
+      }
+      this.writeRecording(sink, map);
+      this.recordedSlots = this.slots;
+      this.recordedSink = sink;
+    }
+    this.writeRecording(sink, entry.wire);
+  }
+
+  writeRecording(sink, wire) {
+    try {
+      Promise.resolve(sink.write(wire)).catch(this.log);
+    } catch (error) { this.log(error); }
+  }
+
+  requestLocalKey() {
+    const now = Date.now();
+    if (now - (this.lastLocalKey ?? 0) < 400) return;
+    this.lastLocalKey = now;
+    this.emit('keyreq');
+  }
+
+  requestKey() {
+    if (this.room.kind !== 'video' || Date.now() - (this.lastKey ?? 0) < 500) return;
+    this.lastKey = Date.now();
+    this.requestLocalKey();
+    control(this, 'media_keyreq', {});
+  }
+
+  verifyCheckpoint(from, body) {
+    const { first, last, count, hash } = body;
+    const progress = this.progress.get(from);
+    if (!progress?.has(first) || !progress.has(last) || !Number.isInteger(count) || count < 1 || count > 24 ||
+        !/^[a-f0-9]{64}$/u.test(hash)) return;
+    const proofs = [...progress].filter(([seq]) => first <= seq && seq <= last).sort((a, b) => a[0] - b[0]);
+    if (proofs.length !== count) return;
+    if (createHash('sha256').update(Buffer.concat(proofs.map(([, proof]) => proof))).digest('hex') !== hash) {
+      const link = this.links.get(this.parent);
+      if (link) this.badLink(this.parent, link);
+    }
+  }
+
+  tick(now = Date.now()) {
+    if (this.closed) return;
+    const edge = this.edges.get(this.room.me);
+    while (this.future.length && now - this.future[0].at > 500) this.futureBytes -= this.future.shift().wire.length;
+    if (now >= this.announceAt) this.announce({ want: !this.root && (!edge?.parent || !this.slotsReceived) });
+    if (this.checkpoint.length && now >= (this.checkpointAt ?? 0)) {
+      this.checkpointAt = now + 1000;
+      const proofs = this.checkpoint.splice(0);
+      control(this, 'media_sig', { first: proofs[0].readUInt32LE(1), last: proofs.at(-1).readUInt32LE(1),
+        count: proofs.length, hash: createHash('sha256').update(Buffer.concat(proofs)).digest('hex') });
+    }
+    const upstream = this.links.get(this.parent);
+    if (upstream?.ready && now - upstream.lastHeard > LINK_TIMEOUT) {
+      this.loseParent(this.parent);
+      upstream.close();
+    }
+    for (const link of this.links.values()) {
+      link.tick(now);
+      if (link.active && link.queue.lagged && link.queue.items.length === 0 && link.mux.drained &&
+          now - (link.recoveryAt ??= now) > 2500) {
+        link.queue.recovered();
+        link.recoveryAt = null;
+        this.updateSubscription();
+      } else if (link.queue.items.length) link.recoveryAt = null;
+    }
+    if (now - this.probeAt >= 6000) this.probe(now);
+    if (this.rootChanged()) this.updateRoles();
+    this.sync();
+  }
+
+  probe(now) {
+    const elapsed = now - this.probeAt;
+    this.probeAt = now;
+    const children = [...this.links].filter(([key, link]) => link.active && !speakerRoles.has(this.room.role(key)));
+    const bytes = children.reduce((sum, [, link]) => {
+      const bytes = (link.acked - (link.sampled ?? 0)) >>> 0;
+      link.sampled = link.acked;
+      return sum + bytes;
+    }, 0);
+    // Delivered traffic is a lower bound while all active children drain.
+    this.observedKbps = Math.round(bytes * 8 / elapsed);
+    let fanout = this.fanout;
+    if (children.some(([, link]) => link.queue.lagged)) fanout = Math.max(0, fanout - 1);
+    else if (children.length >= fanout && this.observedKbps > 16) fanout = Math.min(fanout + 1, maxFanout(this.room.kind));
+    if (fanout !== this.fanout) {
+      this.fanout = fanout;
+      this.announce();
+      if (this.root) this.scheduleTree();
+    }
+    if (this.root && ([...this.members.values()].some(member => now - member.at > STALE_MS) ||
+        [...this.failures.values()].some(failure => failure.until <= now))) this.scheduleTree();
+    for (const [key, member] of this.members) if (now - member.at > STALE_MS) this.members.delete(key);
+    for (const [key, failure] of this.failures) if (failure.until <= now) this.failures.delete(key);
+    for (const [key, next] of this.nextDial) if (next <= now) this.nextDial.delete(key);
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.flushBatch();
+    clearInterval(this.timer);
+    clearTimeout(this.treeTimer);
+    for (const [name, listener] of [['control', this.onControl], ['roles', this.onRoles], ['epoch', this.onEpoch],
+      ['ended', this.onEnded], ['event', this.onRoomEvent], ['left', this.onLeft]]) this.room.off(name, listener);
+    for (const [stream, id] of this.paired) stream.userData.unpair({ protocol: PROTOCOL, id });
+    this.paired.clear();
+    const links = [...this.links.values()];
+    this.links.clear();
+    for (const link of links) link.close();
+    for (const key of this.leases) this.media.release(key);
+    this.leases.clear();
+    this.media.rooms.delete(this.room.id);
+    this.emit('close');
+    this.removeAllListeners();
+  }
+}
+
+export class RelayMedia {
+  rooms = new Map();
+  leases = new Map();
+
+  constructor({ transport, relays, log = () => {} }) {
+    this.transport = transport;
+    this.relays = relays;
+    this.log = log;
+    this.swarm = transport?.swarm;
+    this.swarmKey = transport?.swarmPublicKey;
+    this.connection = stream => {
+      for (const room of this.rooms.values()) room.connect(stream);
+      stream.once('close', () => {
+        for (const room of this.rooms.values()) room.paired.delete(stream);
+      });
+    };
+    this.swarm?.on('connection', this.connection);
+  }
+
+  enter(room) {
+    if (!this.swarm || !relayPattern.test(room?.id)) return null;
+    let plane = this.rooms.get(room.id);
+    if (!plane || plane.room !== room) {
+      plane?.close();
+      plane = new MediaRoom(this, room);
+      this.rooms.set(room.id, plane);
+    }
+    return plane;
+  }
+
+  leave(id) { this.rooms.get(id)?.close(); }
+
+  acquire(key) {
+    const count = this.leases.get(key) ?? 0;
+    if (!count) this.swarm.joinPeer?.(Buffer.from(key, 'hex'));
+    this.leases.set(key, count + 1);
+  }
+
+  release(key) {
+    const count = this.leases.get(key) ?? 0;
+    if (count > 1) this.leases.set(key, count - 1);
+    else if (count) {
+      this.leases.delete(key);
+      this.swarm.leavePeer?.(Buffer.from(key, 'hex'));
+    }
+  }
+
+  close() {
+    this.swarm?.off('connection', this.connection);
+    for (const room of this.rooms.values()) room.close();
+  }
+}
+
+export { HEADER_BYTES, relayPattern };
