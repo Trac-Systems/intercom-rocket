@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { registerHooks } from 'node:module';
+import { register } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -22,7 +22,7 @@ async function setup(t, dhtPort) {
   return fixture(t, { dhtPort, name: 'relay-dht' });
 }
 
-async function legacy(t, dir) {
+async function legacy(dir) {
   const tree = join(dir, 'legacy');
   const archive = join(dir, 'legacy.tar');
   await mkdir(tree);
@@ -31,16 +31,18 @@ async function legacy(t, dir) {
   const source = new URL('../packages/', import.meta.url).href;
   const snapshot = pathToFileURL(tree + '/').href;
   // Resolve the workspace packages from the tag and share the installed third-party dependencies.
-  const hook = registerHooks({
-    resolve(specifier, context, next) {
-      const result = next(specifier, context);
+  const loader = `
+    let source, snapshot;
+    export function initialize(data) { ({ source, snapshot } = data); }
+    export async function resolve(specifier, context, next) {
+      const result = await next(specifier, context);
       if (specifier.startsWith('@gator/') && context.parentURL?.startsWith(snapshot) && result.url.startsWith(source)) {
         return next(snapshot + 'packages/' + result.url.slice(source.length), context);
       }
       return result;
-    },
-  });
-  t.after(() => hook.deregister());
+    }
+  `;
+  register('data:text/javascript,' + encodeURIComponent(loader), { parentURL: import.meta.url, data: { source, snapshot } });
   return import(snapshot + 'src/rocket.js');
 }
 
@@ -50,7 +52,7 @@ const quiet = { tick: 250, presence: 800, missed: 12000, publicHeartbeat: 3500, 
 
 test('v0.1.15 receives normal Relay posts, preserves profiles and ignores new traffic', { timeout: 100000 }, async t => {
   const env = await setup(t, 7600);
-  const old = await legacy(t, env.dir);
+  const old = await legacy(env.dir);
   const host = await env.node('current', { relayTiming: quiet, batchMs: 25 });
   const spectator = env.track(await old.startRocket({ dataDir: join(env.dir, 'old'), bootstrap: env.bootstrap, swarmPort: 7608,
     rootKey: env.rootKey, proofs: false, batchMs: 25, identityLock: { dir: join(env.dir, 'locks') },

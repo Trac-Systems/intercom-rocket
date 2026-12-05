@@ -374,8 +374,40 @@ test('private-DHT Relay invitations, comment history and exclusion survive a key
   await tool(b, 'relay_leave', { id });
   await error(b, 'relay_join', { id }, 'not_found');
   await until(() => ra.epoch === 3 && !ra.data.members.includes(b.publicKey));
+  await tool(a, 'relay_invite', { id, keys: [outsider.publicKey] });
+  await until(() => outsider.extension.relays.row(id)?.meta.epoch === 3);
+  const ownEpoch = Buffer.alloc(20, 8);
+  ownEpoch[0] = 1;
+  assert.ok(ra.recordSink.write(ownEpoch));
   await tool(a, 'relay_end', { id });
+  await until(() => outsider.extension.relays.row(id)?.meta.state === 'ended');
+  const lateReplay = [];
+  for await (const item of outsider.extension.relays.recordItems(id)) lateReplay.push(item);
+  assert.ok(lateReplay.some(item => item.event?.type === 'gap'));
+  assert.ok(lateReplay.some(item => item.frame?.equals(ownEpoch)));
+  assert.ok(!lateReplay.some(item => item.frame?.equals(mediaFrame)));
   const events = [];
   for await (const event of a.extension.relays.recordEvents(id)) events.push(event);
   assert.ok(events.some(event => event.type === 'comment' && event.comment.text === line && event.atMs >= 0));
+});
+
+test('keeps reserve the space advertised by signed Relay status before bytes arrive', { timeout: 18000 }, async t => {
+  const env = await setup(t);
+  const host = await env.node('a', { relayTiming: memory });
+  const audience = await env.node('b', { relayTiming: memory });
+  const ids = [];
+  for (const title of ['First storage session', 'Second storage session']) {
+    const { relay: { id } } = await create(host, { title, record: true });
+    const room = host.extension.relays.roomFor(id);
+    assert.ok(room.recordSink.write(Buffer.alloc(1024, 1)));
+    await tool(host, 'relay_end', { id });
+    ids.push(id);
+  }
+  await until(() => ids.every(id => audience.extension.relays.row(id)?.meta.state === 'ended'));
+  const [first, second] = await Promise.all(ids.map(id => show(audience, id)));
+  await tool(audience, 'relay_settings', { set: { capBytes: first.recording.bytes + second.recording.bytes - 1 } });
+  await tool(audience, 'relay_keep', { id: first.id, on: true });
+  await error(audience, 'relay_keep', { id: second.id, on: true }, 'conflict');
+  await tool(audience, 'relay_keep', { id: first.id, on: false });
+  await tool(audience, 'relay_keep', { id: second.id, on: true });
 });
