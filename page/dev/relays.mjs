@@ -46,6 +46,9 @@ export function addRelays(w, change) {
       p.agent = !!o.agentPost;
       r.post = { key: p.key, id: p.id };
     }
+    // Nobody on stage is a listener (the node's #listeners() drops stage keys too).
+    const on = new Set([r.host, ...r.cohosts, ...r.speakers]);
+    r.listeners = [...new Set(r.listeners)].filter((k) => !on.has(k));
     relays.set(r.id, r);
     return r;
   }
@@ -57,6 +60,7 @@ export function addRelays(w, change) {
     return p;
   };
   const roleOf = (r, k) => (r.host === k ? 'host' : r.cohosts.includes(k) ? 'cohost' : r.speakers.includes(k) ? 'speaker' : k === me && joined.has(r.id) ? 'listener' : 'none');
+  const onStageKey = (r, k) => r.host === k || r.cohosts.includes(k) || r.speakers.includes(k);
   const member = (r) => r.audience === 'public' || r.host === me || r.invited.has(me) || r.members.includes(me);
   const mod = (r) => ['host', 'cohost'].includes(roleOf(r, me));
 
@@ -65,7 +69,7 @@ export function addRelays(w, change) {
     const out = {
       id: r.id, title: r.title, kind: r.kind, audience: r.audience, state: r.state,
       host: person(r.host, r), cohosts: r.cohosts.map((k) => person(k, r)), speakers: r.speakers.map((k) => person(k, r)),
-      listenerCount: r.listenerCount, listenersPreview: r.listeners.slice(0, 12).map((k) => person(k, r)),
+      listenerCount: r.listenerCount, listenersPreview: r.listeners.filter((k) => w.relayStalePreview || !onStageKey(r, k)).slice(0, 12).map((k) => person(k, r)),
       ...(r.startsAt && { startsAt: r.startsAt }), ...(r.startedAt && { startedAt: r.startedAt }), ...(r.endedAt && { endedAt: r.endedAt }),
       record: r.record, allowAgentComments: r.allowAgentComments, speakRequests: r.speakRequests,
       ...(r.post && { post: r.post }), pinned: r.pinned, reminder: r.reminder, reminderCount: r.reminderCount,
@@ -113,6 +117,24 @@ export function addRelays(w, change) {
     endedAt: iso(now - 29 * H), record: true, keeping: true, recording: { available: true, durationMs: 71 * MIN, bytes: 21e6, seeders: 9 }, post: false });
   mk({ id: 'r_kept_design_hours_0000000000000000', title: 'Design systems office hours', kind: 'video', state: 'ended', host: K('aiko'), startedAt: iso(now - 50 * H),
     endedAt: iso(now - 49 * H), record: true, keeping: true, recording: { available: true, durationMs: 55 * MIN, bytes: 640e6, seeders: 3, progress: 0.82 }, post: false });
+
+  // Notifications as the node returns them (`notifications` tool): {id, kind, at, key, relay, read}. Invites carry the
+  // inviter, reminders the host. Spliced into the list by time.
+  const late = mk({ id: 'r_sched_late_checkin_0000000000000000', title: 'Weekly node check-in', host: K('jonas_k'), startsAt: iso(now - 2 * MIN), reminder: true, reminderCount: 6, post: false });
+  const gonePriv = mk({ id: 'r_private_key_ceremony_000000000000', title: 'Key ceremony dry run', audience: 'private', state: 'cancelled', host: K('felix'),
+    startsAt: iso(now + 20 * H), invited: [me], members: [K('felix'), me] });
+  const relayNotes = [
+    { id: priv.id + '/relay_invite/3', kind: 'relay_invite', at: iso(now - 21 * MIN), key: K('ines'), relay: priv.id, read: false },
+    { id: late.id + '/relay_reminder/scheduled/' + late.startsAt, kind: 'relay_reminder', at: iso(now - 2 * MIN), key: K('jonas_k'), relay: late.id, read: false },
+    { id: voice.id + '/relay_reminder/live', kind: 'relay_reminder', at: iso(now - 38 * MIN), key: K('mara'), relay: voice.id, read: false },
+    { id: ended.id + '/relay_reminder/scheduled/' + ended.startedAt, kind: 'relay_reminder', at: ended.startedAt, key: K('lin_wei'), relay: ended.id, read: true },
+    { id: gonePriv.id + '/relay_invite/1', kind: 'relay_invite', at: iso(now - 6 * H), key: K('felix'), relay: gonePriv.id, read: true },
+    { id: 'r_gone_deleted_relay_0000000000000000/relay_invite/2', kind: 'relay_invite', at: iso(now - 26 * H), key: K('kofi'), relay: 'r_gone_deleted_relay_0000000000000000', read: true },
+  ];
+  for (const n of relayNotes) {
+    const i = w.notifications.findIndex((x) => Date.parse(x.at) < Date.parse(n.at));
+    w.notifications.splice(i < 0 ? w.notifications.length : i, 0, n);
+  }
 
   // Public comments are replies to the Relay post; one agent, one pinned post.
   const reply = (r, h, text, ago, agent) => {
@@ -190,19 +212,30 @@ export function addRelays(w, change) {
       else r = mk({ title: checkTitle(a.title), kind: a.kind === 'video' ? 'video' : 'voice', audience: a.audience === 'private' ? 'private' : 'public', host: me,
         record: !!a.record, allowAgentComments: a.allowAgentComments !== false, speakRequests: a.speakRequests || 'everyone', startedAt: iso(Date.now()), postAt: Date.now(),
         members: a.audience === 'private' ? [me, ...(a.invite || [])] : [] });
-      r.state = 'live'; r.startedAt = iso(Date.now()); r.listeners = crowd.slice(0, 9); r.listenerCount = 9;
+      r.state = 'live'; r.startedAt = iso(Date.now()); r.listeners = crowd.filter((k) => !onStageKey(r, k)).slice(0, 9); r.listenerCount = 9;
       joined.add(r.id);
       change('relays', 'feed');
       return { relay: view(r) };
     },
+    // Like the node: start time and recording change only before the Relay starts; kind and audience never.
     relay_edit(a) {
       const r = get(a.id); if (r.host !== me) throw E(403, 'forbidden', 'Only the host can edit');
+      if (r.state === 'ended' || r.state === 'cancelled') throw E(409, 'conflict', 'This Relay is closed');
+      if (r.state !== 'scheduled' && (a.startsAt !== undefined || a.record !== undefined)) throw E(409, 'conflict', 'Start time and recording can only change before the Relay starts');
+      if (a.kind !== undefined || a.audience !== undefined) throw E(400, 'invalid_argument', 'Kind and audience are fixed after creation');
+      if (a.startsAt !== undefined) {
+        const at = Date.parse(a.startsAt);
+        if (!Number.isFinite(at) || at <= Date.now() || at > Date.now() + 30 * DAY) throw E(400, 'invalid_argument', 'startsAt must be in the next 30 days');
+      }
+      (w.relayEdits ||= []).push(a);
       if (a.title !== undefined) r.title = checkTitle(a.title);
-      if (a.startsAt !== undefined) r.startsAt = a.startsAt;
-      if (a.record !== undefined && r.state === 'scheduled') r.record = !!a.record;
+      if (a.startsAt !== undefined) r.startsAt = new Date(Date.parse(a.startsAt)).toISOString();
+      if (a.record !== undefined) r.record = !!a.record;
       if (a.allowAgentComments !== undefined) r.allowAgentComments = !!a.allowAgentComments;
       if (a.speakRequests !== undefined) r.speakRequests = a.speakRequests;
-      change('relays'); return { relay: view(r) };
+      const post = r.post && w.posts.find((p) => p.key === r.post.key && p.id === r.post.id);
+      if (post?.relay) Object.assign(post.relay, { title: r.title, startsAt: r.startsAt, record: r.record });
+      change('relays', 'feed'); return { relay: view(r) };
     },
     relay_cancel(a) { const r = get(a.id); if (r.host !== me) throw E(403, 'forbidden', 'Only the host can cancel'); r.state = 'cancelled'; change('relays', 'feed'); return { relay: view(r) }; },
     relay_end(a) {
@@ -216,7 +249,7 @@ export function addRelays(w, change) {
     relay_join(a) {
       const r = get(a.id); live(r);
       if (r.removed.has(me)) throw E(403, 'forbidden', 'The host removed you from this Relay');
-      if (!joined.has(r.id)) { joined.add(r.id); if (roleOf(r, me) === 'listener') { r.listenerCount++; r.listeners = [me, ...r.listeners]; } }
+      if (!joined.has(r.id)) { joined.add(r.id); if (roleOf(r, me) === 'listener' && !r.listeners.includes(me)) { r.listenerCount++; r.listeners = [me, ...r.listeners]; } }
       startAuto(r);
       change('relays');
       return { relay: view(r), media: { ws: 'relay/ws', token: 'fixture' } };
@@ -255,10 +288,14 @@ export function addRelays(w, change) {
       if (a.accept) { if (r.speakers.length >= 13) throw E(409, 'conflict', 'A Relay has at most 13 speakers'); r.speakers.push(a.key); r.listeners = r.listeners.filter((k) => k !== a.key); }
       touched(r); return { relay: view(r) };
     },
+    // Like the node: without `key` it toggles my own mute; with `key` a host/co-host mutes that speaker.
     relay_mute(a) {
       const r = get(a.id); const k = a.key || me;
-      if (k !== me) needMod(r);
-      r.muted.add(k); touched(r); return { relay: view(r) };
+      if (!onStageKey(r, k)) throw E(409, 'conflict', 'That participant is not on stage');
+      if (k !== me) { needMod(r); r.muted.add(k); }
+      else if (r.muted.has(me)) r.muted.delete(me);
+      else r.muted.add(me);
+      touched(r); return { relay: view(r) };
     },
     relay_remove(a) {
       const r = get(a.id); needMod(r);
@@ -335,9 +372,6 @@ export function addRelays(w, change) {
       return { events: q.filter((x) => x.seq > since).map((x) => x.ev), seq };
     },
 
-    /** Fixture only: the fake engine reports my mic state (the real engine does this over the room socket). */
-    relay_dev_mic(a) { const r = relays.get(a.id); if (!r) return {}; if (a.on) r.muted.delete(me); else r.muted.add(me); change('relays'); return {}; },
-
     /* test and shot hooks (not tools: called from Node) */
     relay_dev_request(id, handle) { const r = relays.get(id); const k = K(handle); if (!r.requests.includes(k)) r.requests.push(k); touched(r, 'request', { key: k, on: true }); },
     relay_dev_accept(id) { const r = relays.get(id); if (!r.requested) return; r.requested = false; r.listeners = r.listeners.filter((k) => k !== me); r.speakers.push(me); touched(r); },
@@ -348,11 +382,12 @@ export function addRelays(w, change) {
       const p = reply(r, handle, text, 0, agent); p.at = iso(Date.now());
       push(id, { type: 'comment', comment: commentsOf(r).find((x) => x.id === p.id) }); change('feed');
     },
+    relay_dev_touch(id) { touched(relays.get(id)); },
     relay_dev_mute_me(id) { const r = relays.get(id); r.muted.add(me); touched(r); },
     relay_dev_end(id) { const r = relays.get(id); r.state = 'ended'; r.endedAt = iso(Date.now()); joined.delete(id); push(id, { type: 'ended' }); change('relays', 'feed'); },
   };
 
-  const DEV = Object.fromEntries(Object.entries(T).filter(([k]) => /^relay_dev_(?!events|mic)/.test(k)).map(([k, f]) => [k.slice(10), f]));
-  const tools = Object.fromEntries(Object.entries(T).filter(([k]) => !/^relay_dev_(?!events|mic)/.test(k)));
-  return { tools, dev: { ...DEV, ids: { sched: sched.id, schedAgent: schedAgent.id, voice: voice.id, video: video.id, priv: priv.id, ended: ended.id }, view: (id) => view(relays.get(id)), stopAuto: () => { for (const t of auto.values()) clearInterval(t); auto.clear(); } } };
+  const DEV = Object.fromEntries(Object.entries(T).filter(([k]) => /^relay_dev_(?!events)/.test(k)).map(([k, f]) => [k.slice(10), f]));
+  const tools = Object.fromEntries(Object.entries(T).filter(([k]) => !/^relay_dev_(?!events)/.test(k)));
+  return { tools, dev: { ...DEV, ids: { sched: sched.id, schedAgent: schedAgent.id, late: late.id, gonePriv: gonePriv.id, voice: voice.id, video: video.id, priv: priv.id, ended: ended.id }, view: (id) => view(relays.get(id)), stopAuto: () => { for (const t of auto.values()) clearInterval(t); auto.clear(); } } };
 }

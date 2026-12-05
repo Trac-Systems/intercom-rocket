@@ -1,10 +1,12 @@
 // Notifications and direct messages.
-import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
+import { html, useApp, gone as removed, useState, useEffect, useLayoutEffect, useRef, useCallback, useAreas, useTool, usePaged, VList, Avatar, Icon, Loading, Err, Empty, Confirm, Modal, Pop, act, go, enc, toast, errText, profileHref, postHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { nameOf } from './post.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote } from './emoji.js';
 import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
+import { relayNote, whenLabel } from '../lib/relay-format.js';
+import { joinRelay, useRelaySupport } from './relay-store.js';
 
 /* ---------- notifications ---------- */
 const KIND = {
@@ -38,6 +40,59 @@ function Note({ n, mine }) {
     </div></a>`;
 }
 
+/* ---------- Relay notifications (relay_invite, relay_reminder) ---------- */
+// relay_show results shared by rows (the list is virtual: rows mount and unmount while scrolling). Dropped when the
+// `relays` area changes, then re-read once per Relay.
+const relayRows = new Map();
+const relayReads = new Map();
+function readRelay(api, id) {
+  if (!relayReads.has(id)) {
+    relayReads.set(id, api.tool('relay_show', { id }).then((d) => ({ relay: d.relay || null, gone: !d.relay }),
+      (e) => (e?.code === 'not_found' || e?.status === 404 ? { relay: null, gone: true } : null))
+      .then((v) => { relayReads.delete(id); if (v) relayRows.set(id, v); return v; }));
+  }
+  return relayReads.get(id);
+}
+const clearRelayRows = () => relayRows.clear();
+function useRelayRow(id) {
+  const { api } = useApp();
+  const ok = useRelaySupport();
+  const [v, setV] = useState(() => relayRows.get(id) || null);
+  const load = useCallback(() => { if (ok && id) readRelay(api, id).then((x) => { if (x) setV(x); }); }, [ok, id]);
+  useEffect(() => { if (!relayRows.has(id)) load(); }, [load]);
+  useAreas(['relays'], useCallback(() => { relayRows.delete(id); load(); }, [load]));
+  return { ok, ...(v || { relay: null, gone: ok === false }) };
+}
+
+function RelayNote({ n }) {
+  const { api, profiles } = useApp();
+  const { relay, gone } = useRelayRow(n.relay);
+  const info = relayNote(n, relay, { gone });
+  const key = n.key || n.keys?.[0];
+  const p = { key, ...(profiles.get(key) || {}) };
+  const title = relay?.title;
+  const href = '#/relay/' + encodeURIComponent(n.relay || '');
+  const t = title ? html`<b>${title}</b>` : html`<b>This Relay</b>`;
+  const lead = info.type === 'invite' ? html`<b>${nameOf(p)}</b> invited you to a private Relay`
+    : info.type === 'live' ? html`${t} is live now`
+    : info.type === 'scheduled' ? html`${t} starts ${info.soon || !info.startsAt ? 'now' : 'at ' + whenLabel(info.startsAt)}`
+    : html`${t}: reminder`;
+  const status = info.state === 'gone' ? 'This Relay is gone' : info.state === 'ended' ? 'Ended' : info.state === 'cancelled' ? 'Cancelled'
+    : info.state === 'scheduled' && info.type === 'invite' && relay?.startsAt ? 'Starts ' + whenLabel(relay.startsAt)
+    : info.state === 'scheduled' && info.type === 'scheduled' ? 'Waiting for the host to start' : '';
+  return html`<div class=${'note rnote k-' + n.kind + (n.read ? '' : ' unread') + (info.closed ? ' closed' : '')}>
+    <span class="nk"><${Icon} n=${info.type === 'invite' ? 'lock' : 'bell'}/></span>
+    <div class="nm-m">
+      <div class="row gap-s"><${Avatar} p=${p} size=${28}/>${!n.read && html`<span class="dot" aria-label="Unread"></span>`}</div>
+      <a class="rn-link" href=${href}><span>${lead}</span> <span class="muted" data-tip=${stamp(n.at)}>· ${ago(n.at)}</span></a>
+      ${info.type === 'invite' && (title ? html`<div class="rn-title clamp2">${title}</div>` : !gone && html`<div class="muted sm">…</div>`)}
+      ${(status || info.join) && html`<div class="row gap-s rn-acts">
+        ${info.join && html`<button class="btn sm primary" onClick=${() => joinRelay(api, n.relay)}><${Icon} n=${relay?.kind === 'video' ? 'video' : 'relay'}/>Join</button>`}
+        ${status && html`<span class=${'muted sm' + (info.state === 'gone' ? ' rn-gone' : '')}>${status}</span>`}
+      </div>`}
+    </div></div>`;
+}
+
 export function Notifications() {
   const { api, me } = useApp();
   // Notifications carry {key,id}; previews of my own posts come from my recent posts.
@@ -45,6 +100,9 @@ export function Notifications() {
   const mine = new Map((own.data?.posts || []).map((p) => [p.id, p.untrustedText]));
   const [tab, setTab] = useState('all');
   const n = usePaged('notifications', {}, (d) => d.items, ['notifications']);
+  // Relay rows: fresh on every visit, and dropped for rows scrolled out of view when a Relay changes.
+  useState(() => relayRows.clear());
+  useAreas(['relays'], clearRelayRows);
   // Like X: what this page shows counts as read (the nav badge drops at once, see app.js); rows that came in unread
   // keep their highlight for this visit. New ones arriving while the page is open are marked too.
   const sent = useRef(new Set());
@@ -63,7 +121,7 @@ export function Notifications() {
       tabs=${html`<div class="tabs" role="tablist" aria-label="Notifications">${[['all', 'All'], ['mentions', 'Mentions']].map(([k, l]) =>
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>`}/>
     ${n.loading ? html`<${Loading}/>` : n.error ? html`<${Err} e=${n.error} retry=${n.reload}/>` : rows.length
-      ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => html`<${Note} n=${x} mine=${mine}/>`}/>`
+      ? html`<${VList} items=${rows} keyOf=${(x) => x.id} estimate=${88} label="Notifications" onEnd=${n.more} row=${(x) => (x.relay && x.kind.startsWith('relay_') ? html`<${RelayNote} n=${x}/>` : html`<${Note} n=${x} mine=${mine}/>`)}/>`
       : html`<${Empty} title="No notifications yet"/>`}`;
 }
 

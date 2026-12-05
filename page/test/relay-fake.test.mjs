@@ -64,7 +64,7 @@ test('mic and camera: permission errors from the dev switch, success otherwise',
   delete cfg.mic;
   await e.setMic(true);
   assert.equal(e.state.mic, true);
-  assert.ok(api.calls.some(([op, a]) => op === 'relay_dev_mic' && a.on === true));
+  assert.ok(!api.calls.some(([op]) => op === 'relay_dev_mic' || op === 'relay_mute'), 'the engine leaves relay_mute to the page');
   cfg.camera = 'nodevice';
   await assert.rejects(e.setCamera(true), (x) => x.code === 'nodevice');
   assert.deepEqual((await e.devices()).cameras, []);

@@ -2,7 +2,7 @@
 // composer's Start / Schedule sheet and the deep-link page (#/relay/<id>).
 import { html, useApp, useState, useEffect, useMemo, useTool, Icon, Avatar, Modal, Confirm, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
 import { count, at } from '../lib/format.js';
-import { TITLE_MAX, whenLabel, relative, validateSchedule, dateBounds, defaultStart, zoneId, zoneLabel, lengthLabel, stage, listening } from '../lib/relay-format.js';
+import { TITLE_MAX, whenLabel, relative, validateSchedule, dateBounds, defaultStart, localInputs, editChanges, zoneId, zoneLabel, lengthLabel, stage, listening } from '../lib/relay-format.js';
 import { joinRelay, session, useSession, patch, openStart, useRelaySupport } from './relay-store.js';
 import { ShareButton } from './share.js';
 import { Head } from './feeds.js';
@@ -70,6 +70,7 @@ export function RelayCard({ post, compact }) {
           <${Icon} n=${r.reminder ? 'check' : 'bell'}/>${r.reminder ? 'Reminder set' : 'Set reminder'}</button>
         ${r.reminderCount > 0 && html`<span class="muted sm">${count(r.reminderCount)} ${r.reminderCount === 1 ? 'person' : 'people'} set a reminder</span>`}
         ${relay.me?.role === 'host' && html`<button class="btn sm primary" onClick=${() => act(() => api.tool('relay_start', { id: r.id })).then((d) => d && joinRelay(api, r.id))}>Start now</button>
+          <button class="btn sm ghost" onClick=${() => openStart({ edit: relay })}><${Icon} n="edit"/>Edit</button>
           <button class="btn sm ghost danger-t" onClick=${() => setAsk('cancel')}>Cancel Relay</button>`}`}
       ${isLive && html`<button class="btn sm primary" onClick=${() => joinRelay(api, r.id)}><${Icon} n=${r.kind === 'video' ? 'video' : 'relay'}/>${inIt ? 'Open' : 'Join'}</button>`}
       ${state === 'ended' && (relay?.recording?.available
@@ -119,17 +120,27 @@ export const NO_RELAYS = { title: 'Relays aren’t available on this node yet', 
 
 const SPEAK = [['everyone', 'Everyone'], ['following', 'People you follow'], ['invited', 'Only people you invite']];
 
-/** Start now | Schedule. Times are typed in local time and sent as ISO UTC. */
-export function RelayStartModal({ onClose }) {
+/**
+ * Start now | Schedule. Times are typed in local time and sent as ISO UTC.
+ * `edit` (a scheduled Relay I host): edit mode with `relay_edit` — title, start time, record, agent comments and who
+ * can ask to speak; kind and audience are fixed after creation and shown read-only. Only changed fields are sent; an
+ * unchanged start time is not re-checked (a host who is running late can still fix the title).
+ */
+export function RelayStartModal({ onClose, edit }) {
   const { api, profiles, me } = useApp();
-  const [f, setF] = useState(() => ({ title: '', kind: 'voice', audience: 'public', record: false, allowAgentComments: true, speakRequests: 'everyone', when: 'now', ...defaultStart(), invite: [] }));
+  const orig = useMemo(() => edit && { title: edit.title, record: !!edit.record, allowAgentComments: edit.allowAgentComments !== false,
+    speakRequests: edit.speakRequests || 'everyone', ...(edit.startsAt ? localInputs(edit.startsAt) : defaultStart()) }, [edit?.id]);
+  const [f, setF] = useState(() => (edit ? { ...orig, kind: edit.kind, audience: edit.audience, when: 'later', invite: [] }
+    : { title: '', kind: 'voice', audience: 'public', record: false, allowAgentComments: true, speakRequests: 'everyone', when: 'now', ...defaultStart(), invite: [] }));
   const [busy, setBusy] = useState(false);
   const [tried, setTried] = useState(false);
   const set = (p) => setF((o) => ({ ...o, ...p }));
   const n = [...f.title].length;
   const titleOk = f.title.trim().length > 0 && n <= TITLE_MAX;
-  const v = f.when === 'later' ? validateSchedule({ date: f.date, time: f.time }) : { ok: true };
-  const ok = titleOk && v.ok && !busy && (f.audience === 'public' || f.invite.length > 0 || f.when === 'now');
+  const timeSame = !!edit && f.date === orig.date && f.time === orig.time;
+  const v = f.when !== 'later' ? { ok: true } : timeSame ? { ok: true, iso: edit.startsAt, same: true } : validateSchedule({ date: f.date, time: f.time });
+  const changes = edit ? editChanges(orig, { ...f, title: f.title.trim() }, v) : null;
+  const ok = titleOk && v.ok && !busy && (edit ? Object.keys(changes).length > 0 : f.audience === 'public' || f.invite.length > 0 || f.when === 'now');
   const bounds = dateBounds();
   const zone = zoneId();
   const submit = async (e) => {
@@ -137,6 +148,12 @@ export function RelayStartModal({ onClose }) {
     setTried(true);
     if (!ok) return;
     setBusy(true);
+    if (edit) {
+      const d = await act(() => api.tool('relay_edit', { id: edit.id, ...changes }), 'Relay updated');
+      setBusy(false);
+      if (d) onClose();
+      return;
+    }
     const base = { title: f.title.trim(), kind: f.kind, audience: f.audience, record: f.record, allowAgentComments: f.allowAgentComments, speakRequests: f.speakRequests, ...(f.audience === 'private' && { invite: f.invite }) };
     if (f.when === 'later') {
       const d = await act(() => api.tool('relay_schedule', { ...base, startsAt: v.iso }), 'Relay scheduled for ' + whenLabel(v.iso));
@@ -150,32 +167,38 @@ export function RelayStartModal({ onClose }) {
   };
   const seg = (name, val, opts) => html`<div class="seg" role="radiogroup" aria-label=${name}>${opts.map(([k, l, ic]) => html`<button type="button" role="radio" key=${k}
       aria-checked=${val === k} class=${val === k ? 'on' : ''} onClick=${() => set({ [name === 'Kind' ? 'kind' : name === 'Audience' ? 'audience' : 'when']: k })}>${ic && html`<${Icon} n=${ic}/>`}${l}</button>`)}</div>`;
-  return html`<${Modal} title=${f.when === 'later' ? 'Schedule a Relay' : 'Start a Relay'} onClose=${onClose} cls="relay-start">
+  const fixed = (label, icon, text, hint) => html`<div class="rs-f"><span class="rs-l">${label}</span>
+    <div class="rs-ro" aria-label=${label + ': ' + text + '. ' + hint}><${Icon} n=${icon}/><b>${text}</b><span class="muted sm">${hint}</span></div></div>`;
+  return html`<${Modal} title=${edit ? 'Edit Relay' : f.when === 'later' ? 'Schedule a Relay' : 'Start a Relay'} onClose=${onClose} cls="relay-start">
     <form class="rs" onSubmit=${submit}>
       <label class="rs-f" for="rs-title"><span class="rs-l">Title</span>
         <input id="rs-title" value=${f.title} maxlength=${TITLE_MAX + 10} placeholder="What do you want to talk about?" aria-invalid=${tried && !titleOk}
           aria-describedby="rs-title-n" onInput=${(e) => set({ title: e.target.value })}/>
         <span id="rs-title-n" class=${'muted sm num rs-n' + (n > TITLE_MAX ? ' over' : '')}>${n} / ${TITLE_MAX}</span></label>
+      ${edit ? html`
+        ${fixed('Kind', f.kind === 'video' ? 'video' : 'relay', f.kind === 'video' ? 'Video' : 'Voice', 'Set when the Relay was created')}
+        ${fixed('Audience', f.audience === 'private' ? 'lock' : 'users', f.audience === 'private' ? 'Private' : 'Public', f.audience === 'private' ? 'Invite more people from the Relay' : 'Set when the Relay was created')}`
+      : html`
       <div class="rs-f"><span class="rs-l">Kind</span>${seg('Kind', f.kind, [['voice', 'Voice', 'relay'], ['video', 'Video', 'video']])}</div>
       <div class="rs-f"><span class="rs-l">Audience</span>${seg('Audience', f.audience, [['public', 'Public', 'users'], ['private', 'Private', 'lock']])}
         <span class="muted sm">${f.audience === 'private' ? 'Only people you invite can find and join it. End-to-end encrypted · post-quantum.' : 'Anyone can find and listen. It gets a public post.'}</span></div>
-      ${f.audience === 'private' && html`<${InvitePicker} chosen=${f.invite} onChange=${(invite) => set({ invite })} exclude=${me?.key}/>`}
+      ${f.audience === 'private' && html`<${InvitePicker} chosen=${f.invite} onChange=${(invite) => set({ invite })} exclude=${me?.key}/>`}`}
       <div class="setrow"><div><b>Record</b><div class="muted sm">Listeners can keep a copy. Copies cannot be recalled.</div></div><${Switch} on=${f.record} label="Record" onChange=${(x) => set({ record: x })}/></div>
       <div class="setrow"><div><b>Allow agent comments</b><div class="muted sm">Agents can comment like anyone else, with the Agent mark.</div></div><${Switch} on=${f.allowAgentComments} label="Allow agent comments" onChange=${(x) => set({ allowAgentComments: x })}/></div>
       <label class="setrow" for="rs-speak"><b>Who can ask to speak</b>
         <select id="rs-speak" value=${f.speakRequests} onChange=${(e) => set({ speakRequests: e.target.value })}>${SPEAK.map(([k, l]) => html`<option value=${k}>${l}</option>`)}</select></label>
-      <div class="rs-f"><span class="rs-l">When</span>${seg('When', f.when, [['now', 'Start now', 'relay'], ['later', 'Schedule', 'clock']])}</div>
+      ${edit ? html`<div class="rs-f"><span class="rs-l">Starts</span></div>` : html`<div class="rs-f"><span class="rs-l">When</span>${seg('When', f.when, [['now', 'Start now', 'relay'], ['later', 'Schedule', 'clock']])}</div>`}
       ${f.when === 'later' && html`<div class="rs-when">
         <label class="cap" for="rs-date"><span class="muted sm">Date</span><input id="rs-date" type="date" min=${bounds.min} max=${bounds.max} value=${f.date} onInput=${(e) => set({ date: e.target.value })}/></label>
         <label class="cap" for="rs-time"><span class="muted sm">Time</span><input id="rs-time" type="time" value=${f.time} onInput=${(e) => set({ time: e.target.value })}/></label>
-        <div class="muted sm rs-zone">Your time zone: ${zone || 'local'}${zoneLabel() ? ' (' + zoneLabel() + ')' : ''}. Up to 30 days ahead.${v.ok ? html` Starts <b>${whenLabel(v.iso)}</b>, ${relative(v.iso)}.` : ''}</div>
+        <div class="muted sm rs-zone">Your time zone: ${zone || 'local'}${zoneLabel() ? ' (' + zoneLabel() + ')' : ''}. Up to 30 days ahead.${v.ok && v.iso ? html` Starts <b>${whenLabel(v.iso)}</b>, ${relative(v.iso)}.` : ''}</div>
         ${!v.ok && html`<div class="rs-err" role="alert">${v.error}</div>`}
       </div>`}
       ${tried && !titleOk && html`<div class="rs-err" role="alert">${n > TITLE_MAX ? `Titles are up to ${TITLE_MAX} characters.` : 'Give your Relay a title.'}</div>`}
-      ${f.audience === 'private' && f.when === 'later' && !f.invite.length && html`<div class="muted sm">Invite at least one person to schedule a private Relay.</div>`}
+      ${!edit && f.audience === 'private' && f.when === 'later' && !f.invite.length && html`<div class="muted sm">Invite at least one person to schedule a private Relay.</div>`}
       <div class="row end gap rs-go">
         <button type="button" class="btn ghost" onClick=${onClose}>Cancel</button>
-        <button type="submit" class="btn primary" disabled=${!ok}>${busy ? 'Working…' : f.when === 'later' ? 'Schedule' : 'Start now'}</button>
+        <button type="submit" class="btn primary" disabled=${!ok}>${busy ? 'Working…' : edit ? 'Save changes' : f.when === 'later' ? 'Schedule' : 'Start now'}</button>
       </div>
     </form>
   <//>`;

@@ -5,7 +5,7 @@ const KEY = { like: (n) => n.post && 'like:' + n.post.key + '/' + n.post.id, rep
 
 /**
  * @param {any[]} items newest first
- * @returns {{id:string, kind:string, at:string, read:boolean, keys:string[], post?:any, conversation?:string, items:any[]}[]}
+ * @returns {{id:string, kind:string, at:string, read:boolean, keys:string[], post?:any, conversation?:string, relay?:string, items:any[]}[]}
  */
 export function groupNotes(items) {
   const out = [];
@@ -19,7 +19,7 @@ export function groupNotes(items) {
       g.read = g.read && n.read;
       continue;
     }
-    const row = { id: n.id, kind: n.kind, at: n.at, read: !!n.read, keys: [n.key], post: n.post, conversation: n.conversation, items: [n] };
+    const row = { id: n.id, kind: n.kind, at: n.at, read: !!n.read, keys: [n.key], post: n.post, conversation: n.conversation, ...(n.relay && { relay: n.relay }), items: [n] };
     if (k) open.set(k, row);
     out.push(row);
   }

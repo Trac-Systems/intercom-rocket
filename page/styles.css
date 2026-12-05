@@ -930,3 +930,14 @@ body:has(.dock) main { padding-bottom: 96px; }
   .rb.req .rb-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
 @media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { transform: translate(calc(-50% + (var(--i, 0) - 1.5) * 12px), calc(var(--i, 0) * -14px - 20px)); } }
+
+/* Relay notifications (views/inbox.js RelayNote) */
+.rnote .rn-link { color: inherit; text-decoration: none; }
+.rnote .rn-link:hover b, .rnote .rn-link:focus-visible b { text-decoration: underline; }
+.rnote .rn-title { font-weight: 600; }
+.rnote .rn-acts { align-items: center; }
+.k-relay_invite .nk, .k-relay_reminder .nk { color: var(--ring); }
+.rnote.closed .nk { color: var(--muted); }
+/* Edit Relay: kind and audience are fixed after creation */
+.rs-ro { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 10px; }
+.rs-ro .i { width: 18px; height: 18px; color: var(--muted); }

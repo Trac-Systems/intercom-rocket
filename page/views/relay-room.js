@@ -2,7 +2,7 @@
 // and local reminders. One Relay at a time (relay-store.js).
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
-import { REACTIONS, ROLE_LABEL, stage, canModerate, onStage, listening, mediaError, loudest, whenLabel } from '../lib/relay-format.js';
+import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel } from '../lib/relay-format.js';
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
@@ -19,7 +19,7 @@ export function RelayHost() {
   return html`<${Fragment}>
     ${s.id && s.open && html`<${Room} key=${s.id}/>`}
     ${s.id && !s.open && html`<${Dock}/>`}
-    ${s.start && html`<${RelayStartModal} onClose=${() => patch({ start: null })}/>`}
+    ${s.start && html`<${RelayStartModal} key=${s.start.edit?.id || 'new'} edit=${s.start.edit} onClose=${() => patch({ start: null })}/>`}
   <//>`;
 }
 
@@ -178,10 +178,11 @@ function VideoTile({ r, p, main }) {
 /** Listener avatars under the stage. */
 function Listeners({ r }) {
   const { me } = useApp();
-  const more = Math.max(0, (r.listenerCount || 0) - (r.listenersPreview || []).length);
+  const ls = listeners(r);
+  const more = Math.max(0, (r.listenerCount || 0) - ls.length);
   return html`<div class="lsn">
     <div class="lsn-h"><b>Listeners</b><span class="muted sm num">${count(r.listenerCount) || '0'}</span></div>
-    ${(r.listenersPreview || []).length ? html`<div class="lsn-row" role="list" aria-label="Listeners">${r.listenersPreview.map((p) => html`<div class="lsn-i" role="listitem" key=${p.key}>
+    ${ls.length ? html`<div class="lsn-row" role="list" aria-label="Listeners">${ls.map((p) => html`<div class="lsn-i" role="listitem" key=${p.key}>
         <${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} label=${nameOf(p) + ', listener'}><${Avatar} p=${p} size=${40}/><//>
         <span class="sm clamp">${p.key === me?.key ? 'You' : nameOf(p)}</span></div>`)}
       ${more > 0 && html`<button class="lsn-more" onClick=${() => patch({ panel: 'people', peopleTab: 'listeners' })} aria-label=${'Show listeners, ' + count(more) + ' more'}>+${count(more)}</button>`}</div>`
@@ -291,8 +292,8 @@ function People({ r, onClose }) {
           <button class="btn primary sm" onClick=${() => answer(p.key, true)} aria-label=${'Accept ' + nameOf(p)}>Accept</button></div>`))
         : html`<p class="muted pad">No requests right now. ${r.speakRequests === 'everyone' ? 'Everyone can ask to speak.' : r.speakRequests === 'following' ? 'People you follow can ask to speak.' : 'Only people you invite can speak.'}</p>`)}
       ${tab === 'speakers' && stage(r).map((p) => row(p, html`<${PersonMenu} r=${r} p=${p} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
-      ${tab === 'listeners' && html`${(r.listenersPreview || []).map((p) => row({ ...p, role: 'listener' }, html`<${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
-        ${r.listenerCount > (r.listenersPreview || []).length && html`<p class="muted sm pad">and ${count(r.listenerCount - (r.listenersPreview || []).length)} more listening</p>`}`}
+      ${tab === 'listeners' && html`${listeners(r).map((p) => row({ ...p, role: 'listener' }, html`<${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
+        ${r.listenerCount > listeners(r).length && html`<p class="muted sm pad">and ${count(r.listenerCount - listeners(r).length)} more listening</p>`}`}
     </div>
     ${r.audience === 'private' && r.private && html`<p class="muted sm pad"><${Icon} n="lock"/> ${r.private.memberCount} members can join this private Relay.</p>`}
   <//>`;
