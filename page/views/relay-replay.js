@@ -13,7 +13,7 @@ export function Replay({ id }) {
   const { api } = useApp();
   const sup = useRelaySupport();
   const s = useTool('relay_show', sup ? { id } : null, ['relays']);
-  const cm = useTool('relay_comments', sup ? { id, limit: 200 } : null, []);
+  const cm = useTool('relay_comments', sup ? { id, limit: 100 } : null, []);
   const r = s.data?.relay;
   const [pl, setPl] = useState(null);
   const [st, setSt] = useState({ ms: 0, dur: 0, playing: false, buffering: true, error: null, talk: [] });
@@ -25,8 +25,9 @@ export function Replay({ id }) {
     loadEngine(api).then((e) => {
       if (gone) return;
       player = e.replay(id);
-      player.on('time', (t) => setSt((o) => ({ ...o, ms: t.ms, dur: t.durationMs ?? player.durationMs })));
-      player.on('buffering', (b) => setSt((o) => ({ ...o, buffering: !!b?.on })));
+      // The engine reports the position as a number of ms (the fake as { ms, durationMs }).
+      player.on('time', (t) => setSt((o) => ({ ...o, ms: typeof t === 'number' ? t : t.ms, dur: (typeof t === 'object' && t.durationMs) || player.durationMs || o.dur })));
+      player.on('buffering', (b) => setSt((o) => ({ ...o, buffering: typeof b === 'boolean' ? b : !!b?.on })));
       player.on('ended', () => setSt((o) => ({ ...o, playing: false })));
       player.on('error', (er) => setSt((o) => ({ ...o, error: er, buffering: false })));
       player.on('levels', (lv) => { const k = Object.keys(lv || {}).filter((x) => lv[x] > 0.12).sort(); setSt((o) => (o.talk.join() === k.join() ? o : { ...o, talk: k })); });
