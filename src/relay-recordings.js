@@ -493,7 +493,7 @@ export class RelayRecordings {
         requireThat(previous || active(data.meta.state) && this.#writers.has(data.meta.id),
           'not_found', 'No Relay recording seeder is available');
         requireThat(++missing < 4, 'conflict', 'The rest of the Relay recording is unavailable');
-        await delay(1000, undefined, { ref: false });
+        await delay(1000);
         continue;
       }
       missing = 0;

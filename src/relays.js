@@ -1057,7 +1057,7 @@ export class Relays {
     const send = () => this.#send(room, 'command', { id: command, op, args }, room.rootKey());
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#settle(command, new ApiError('conflict', 'The Relay host did not respond')),
-        this.timing.command).unref();
+        this.timing.command);
       const retry = setInterval(send, 900).unref();
       this.#pending.set(command, { room, timer, retry, resolve, reject });
       send();
@@ -1357,7 +1357,7 @@ export class Relays {
           watch.pending.delete(wire.id);
           resolve(error);
         };
-        const timer = setTimeout(() => finish('conflict'), COMMENT_WAIT_MS).unref();
+        const timer = setTimeout(() => finish('conflict'), COMMENT_WAIT_MS);
         const retry = setInterval(send, 1000).unref();
         watch.pending.set(wire.id, finish);
         send();

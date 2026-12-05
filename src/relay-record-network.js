@@ -170,7 +170,7 @@ export class RecordingNetwork {
     } });
     peer.ask = value => new Promise(resolve => {
       const id = peer.sequence = (peer.sequence + 1) >>> 0;
-      const timer = setTimeout(() => finish(null), REQUEST_MS).unref();
+      const timer = setTimeout(() => finish(null), REQUEST_MS);
       peer.request = { id, timer, resolve };
       peer.want.send(Buffer.from(serial({ ...value, req: id })));
     });
@@ -222,7 +222,7 @@ export class RecordingNetwork {
           }
         }
         if (!wait && tried.size) break;
-        await delay(100, undefined, { ref: false });
+        await delay(100);
       } while (!this.#closed && performance.now() < until);
       return null;
     } finally {
