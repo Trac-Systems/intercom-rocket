@@ -342,8 +342,14 @@ test('a community feed opens after joining', async () => {
   const c = w.communities.find((x) => !x.joined);
   const pg = await page({ route: 'communities/' + c.id });
   assert.match(await pg.textContent('main'), /Join to read and post/);
+  // A slow node answer must not hold the button (owner 12-05): it flips at once, like Follow.
+  w.delay.community_join = 3000;
+  const clicked = Date.now();
   await pg.locator('.chead').getByRole('button', { name: 'Join' }).click();
+  await pg.locator('.chead').getByRole('button', { name: 'Joined' }).waitFor({ timeout: 1000 });
+  assert.ok(Date.now() - clicked < 1500, 'joined on screen at once');
   await pg.waitForSelector('main .composer');
+  w.delay.community_join = 0;
   await settle(pg);
   assert.deepEqual(pg.errors, []);
   await pg.context().close();

@@ -5,6 +5,32 @@ import { Composer, ClosedBar } from './post.js';
 import { Account } from './people.js';
 import { at, shortKey } from '../lib/format.js';
 import { ShareButton } from './share.js';
+import { createFollows, stillRunning } from '../lib/accounts.js';
+
+/** Joined communities as shown: a click flips every Join button at once (like Follow); the node call runs behind. */
+const joins = createFollows();
+function useJoined(c) {
+  const [, force] = useState(0);
+  useEffect(() => joins.sub(() => force((x) => x + 1)), []);
+  useEffect(() => { if (c?.id && c.joined != null) joins.seen(c.id, c.joined); });
+  return joins.get(c?.id, c?.joined);
+}
+function setJoined(api, c, on) {
+  joins.set(c.id, on);
+  return api.tool('community_join', on ? { id: c.id } : { id: c.id, leave: true }).then(
+    () => joins.settle(c.id, on),
+    (e) => {
+      if (stillRunning(e)) { joins.settle(c.id, on); return; }
+      joins.drop(c.id);
+      toast(e?.message || 'Could not ' + (on ? 'join' : 'leave') + ' the community');
+    });
+}
+function JoinButton({ c }) {
+  const { api } = useApp();
+  const on = useJoined(c);
+  return html`<button class=${'btn sm ' + (on ? 'ghost' : 'light')} aria-pressed=${on}
+    onClick=${(e) => { e.preventDefault(); e.stopPropagation(); setJoined(api, c, !on); }}>${on ? 'Joined' : 'Join'}</button>`;
+}
 
 /* ---------- lists ---------- */
 export function Lists({ parts, query }) {
@@ -121,7 +147,7 @@ function CommunityRow({ c }) {
   return html`<a class="rowlink" href=${'#/communities/' + enc(c.id)}><span class="tile grad"><${Icon} n="users"/></span>
     <div class="grow"><div class="row gap-s"><b class="clamp">${c.untrustedName}</b>${c.closed && html`<${ClosedBadge}/>`}</div>${c.untrustedDescription && html`<div class="muted sm clamp">${c.untrustedDescription}</div>`}
       <div class="muted sm">${c.moderators.length} ${c.moderators.length === 1 ? 'moderator' : 'moderators'}</div></div>
-    <button class=${'btn sm ' + (c.joined ? 'ghost' : 'light')} onClick=${(e) => { e.preventDefault(); act(() => api.tool('community_join', c.joined ? { id: c.id, leave: true } : { id: c.id }), c.joined ? 'Left' : 'Joined'); }}>${c.joined ? 'Joined' : 'Join'}</button></a>`;
+    <${JoinButton} c=${c}/></a>`;
 }
 
 const CLOSED_TIP = 'Closed by the founder: posts stay readable, nobody can post or reply';
@@ -172,7 +198,7 @@ function CommunityView({ id }) {
       right=${x && html`<div class="row gap-s">
         <${ShareButton} kind="community" item=${x} cls="iconbtn"/>
         ${x.key === me?.key && html`<button class="btn sm ghost" onClick=${() => setEditing(true)}>Edit</button>`}
-        <button class=${'btn sm ' + (x.joined ? 'ghost' : 'light')} onClick=${() => act(() => api.tool('community_join', x.joined ? { id, leave: true } : { id }))}>${x.joined ? 'Joined' : 'Join'}</button></div>`}/>
+        <${JoinButton} c=${x}/></div>`}/>
     ${editing && x && html`<${CommunityCreate} community=${x} onClose=${() => setEditing(false)}/>`}
     ${x?.untrustedDescription && html`<p class="pad muted">${x.untrustedDescription}</p>`}
     ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : !x ? html`<${Empty} title="Community not found"/>`

@@ -717,6 +717,7 @@ class RocketService extends EventEmitter {
     let result;
     if (community) {
       requireThat(!poll, 'invalid_argument', 'Polls are published to the public feed');
+      await this.publicEvents.communityReady(community);
       result = this.publicEvents.publish({ text, quote, community, parent, authorKind: caller.kind });
     } else {
       if (poll) requireThat(optionsValid(poll.options) && poll.closesAt > this.now() && poll.closesAt <= this.now() + 7 * DAY,
@@ -785,6 +786,7 @@ class RocketService extends EventEmitter {
     const post = remove ? this.getPost(ref) ?? { ...ref,
       ...this.sql('SELECT channel FROM rocket_extra_posts WHERE key=? AND id=?').get(key, id) } : this.getParent(ref);
     const community = post.channel?.startsWith(COMMUNITY);
+    if (community) await this.publicEvents.communityReady(post.channel.slice(COMMUNITY.length));
     const current = community ? this.publicEvents.communityReaction(post, kind) : this.ownReaction(kind, post);
     const field = kind === 'like' ? 'liked' : 'reposted';
     if ((community ? !!current?.active : !!current) === !remove) return { sent: false, [field]: !remove };

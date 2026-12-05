@@ -508,6 +508,8 @@ export class PublicEvents {
       .map(row => this.communityView(row)) };
   }
 
+  #syncing = new Map();
+
   #subscription(job) {
     const result = this.#subscriptions.then(job);
     this.#subscriptions = result.catch(() => {});
@@ -517,41 +519,53 @@ export class PublicEvents {
   settle() { return this.#subscriptions; }
 
   createCommunity({ name, description, moderators = [] }) {
-    return this.#subscription(async () => {
-      this.#subscriptionRoom();
-      const nonce = randomUUID();
-      const id = communityId(this.me, nonce);
-      this.send({ kind: 'community', id, nonce, name, ...(description && { description }), moderators });
-      await this.#joinCommunity({ id });
-      return { community: this.communityView(this.communityRow(id)) };
-    });
+    this.#subscriptionRoom();
+    const nonce = randomUUID();
+    const id = communityId(this.me, nonce);
+    this.send({ kind: 'community', id, nonce, name, ...(description && { description }), moderators });
+    this.joinCommunity({ id });
+    return { community: this.communityView(this.communityRow(id)) };
   }
 
-  joinCommunity(args) { return this.#subscription(() => this.#joinCommunity(args)); }
+  /**
+   * Join or leave at once: the choice is saved and answered now. Announcing the channel waits for a swarm flush (often
+   * many seconds), so the network part runs behind the answer, in order with other joins and leaves; when the network
+   * refuses the channel, the join is undone and pages refresh.
+   */
+  joinCommunity({ id, leave = false }) {
+    const row = this.communityRow(id);
+    requireThat(row && !this.blocked(row.key), 'not_found', 'Unknown community');
+    if (!!row.joined === !leave) return { joined: !leave };
+    if (!leave) this.#subscriptionRoom();
+    this.sql('UPDATE rocket_communities SET joined=? WHERE id=?').run(+!leave, id);
+    this.changed('communities', 'feed');
+    const work = this.#subscription(() => this.#syncCommunity(id)).catch(this.log ?? (() => {}));
+    this.#syncing.set(id, work);
+    work.finally(() => { if (this.#syncing.get(id) === work) this.#syncing.delete(id); });
+    return { joined: !leave };
+  }
+
+  /** Resolves once a just-made join or leave of this community reached the network (posting right after joining). */
+  communityReady(id) { return id ? this.#syncing.get(id) ?? Promise.resolve() : Promise.resolve(); }
+
 
   #subscriptionRoom() {
     requireThat(!this.sql('SELECT 1 FROM rocket_communities WHERE joined=1 LIMIT 1 OFFSET 19').get(),
       'rate_limited', 'Community subscription limit reached');
   }
 
-  async #joinCommunity({ id, leave = false }) {
-    const row = this.communityRow(id);
-    requireThat(row && !this.blocked(row.key), 'not_found', 'Unknown community');
+  /** Bring the network subscription in line with the saved choice (runs in the subscription queue). */
+  async #syncCommunity(id) {
     const channel = COMMUNITY + id;
-    if (!!row.joined === !leave) return { joined: !leave };
-    if (leave) await this.network.leave(channel);
-    else {
-      this.#subscriptionRoom();
-      requireThat(await this.network.join(channel), 'rate_limited', 'The network did not admit the subscription');
-      if (!this.communityRow(id)) {
-        await this.network.leave(channel);
-        requireThat(false, 'not_found', 'Unknown community');
-      }
+    if (!this.communityRow(id)?.joined) return this.network.leave(channel);
+    const joined = await this.network.join(channel);
+    const row = this.communityRow(id);
+    if (joined && row?.joined) return this.network.requestCommunity(channel);
+    if (joined) return this.network.leave(channel);
+    if (row?.joined) {
+      this.sql('UPDATE rocket_communities SET joined=0 WHERE id=?').run(id);
+      this.changed('communities', 'feed');
     }
-    this.sql('UPDATE rocket_communities SET joined=? WHERE id=?').run(+!leave, id);
-    if (!leave) this.network.requestCommunity(channel);
-    this.changed('communities', 'feed');
-    return { joined: !leave };
   }
 
   #communityMessage(row) {
