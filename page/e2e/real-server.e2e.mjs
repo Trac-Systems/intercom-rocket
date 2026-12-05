@@ -11,6 +11,7 @@ import { chromium } from 'playwright-core';
 import { SHELL, DESKTOP, PHONE, settle, R } from './lib.mjs';
 import { createWorld } from '../dev/fixtures.mjs';
 import { makeTools } from '../dev/server.mjs';
+import { addRelays } from '../dev/relays.mjs';
 
 const SERVER = new URL('../../src/server.js', import.meta.url);
 const skip = !existsSync(SERVER) && 'src/server.js not present';
@@ -32,6 +33,8 @@ before(async () => {
     cardImage: async (h) => (world.cardImages.get(h) ? { type: 'image/png', bytes: world.cardImages.get(h) } : null),
   });
   service.handlers = makeTools(world, (...areas) => service.emit('change', areas));
+  // The real server lists the Relay tools; answer them from the fixture Relay world.
+  Object.assign(service.handlers, addRelays(world, (...areas) => service.emit('change', areas)).tools);
   dataDir = mkdtempSync(join(tmpdir(), 'rocket-page-'));
   srv = await serve(service, { port: 59960, dataDir });
   base = `http://127.0.0.1:${srv.port}/`;

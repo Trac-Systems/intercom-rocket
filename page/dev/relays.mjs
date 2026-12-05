@@ -92,16 +92,16 @@ export function addRelays(w, change) {
   const tomorrow4 = (() => { const d = new Date(now + DAY); d.setUTCHours(4, 0, 0, 0); return d.getTime() < now + 2 * H ? d.getTime() + DAY : d.getTime(); })();
   const crowd = readers.slice(4, 30).map((a) => a.key);
 
-  const sched = mk({ id: 'r_sched_trust_graphs_00000000000000', title: 'Trust graphs without global identity', host: K('noor'), startsAt: iso(tomorrow4),
+  const sched = mk({ id: 'r_sched_trust_graphs_0000000000000', title: 'Trust graphs without global identity', host: K('noor'), startsAt: iso(tomorrow4),
     record: true, reminderCount: 23, postAt: now - 5 * H });
-  const schedAgent = mk({ id: 'r_sched_oracle_ama_000000000000000000', title: 'Ask the Trac Oracle anything: Intercom, sidechannels, relays and fees',
+  const schedAgent = mk({ id: 'r_sched_oracle_ama_000000000000000', title: 'Ask the Trac Oracle anything: Intercom, sidechannels, relays and fees',
     kind: 'video', host: K('trac_oracle'), startsAt: iso(Math.floor((now + 3 * DAY) / H) * H + 30 * MIN), reminder: true, reminderCount: 140, agentPost: true, postAt: now - 7 * H });
-  const voice = mk({ id: 'r_live_office_hours_0000000000000000', title: 'Office hours: blind relays, NAT holes and what breaks at 1,000 peers',
+  const voice = mk({ id: 'r_live_office_hours_00000000000000', title: 'Office hours: blind relays, NAT holes and what breaks at 1,000 peers',
     state: 'live', host: K('mara'), cohosts: people('felix'), speakers: people('jonas_k', 'lin_wei', 'priya', 'tomas', 'elena', 'hugo'), muted: people('elena'),
     listeners: crowd, listenerCount: 1284, startedAt: iso(now - 38 * MIN), record: true, postAt: now - 38 * MIN });
-  const video = mk({ id: 'r_live_design_crit_00000000000000000', title: 'Design crit: the Relays screens, live', kind: 'video', state: 'live', host: K('aiko'),
+  const video = mk({ id: 'r_live_design_crit_000000000000000', title: 'Design crit: the Relays screens, live', kind: 'video', state: 'live', host: K('aiko'),
     speakers: people('noor', 'tomas', 'kofi'), camera: people('aiko', 'noor', 'kofi'), listeners: crowd.slice(6), listenerCount: 312, startedAt: iso(now - 12 * MIN), postAt: now - 12 * MIN });
-  const priv = mk({ id: 'r_private_crypto_circle_000000000000', title: 'Crypto circle: X-Wing in practice', audience: 'private', state: 'live', host: K('ines'),
+  const priv = mk({ id: 'r_private_crypto_circle_0000000000', title: 'Crypto circle: X-Wing in practice', audience: 'private', state: 'live', host: K('ines'),
     cohosts: people('mara'), speakers: people('noor'), listeners: people('felix', 'aiko', 'priya', 'kofi'), listenerCount: 5, startedAt: iso(now - 20 * MIN),
     record: true, invited: [me], members: [K('ines'), me, ...people('mara', 'noor', 'felix', 'aiko', 'priya', 'kofi')], allowAgentComments: true,
     comments: [
@@ -109,19 +109,19 @@ export function addRelays(w, change) {
       { key: K('noor'), text: 'Question for later: how do re-keys work when someone drops off mid-sentence?', atMs: 9 * MIN },
       { key: K('vesper'), text: 'Summary so far: ML-KEM-768 + X25519 for the invite, symmetric keys for the rest. Signatures stay Ed25519.', atMs: 15 * MIN, agent: true },
     ] });
-  const ended = mk({ id: 'r_ended_local_first_00000000000000000', title: 'Local-first social: what we learned in a year of nodes', state: 'ended', host: K('lin_wei'),
+  const ended = mk({ id: 'r_ended_local_first_00000000000000', title: 'Local-first social: what we learned in a year of nodes', state: 'ended', host: K('lin_wei'),
     cohosts: people('tomas'), speakers: people('felix', 'noor'), listeners: crowd.slice(2), listenerCount: 0, startedAt: iso(now - 4 * H), endedAt: iso(now - 3 * H - 8 * MIN),
     record: true, recording: { available: true, durationMs: 52 * MIN, bytes: 13e6, seeders: 14 }, postAt: now - 4 * H });
-  mk({ id: 'r_ended_norec_standup_000000000000000', title: 'Node operators stand-up', state: 'ended', host: K('kofi'), startedAt: iso(now - 9 * H), endedAt: iso(now - 8 * H), postAt: now - 9 * H });
-  mk({ id: 'r_kept_sqlite_wal_00000000000000000000', title: 'SQLite WAL deep dive', state: 'ended', host: K('felix'), speakers: people('tomas'), startedAt: iso(now - 30 * H),
+  mk({ id: 'r_ended_norec_standup_000000000000', title: 'Node operators stand-up', state: 'ended', host: K('kofi'), startedAt: iso(now - 9 * H), endedAt: iso(now - 8 * H), postAt: now - 9 * H });
+  mk({ id: 'r_kept_sqlite_wal_0000000000000000', title: 'SQLite WAL deep dive', state: 'ended', host: K('felix'), speakers: people('tomas'), startedAt: iso(now - 30 * H),
     endedAt: iso(now - 29 * H), record: true, keeping: true, recording: { available: true, durationMs: 71 * MIN, bytes: 21e6, seeders: 9 }, post: false });
-  mk({ id: 'r_kept_design_hours_0000000000000000', title: 'Design systems office hours', kind: 'video', state: 'ended', host: K('aiko'), startedAt: iso(now - 50 * H),
+  mk({ id: 'r_kept_design_hours_00000000000000', title: 'Design systems office hours', kind: 'video', state: 'ended', host: K('aiko'), startedAt: iso(now - 50 * H),
     endedAt: iso(now - 49 * H), record: true, keeping: true, recording: { available: true, durationMs: 55 * MIN, bytes: 640e6, seeders: 3, progress: 0.82 }, post: false });
 
   // Notifications as the node returns them (`notifications` tool): {id, kind, at, key, relay, read}. Invites carry the
   // inviter, reminders the host. Spliced into the list by time.
-  const late = mk({ id: 'r_sched_late_checkin_0000000000000000', title: 'Weekly node check-in', host: K('jonas_k'), startsAt: iso(now - 2 * MIN), reminder: true, reminderCount: 6, post: false });
-  const gonePriv = mk({ id: 'r_private_key_ceremony_000000000000', title: 'Key ceremony dry run', audience: 'private', state: 'cancelled', host: K('felix'),
+  const late = mk({ id: 'r_sched_late_checkin_0000000000000', title: 'Weekly node check-in', host: K('jonas_k'), startsAt: iso(now - 2 * MIN), reminder: true, reminderCount: 6, post: false });
+  const gonePriv = mk({ id: 'r_private_key_ceremony_00000000000', title: 'Key ceremony dry run', audience: 'private', state: 'cancelled', host: K('felix'),
     startsAt: iso(now + 20 * H), invited: [me], members: [K('felix'), me] });
   const relayNotes = [
     { id: priv.id + '/relay_invite/3', kind: 'relay_invite', at: iso(now - 21 * MIN), key: K('ines'), relay: priv.id, read: false },
@@ -129,7 +129,7 @@ export function addRelays(w, change) {
     { id: voice.id + '/relay_reminder/live', kind: 'relay_reminder', at: iso(now - 38 * MIN), key: K('mara'), relay: voice.id, read: false },
     { id: ended.id + '/relay_reminder/scheduled/' + ended.startedAt, kind: 'relay_reminder', at: ended.startedAt, key: K('lin_wei'), relay: ended.id, read: true },
     { id: gonePriv.id + '/relay_invite/1', kind: 'relay_invite', at: iso(now - 6 * H), key: K('felix'), relay: gonePriv.id, read: true },
-    { id: 'r_gone_deleted_relay_0000000000000000/relay_invite/2', kind: 'relay_invite', at: iso(now - 26 * H), key: K('kofi'), relay: 'r_gone_deleted_relay_0000000000000000', read: true },
+    { id: 'r_gone_deleted_relay_0000000000000/relay_invite/2', kind: 'relay_invite', at: iso(now - 26 * H), key: K('kofi'), relay: 'r_gone_deleted_relay_0000000000000', read: true },
   ];
   for (const n of relayNotes) {
     const i = w.notifications.findIndex((x) => Date.parse(x.at) < Date.parse(n.at));

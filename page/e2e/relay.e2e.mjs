@@ -313,7 +313,7 @@ test('settings: storage cap, delete my copy, devices, echo and noise', async () 
 
 test('permission errors: denied and no device with fixes; AgentHub frame without and with the mic grant', async () => {
   const { pg, dev, ids, server, close } = await fresh();
-  await pg.evaluate(() => { localStorage.setItem('rocket.relayFake', JSON.stringify({ mic: 'denied' })); localStorage.setItem('rocket.relayRecOk', JSON.stringify(['r_live_office_hours_0000000000000000'])); });
+  await pg.evaluate(() => { localStorage.setItem('rocket.relayFake', JSON.stringify({ mic: 'denied' })); localStorage.setItem('rocket.relayRecOk', JSON.stringify(['r_live_office_hours_00000000000000'])); });
   await join(pg, ids.voice);
   await pg.getByRole('button', { name: 'Request to speak' }).click();
   dev.accept(ids.voice);
