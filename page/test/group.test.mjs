@@ -17,3 +17,12 @@ test('likes and reposts of one post and follows collapse; replies do not', () =>
   assert.equal(g[0].read, false);
   assert.equal(g[0].items.length, 3);
 });
+
+test('Relay notifications keep their Relay id and never group', () => {
+  const g = groupNotes([
+    { id: 'r1/relay_invite/1', kind: 'relay_invite', key: 'a', relay: 'r1', at: '2', read: false },
+    { id: 'r2/relay_reminder/live', kind: 'relay_reminder', key: 'b', relay: 'r2', at: '1', read: true },
+    { id: 'r3/relay_reminder/live', kind: 'relay_reminder', key: 'b', relay: 'r3', at: '0', read: true },
+  ]);
+  assert.deepEqual(g.map((x) => [x.kind, x.relay, x.keys[0]]), [['relay_invite', 'r1', 'a'], ['relay_reminder', 'r2', 'b'], ['relay_reminder', 'r3', 'b']]);
+});
