@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { rmSync } from 'node:fs';
 import { writePrivate } from '../packages/social-addon/src/files.js';
 import { BANNER_MAX_BASE64 } from '../packages/social/src/banner.js';
+import { installRelaySocket } from './relay-media-socket.js';
 import { OWNER } from './rocket.js';
 import { ApiError, digest, fields, object, requireThat } from './shared.js';
 import { callTool, errorResult, toolsFor } from './tools.js';
@@ -215,6 +216,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
       if (path === api + 'session/end' && method === 'POST') {
         await body(req);
         sessions.delete(auth.session);
+        relaySockets.closeSession(auth.session);
         res.setHeader('set-cookie', setCookie('', 0));
         return ok(res, {});
       }
@@ -280,12 +282,29 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
       json(res, errors[result.error.code], result);
     }
   });
+  const relaySockets = installRelaySocket({
+    server, service, active,
+    authorize(req) {
+      const host = req.headers.host;
+      requireThat(host === '127.0.0.1:' + bound || host === 'localhost:' + bound, 'bad_host', 'Use the Rocket loopback origin');
+      const origin = 'http://' + host;
+      requireThat(req.headers.origin === origin, 'forbidden', 'Cross-origin request refused');
+      requireThat(typeof req.url === 'string' && req.url.startsWith('/') && !req.url.startsWith('//'),
+        'invalid_argument', 'Invalid request target');
+      const url = new URL(req.url, origin);
+      requireThat(url.origin === origin, 'invalid_argument', 'Invalid request target');
+      const auth = credentials(req);
+      requireThat(auth.session, 'unauthorized', 'Browser session required');
+      return { auth, url };
+    },
+  });
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
   server.maxConnections = 128;
   let closing;
   const close = () => closing ??= new Promise(done => {
     clearInterval(heartbeat);
+    relaySockets.close();
     clearTimeout(timer);
     service.off('change', changed);
     for (const res of streams.keys()) res.end();
