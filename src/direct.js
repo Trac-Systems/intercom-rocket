@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { checkClassicRecipient, DirectCrypto, LOCAL_PREFIX, MAX_PLAIN, readKeyAdvertisement, usableHybridKey } from './direct-crypto.js';
+import { checkClassicRecipient, DirectCrypto, HYBRID_PREFIX, LOCAL_PREFIX, MAX_PLAIN, readKeyAdvertisement, usableHybridKey } from './direct-crypto.js';
 import { GROUP_MESSAGE, GROUP_REMOVED, GROUP_STATE, groupId, groupRevision, joinedAt, signGroup,
   validGroupRoom, verifyGroup } from './direct-group.js';
 import { DAY, digest, fields, id, iso, keys, nextRevision, requireThat, revisionValid, short, time } from './shared.js';
@@ -12,6 +12,7 @@ const MAX_KEY_PINS = 20_000;
 const KEY_REPLY_INTERVAL = 10_000;
 const EDIT_WINDOW = 15 * 60_000;
 const ACK = 'ack';
+const RELAY_INVITE = 'relay_invite';
 const DM = 'dm';
 const EDIT = 'dm_edit';
 const DELETE = 'dm_delete';
@@ -182,7 +183,7 @@ export class DirectMessages {
 
   #wire(value, recipient) {
     const pin = this.#pin(recipient);
-    if (!pin && this.#keysStuck()) return null;
+    if (!pin && (value.kind === RELAY_INVITE || this.#keysStuck())) return null;
     if (pin) this.#contact(recipient);
     return this.#crypto.sealWire(value, recipient, pin?.public_key);
   }
@@ -351,6 +352,29 @@ export class DirectMessages {
     this.sql('INSERT INTO rocket_dm_dispatch(conversation,id,recipient,ciphertext,kind,target,due,expires) VALUES(?,?,?,?,?,?,?,?)')
       .run(value.conversation, value.id, recipient, this.#crypto.sealLocal({ ...value, sender: this.me, recipient }),
         kind, value.target ?? null, now, now + MAX_AGE);
+  }
+
+  /** Queue sealed Relay deliveries without creating a chat or falling back to classic encryption. */
+  queueRelay(relay, deliveries, { replace = false } = {}) {
+    const conversation = digest('rocket-relay-inbox/1/' + relay);
+    this.transaction(() => {
+      const clear = this.sql("DELETE FROM rocket_dm_dispatch WHERE conversation=? AND kind='relay_invite'");
+      if (replace) clear.run(conversation);
+      const replaceRecipient = this.sql("DELETE FROM rocket_dm_dispatch WHERE conversation=? AND recipient=? AND kind='relay_invite'");
+      const packets = deliveries.map(([recipient, body]) => {
+        if (!replace) replaceRecipient.run(conversation, recipient);
+        const value = { kind: RELAY_INVITE, conversation, id: randomUUID(), body };
+        requireThat(packetFits({ ...value, sender: this.me, recipient }), 'too_large', 'Relay invite exceeds the encrypted payload limit');
+        return [recipient, value];
+      });
+      requireThat(this.#canQueue(packets.length), 'rate_limited', 'Direct message outbox is full');
+      for (const [recipient, value] of packets) {
+        this.sql('INSERT INTO rocket_dm_dispatch(conversation,id,recipient,ciphertext,kind,due,expires) VALUES(?,?,?,?,?,?,?)')
+          .run(conversation, value.id, recipient, this.#crypto.sealLocal({ ...value, sender: this.me, recipient }),
+            RELAY_INVITE, this.now(), this.now() + MAX_AGE);
+      }
+    });
+    this.onCommit(() => this.kick());
   }
 
   #audience(row) {
@@ -654,6 +678,13 @@ export class DirectMessages {
       !fields(envelope.message, ['v', 't', 'box']) || envelope.message.t !== 'rocket_dm' || envelope.message.v !== 1) return;
     const value = this.#crypto.openWire(envelope.message.box);
     const now = this.now();
+    if (value?.kind === RELAY_INVITE) {
+      if (envelope.message.box.startsWith(HYBRID_PREFIX) && fields(value, [...ROUTE, 'body']) && id(value.id) &&
+          value.sender === envelope.from && value.recipient === this.me && typeof value.body?.meta?.id === 'string' &&
+          value.conversation === digest('rocket-relay-inbox/1/' + value.body.meta.id) &&
+          this.receiveRelay?.(value.body, envelope.from)) this.#ack(value);
+      return;
+    }
     if (!validMessage(value, envelope.from, this.me, now)) return;
     this.#contact(envelope.from);
     const { conversation, id: messageId, sender, room } = value;

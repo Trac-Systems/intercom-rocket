@@ -11,6 +11,7 @@ export const LOCAL = 'http://127.0.0.1:7421/';
 export const KEY = /^[a-f0-9]{64}$/;
 // Same as the protocol's ID (src/shared.js).
 export const ID = /^[A-Za-z0-9_.:@-]{1,192}$/;
+const RELAY_ID = /^r_[A-Za-z0-9_-]{32}$/;
 const HANDLE = /^[a-z0-9_]{2,24}$/i;
 
 export const KINDS = {
@@ -18,6 +19,7 @@ export const KINDS = {
   profile: 'A profile on Rocket',
   community: 'A community on Rocket',
   list: 'A list on Rocket',
+  relay: 'A Relay on Rocket',
 };
 
 const seg = (s) => { try { return decodeURIComponent(s); } catch { return null; } };
@@ -26,7 +28,7 @@ const seg = (s) => { try { return decodeURIComponent(s); } catch { return null; 
  * Parse a fragment ("#/post/<key>/<id>"), a route ("post/<key>/<id>") or a full link. Strict: anything that is not
  * exactly one public item route returns null.
  * @param {unknown} input
- * @returns {null | {kind:'post', key:string, id:string} | {kind:'profile', key:string} | {kind:'community', id:string} | {kind:'list', key:string, id:string}}
+ * @returns {null | {kind:'post', key:string, id:string} | {kind:'profile', key:string} | {kind:'community'|'relay', id:string} | {kind:'list', key:string, id:string}}
  */
 export function parseRoute(input) {
   if (typeof input !== 'string' || input.length > 600) return null;
@@ -44,6 +46,7 @@ export function parseRoute(input) {
   if (name === 'post' && d.length === 3 && !query && KEY.test(a) && ID.test(b)) return { kind: 'post', key: a, id: b };
   if ((name === 'p' || name === 'u') && d.length === 2 && !query && KEY.test(a)) return { kind: 'profile', key: a };
   if (name === 'communities' && d.length === 2 && !query && KEY.test(a)) return { kind: 'community', id: a };
+  if (name === 'relay' && d.length === 2 && !query && RELAY_ID.test(a)) return { kind: 'relay', id: a };
   if (name === 'lists' && d.length === 2 && ID.test(a)) {
     const m = /^by=([a-f0-9]{64})$/.exec(query);
     if (m) return { kind: 'list', key: m[1], id: a };
@@ -57,6 +60,7 @@ export function routeOf(item) {
   const r = item.kind === 'post' ? 'post/' + item.key + '/' + item.id
     : item.kind === 'profile' ? 'p/' + item.key
     : item.kind === 'community' ? 'communities/' + item.id
+    : item.kind === 'relay' ? 'relay/' + item.id
     : item.kind === 'list' ? 'lists/' + item.id + '?by=' + item.key
     : null;
   // Round trip through the parser: only routes it accepts leave this module.

@@ -306,12 +306,12 @@ export class SidechannelTransport extends EventEmitter {
     return [...this.#side.channels.values()].filter(entry => entry.announced).map(entry => entry.name);
   }
 
+  /** The running swarm and its Protomux streams, for Rocket room, recording and media protocols. */
+  get swarm() { return this.#swarm; }
+
   peerCount() {
     return this.#closing ? 0 : this.#swarm.connections.size;
   }
-
-  /** Existing Protomux connections and explicit peer leases for Rocket media. */
-  get swarm() { return this.#swarm; }
 
   /** Sign a domain-separated application message without exposing the identity secret. */
   sign(message) { return this.#wallet.sign(message); }

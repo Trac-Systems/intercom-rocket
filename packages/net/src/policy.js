@@ -38,6 +38,7 @@ export function policyFor(channel, { rootKey = ROOT_KEY } = {}) {
     if (kind === 'u' && keyHex.test(id)) return owner(id, 4096);
     if (kind === 'r' && keyHex.test(id)) return open(2048, 12);
     if (kind === 'd' && keyHex.test(id)) return open(8192, 12);
+    if (kind === 'v' && keyHex.test(id)) return open(32 * 1024, 6);
     if (kind === 'c' && keyHex.test(id)) return open(4096, 12);
   }
   if (space === 'soc' || space === 'gator') throw new RangeError('Unknown application channel');
