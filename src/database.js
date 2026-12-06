@@ -433,6 +433,17 @@ export const rocketMigrations = [{
       ) WITHOUT ROWID;
     `);
   },
+}, {
+  id: 'rocket-012',
+  up(db) {
+    db.exec(`
+      CREATE TABLE rocket_translations (
+        key TEXT NOT NULL, id TEXT NOT NULL, lang TEXT NOT NULL, source TEXT NOT NULL, requested_at INTEGER NOT NULL,
+        text TEXT, from_lang TEXT, done_at INTEGER, PRIMARY KEY(key,id,lang)
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_translations_pending ON rocket_translations(requested_at) WHERE done_at IS NULL;
+    `);
+  },
 }];
 
 export function queries(db) {

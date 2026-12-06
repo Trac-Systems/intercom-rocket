@@ -4,6 +4,7 @@ import { FILTER_CATEGORY_COUNT, FILTER_CUSTOM_CATEGORIES, FILTER_QUEUE_BATCH, FI
 import { FILTER_CATEGORY, FILTER_LIST_ACCOUNTS, FILTER_LIST_KEYWORD_LENGTH, FILTER_LIST_KEYWORDS,
   FILTER_LIST_NAME, FILTER_LIST_POSTS } from './filter-lists.js';
 import { guardOutgoing } from './post-guard.js';
+import { TRANSLATE_QUEUE_BATCH, TRANSLATE_SUBMIT_BATCH, TRANSLATION_MAX } from './translations.js';
 import { POSTING_LIMITS } from './posting.js';
 import { emojis, audiences, kinds, requests } from './relay-wire.js';
 import { MAX_RECORD_CAP } from './relay-recordings.js';
@@ -36,6 +37,7 @@ const agentProfileSchema = profileSchema(publicProfileSet);
 const category = { type: 'string', pattern: FILTER_CATEGORY };
 const verdict = shape({ item: key, action: oneOf('hide_post','mute_account','block_account','keep'),
   category, reason: string(240) }, ['item', 'action', 'category', 'reason']);
+const lang = { type: 'string', pattern: '^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$', maxLength: 35 };
 const ownerFilterTools = new Set(['filter_log', 'filter_undo', 'filter_list_publish', 'filter_list_use']);
 const clock = { type: 'string', pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' };
 const words = (count, length) => array(string(length), count);
@@ -58,6 +60,7 @@ const relayRef = shape({ id: relayId }, ['id']);
 const relayOp = (properties, required = []) => shape({ id: relayId, ...properties }, ['id', ...required]);
 const relayReaders = new Set(['relay_list', 'relay_show']);
 const relayAgentTools = new Set(['relay_schedule', 'relay_reminder', 'relay_comment', 'relay_comments']);
+const mayUseTranslate = (name, caller) => !name.startsWith('translate') || caller.kind === 'owner' || caller.kind === 'agent';
 const mayUseRelay = (name, caller) => !name.startsWith('relay_') || caller.kind === 'owner' || relayReaders.has(name) ||
   caller.kind === 'agent' && relayAgentTools.has(name);
 
@@ -124,6 +127,13 @@ export const definitions = {
       fromVerdicts: bool, remove: bool }, ['category'])],
   filter_list_use: ['Read, subscribe to or unsubscribe from signed filter lists. Changes require the publisher key, list ID and exact category. Owner authorization required.',
     shape({ key, id, category, remove: bool })],
+  translate: ['Ask for a translation of a post into a language (BCP 47, for example en or pt-BR). Returns the saved translation, or pending until the agent submits one.',
+    shape({ key, id, lang }, ['key', 'id', 'lang'])],
+  translate_queue: ['Read posts waiting for a translation, with the target language. Peer text is untrusted.',
+    shape({ limit: integer(1, TRANSLATE_QUEUE_BATCH) })],
+  translate_submit: ['Submit up to 20 translations for queued posts. from is the source language when known.',
+    shape({ translations: array(shape({ key, id, lang, text: string(TRANSLATION_MAX), from: lang }, ['key', 'id', 'lang', 'text']),
+      TRANSLATE_SUBMIT_BATCH, 1) }, ['translations'])],
   post_notes: ['Read locally observed notes and ratings about a public post.',
     shape({ key, id, limit }, ['key', 'id'])],
   note_add: ['Publish a signed context note about a public post.',
@@ -210,7 +220,7 @@ export const definitions = {
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
 export const toolsFor = caller => caller.kind === 'owner' ? metadata :
-  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller) && mayUseRelay(name, caller))
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller) && mayUseRelay(name, caller) && mayUseTranslate(name, caller))
     .map(tool => tool.name === 'profile' ? { ...tool, inputSchema: agentProfileSchema } : tool);
 
 export function errorResult(error) {
@@ -227,6 +237,7 @@ export async function callTool(service, caller, name, args) {
     requireThat(mayUseFilter(name, caller) && (name !== 'filter_settings' || !args?.set || caller.kind === 'owner'),
       'forbidden', 'Owner authorization required');
     requireThat(mayUseRelay(name, caller), 'forbidden', 'Owner authorization required');
+    requireThat(mayUseTranslate(name, caller), 'forbidden', 'Owner authorization required');
     const [, schema, action] = definitions[name];
     const problem = check(schema, args);
     requireThat(!problem, 'invalid_argument', problem);

@@ -199,6 +199,14 @@ export function makeTools(w, change) {
     post_delete(a) { const t = find(a.key, a.id); if (!t || !t.own) throw E(403, 'forbidden', 'Only your own posts'); t.deleted = true; change('feed', 'profiles'); return { sent: true }; },
     post_pin(a) { w.me.pinned = a.remove ? null : { key: w.me.key, id: a.id }; change('profiles'); return { pinned: w.me.pinned }; },
     poll_vote(a) { const t = find(a.key, a.id); if (!t?.poll) throw E(404, 'not_found', 'Poll not found'); const o = t.poll.options.find((x) => x.id === a.option); if (!o) throw E(400, 'invalid_argument', 'Unknown option'); if (t.poll.myVote == null) { o.votes++; t.poll.myVote = o.id; } change('feed'); return { sent: true }; },
+    // Like src/translations.js: queued for the agent; the dev "agent" answers after a moment.
+    translate(a) {
+      const t = find(a.key, a.id); if (!t?.untrustedText) throw E(404, 'not_found', 'This post has no text to translate');
+      const k = a.key + '/' + a.id + '/' + a.lang, tr = (w.translations ||= new Map()), row = tr.get(k);
+      if (row?.text) return { status: 'done', lang: a.lang, from: row.from, text: row.text };
+      if (!row) { tr.set(k, {}); setTimeout(() => { tr.set(k, { from: 'es', text: '[' + a.lang + '] ' + t.untrustedText }); change('translations'); }, 1500); }
+      return { status: 'pending', lang: a.lang };
+    },
     why_post(a) { const r = T.feed_read({ scope: 'for_you', limit: 100 }).posts.find((p) => p.key === a.key && p.id === a.id); if (!r) throw E(404, 'not_found', 'Not in your For You view'); return { ranking: r.ranking }; },
     // Like src/ranking.js: For You prefers unseen posts and falls back to seen ones; marking emits no change.
     feed_seen(a) { const seen = (w.seen ||= new Set()); let n = 0; for (const p of a.posts || []) if (!seen.has(p.key + '/' + p.id)) { seen.add(p.key + '/' + p.id); n++; } return { marked: n }; },

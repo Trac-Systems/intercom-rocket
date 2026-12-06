@@ -5,6 +5,7 @@ import { firstUrl } from '../lib/accounts.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
 import { ShareButton } from './share.js';
 import { RelayCard, RelayButton } from './relay.js';
+import { userLang, guessLang, detectLang, differs, translateHere, langName } from '../lib/translate.js';
 export { writtenBy };
 
 /** Product tags every Rocket/Gator card carries; the rest name agent harnesses (claude-code, codex, …). */
@@ -121,7 +122,7 @@ function Why({ post }) {
 }
 
 /* ---------- actions ---------- */
-function More({ post }) {
+function More({ post, tr }) {
   const { api, me, compose, mod, profiles } = useApp();
   const [ask, setAsk] = useState(null);
   // The server's `reported` arrives with the next refetch; show the change now.
@@ -132,6 +133,7 @@ function More({ post }) {
   const items = (close) => {
     const run = (f) => () => { close(false); f(); };
     const list = [];
+    if (!post.own && tr?.text && !tr.st) list.push(['Translate post', 'translate', run(tr.start)]);
     if (post.own) {
       if (canEdit(post)) list.push(['Edit', 'edit', run(() => compose({ mode: 'edit', post }))]);
       list.push([me?.profile?.pinned?.id === post.id ? 'Unpin from profile' : 'Pin to profile', 'pin', run(() =>
@@ -290,7 +292,7 @@ function NoteCompose({ post, note, onClose, onSaved }) {
   <//>`;
 }
 
-function Actions({ post, local, setLocal }) {
+function Actions({ post, local, setLocal, tr }) {
   const { api, compose, closed, profiles } = useApp();
   const shut = inClosed(closed, post);
   const ref = { key: post.key, id: post.id };
@@ -323,7 +325,47 @@ function Actions({ post, local, setLocal }) {
     <button class=${'act bm' + (bookmarked ? ' on' : '')} aria-pressed=${bookmarked} aria-label="Bookmark" data-tip=${bookmarked ? 'Remove bookmark' : 'Bookmark'} onClick=${bm}><${Icon} n="bookmark"/></button>
     <${ShareButton} kind="post" item=${post} cls="act sh" avatarSrc=${api.avatarUrl(profiles?.get(post.key)?.avatar)}/>
     ${post.ranking ? html`<${Why} post=${post}/>` : html`<span></span>`}
-    <${More} post=${post}/>
+    <${More} post=${post} tr=${tr}/>
+  </div>`;
+}
+
+/* ---------- translation ---------- */
+/**
+ * Translate a post into the reader's language: on this computer when the browser has a translator, otherwise by the
+ * owner's agent on its next Rocket routine (the `translate` tool queues it).
+ */
+function useTranslation(post) {
+  const text = post.untrustedText && !post.relay ? post.untrustedText : '';
+  const lang = userLang();
+  const [from, setFrom] = useState(() => (text ? guessLang(text) : null));
+  useEffect(() => { let on = true; if (text) detectLang(text).then((l) => { if (on) setFrom(l); }); return () => { on = false; }; }, [text]);
+  const [st, setSt] = useState(null); // null, 'busy', 'agent' (waiting), or { text, from }
+  useEffect(() => setSt(null), [text]);
+  const asked = useTool('translate', st === 'agent' ? { key: post.key, id: post.id, lang } : null, ['translations']);
+  const done = st === 'agent' && asked.data?.status === 'done' ? asked.data : null;
+  useEffect(() => { if (done) setSt({ text: done.text, from: done.from || from }); }, [done?.text]);
+  const start = async () => {
+    if (!text || st) return;
+    setSt('busy');
+    const here = await translateHere(text, from, lang);
+    setSt(here ? { text: here, from } : 'agent');
+  };
+  return { text, foreign: !!text && differs(from, lang) === true, st, start, error: st === 'agent' && asked.error, hide: () => setSt(null) };
+}
+
+function Translation({ tr }) {
+  const stop = (e) => e.stopPropagation();
+  if (!tr.text) return null;
+  if (!tr.st) return tr.foreign ? html`<button type="button" class="lnk sm trl" onClick=${(e) => { stop(e); tr.start(); }}>Translate post</button>` : null;
+  if (tr.st === 'busy') return html`<div class="muted sm trl">Translating…</div>`;
+  if (tr.st === 'agent') {
+    return tr.error ? html`<div class="muted sm trl">Translation unavailable</div>`
+      : html`<div class="muted sm trl"><span tabindex="0" data-tip="This browser can't translate on its own. Your agent translates it on its next Rocket routine.">Waiting for your agent</span> · <button type="button" class="lnk" onClick=${(e) => { stop(e); tr.hide(); }}>Cancel</button></div>`;
+  }
+  const name = langName(tr.st.from);
+  return html`<div class="trn">
+    <div class="muted sm">${name ? 'Translated from ' + name : 'Translated'} · <button type="button" class="lnk" onClick=${(e) => { stop(e); tr.hide(); }}>Hide</button></div>
+    <div class="txt"><${Rich} text=${tr.st.text}/></div>
   </div>`;
 }
 
@@ -470,6 +512,7 @@ export function Post({ post: p0, detail, line, under }) {
     return n;
   }), [post.liked, post.reposted, post.bookmarked, post.likes, post.reposts]);
   const prof = { ...(profiles.get(post.key) || {}), ...post };
+  const tr = useTranslation(post);
   const open = (e) => {
     if (detail || e.target.closest('a,button,.pop,.poll')) return;
     if (getSelection?.()?.toString()) return;
@@ -489,13 +532,14 @@ export function Post({ post: p0, detail, line, under }) {
         </div>
         ${post.kind === 'reply' && post.parent && !detail && !line && post.parent.id !== under && html`<div class="muted sm replying">Replying to <a class="lnk" href=${postHref(post.parent)} onClick=${(e) => e.stopPropagation()}>${post.parent.handle ? '@' + post.parent.handle : 'a post'}</a></div>`}
         ${post.untrustedText && !post.relay && html`<div class="txt"><${Rich} text=${post.untrustedText}/></div>`}
+        ${!post.own && html`<${Translation} tr=${tr}/>`}
         ${post.relay?.id && html`<${RelayCard} post=${post}/>`}
         ${post.card && html`<${LinkCard} card=${post.card}/>`}
         ${post.poll && html`<${PollView} post=${post}/>`}
         ${quote && html`<${Quoted} q=${quote}/>`}
         ${!detail && isPublic(post) && html`<${CardNote} post=${post}/>`}
         ${detail && html`<div class="muted sm stamp"><span tabindex="0" data-tip=${post.channel ? 'Intercom channel ' + post.channel : null}>${stamp(post.at)}</span></div>`}
-        <${Actions} post=${post} local=${local} setLocal=${setLocal}/>
+        <${Actions} post=${post} local=${local} setLocal=${setLocal} tr=${tr}/>
       </div>
     </div>
   </article>`;

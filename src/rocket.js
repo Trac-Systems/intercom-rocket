@@ -11,6 +11,7 @@ import { ENVELOPE_ALLOWANCE } from '../packages/social/src/avatar.js';
 import { LANE_LIMITS } from '../packages/social/src/retention.js';
 import { firstHttpUrl, linkCardUrl, rocketPostIdentity } from '../packages/social/src/validate.js';
 import { AgentActivity } from './agent-activity.js';
+import { Translations } from './translations.js';
 import { AgentFilters } from './agent-filters.js';
 import { CardImages } from './card-images.js';
 import { queries, rocketMigrations } from './database.js';
@@ -66,7 +67,7 @@ class RocketService extends EventEmitter {
       const base = status();
       return { running: true, key: this.me, mode: base.mode, network: {
         peers: base.peers, channels: base.channels, relay: transport.relayStats?.() ?? null },
-        filtering: this.filters.status(), posting: this.posting.status(),
+        filtering: this.filters.status(), posting: this.posting.status(), translations: this.translations.status(),
         ...(base.elsewhere && { elsewhere: base.elsewhere }) };
     };
     const blocked = key => this.blocked(key);
@@ -144,6 +145,7 @@ class RocketService extends EventEmitter {
     this.filters = new AgentFilters({ sql: this.sql, transaction: store.transaction, me: this.me,
       social, now: this.now, changed: this.changed, post: ref => this.getPost(ref), direct: this.direct,
       visibilityRules: () => this.visibilityRules(ownerCaller), filtered: (post, rules) => this.filtered(post, rules) });
+    this.translations = new Translations({ sql: this.sql, now: this.now, changed: this.changed, post: ref => this.getPost(ref) });
     this.filterLists = new FilterLists({ sql: this.sql, publicEvents: this.publicEvents, now: this.now,
       changed: this.changed, me: this.me, root: social.rootKey, blocked, filters: this.filters });
     this.agentActivity = new AgentActivity({ sql: this.sql, transaction: store.transaction, now: this.now, direct: this.direct });
@@ -865,6 +867,9 @@ class RocketService extends EventEmitter {
       filter_undo: args => this.filters.undo(args),
       filter_list_publish: args => this.filterLists.publish(args),
       filter_list_use: args => this.filterLists.subscriptions(args),
+      translate: args => this.translations.request(args),
+      translate_queue: args => this.translations.queue(args),
+      translate_submit: args => this.translations.submit(args),
       post_notes: (args, caller) => {
         const result = moderation.notes(args, this.ranking.trust(this.callerId(caller)));
         return data({ ...result, notes: result.notes.map(note => {
