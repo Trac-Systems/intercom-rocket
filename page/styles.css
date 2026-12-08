@@ -1021,3 +1021,10 @@ body:has(.dock) main { padding-bottom: 96px; }
 /* Edit Relay: kind and audience are fixed after creation */
 .rs-ro { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 10px; }
 .rs-ro .i { width: 18px; height: 18px; color: var(--muted); }
+.vol-pop { width: min(300px, calc(100vw - 16px)); }
+.vol { display: grid; gap: 10px; padding: 4px 6px 8px; color: var(--ink); font-size: 14px; font-weight: 400; text-shadow: none; white-space: normal; text-align: left; }
+.vol-row { display: grid; grid-template-columns: 1fr 44px; grid-template-areas: "l n" "r r"; align-items: center; gap: 4px 8px; }
+.vol-l { grid-area: l; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.vol-row input { grid-area: r; width: 100%; }
+.vol-n { grid-area: n; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted, inherit); font-size: 13px; }
+.vol .i { width: 16px; height: 16px; padding: 0; border-radius: 0; background: none; }

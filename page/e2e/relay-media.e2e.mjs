@@ -141,7 +141,7 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
   }
 });
 
-test('the host shares a screen with sound at 1080p, a listener cannot share, and the recording keeps 720p', { timeout: 60_000 }, async t => {
+test('the host shares a screen with sound at 1080p, a listener cannot share, and the recording keeps 720p', { timeout: 150_000 }, async t => {
   const net = await relayTestnet(t, 7683);
   const bus = new FakeRelayBus({ kind: 'video', record: true });
   const host = net.add(bus, 'host');
@@ -225,6 +225,49 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   let sound = await heard();
   await delay(1500);
   assert.ok(await heard() - sound > 20, 'the input sound reaches the listener');
+  // Volume: the host turns the shared sound (a game) and the mic down for everyone; the listener hears it quieter.
+  const loudest = (stream, ms = 2500, what = 'loudness') => receive.page.evaluate(async ({ stream, ms, what }) => {
+    let peak = 0;
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      peak = Math.max(peak, window.relay.engine.stats()[what][stream] ?? 0);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return peak;
+  }, { stream, ms, what });
+  const volumeSteps = async (part, stream) => {
+    await delay(800);
+    const full = await loudest(stream);
+    await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 0.25 }), part);
+    await delay(800);
+    const quarter = await loudest(stream);
+    await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 0 }), part);
+    await delay(800);
+    const silent = await loudest(stream);
+    await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 1 }), part);
+    t.diagnostic(`${part} loudness at the listener: 100% ${full.toFixed(3)}, 25% ${quarter.toFixed(3)}, 0% ${silent.toFixed(3)}`);
+    assert.ok(full > 0.01, part + ' is heard at 100%');
+    assert.ok(quarter < full * 0.5 && quarter > full * 0.1, part + ' at 25% is about a quarter as loud');
+    assert.ok(silent < full * 0.05, part + ' at 0% is silent');
+  };
+  await volumeSteps('sound', host.room.me + '#share');
+  // A listener turns a stream's sound or the voices down for themselves only: what arrives stays the same.
+  const listenSteps = async (part, stream) => {
+    await delay(500);
+    const full = await loudest(stream, 2500, 'heard');
+    await receive.page.evaluate(part => window.relay.engine.setListenVolume({ [part]: 0.25 }), part);
+    await delay(300);
+    const [arrives, quarter] = await Promise.all([loudest(stream), loudest(stream, 2500, 'heard')]);
+    await receive.page.evaluate(part => window.relay.engine.setListenVolume({ [part]: 1 }), part);
+    t.diagnostic(`listener ${part}: heard 100% ${full.toFixed(3)}, 25% ${quarter.toFixed(3)} (arrives ${arrives.toFixed(3)})`);
+    assert.ok(full > 0.01 && quarter < full * 0.4 && quarter > full * 0.1, part + ': the listener hears about a quarter');
+    assert.ok(arrives > full * 0.6, part + ': what arrives is unchanged');
+  };
+  await listenSteps('sound', host.room.me + '#share');
+  await send.page.evaluate(() => window.relay.engine.setMic(true));
+  await volumeSteps('mic', host.room.me);
+  await listenSteps('voices', host.room.me);
+  await send.page.evaluate(() => window.relay.engine.setMic(false));
   await send.page.evaluate(() => window.relay.engine.setShareParts({ sound: false }));
   await delay(1000);
   sound = await heard();
@@ -295,7 +338,7 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
     player.play();
   }, { id: bus.id, host: host.room.me });
   await receive.page.waitForFunction(() => document.getElementById('screen').width === 1280, null, { timeout: 20_000 });
-  await receive.page.waitForFunction(() => window.relay.player.ended, null, { timeout: 30_000 });
+  await receive.page.waitForFunction(() => window.relay.player.ended, null, { timeout: 60_000 }); // plays in real time
   assert.deepEqual(await receive.page.evaluate(() => window.relay.player.errors), []);
   for (const client of [send, receive]) {
     assert.deepEqual(client.errors, []);

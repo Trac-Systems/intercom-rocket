@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useApp, toast } from '../lib/ui.js';
 import { onStage } from '../lib/relay-format.js';
 
 const S = {
-  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, shareSound: null, pip: null, pipActive: false,
+  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, shareSound: null, volume: { mic: 1, sound: 1 }, listen: { voices: 1, sound: 1 }, pip: null, pipActive: false,
   error: null, mediaErr: null,
   ended: false, comments: null, bursts: [], panel: null, start: null, confirmRec: false,
 };
@@ -78,6 +78,8 @@ export function loadEngine(a) {
       // Sharing can stop outside the page (the browser's "Stop sharing" bar); picture, sound and camera corner change here.
       engine.on('share', () => { if (S.id) patch(shareState()); });
       try { const pip = JSON.parse(localStorage.getItem('rocket.relayPip') || 'null'); if (pip) engine.setPip?.(pip); } catch { /* defaults */ }
+      try { const v = JSON.parse(localStorage.getItem('rocket.relayVolume') || 'null'); if (v) engine.setVolume?.(v); } catch { /* defaults */ }
+      try { const v = JSON.parse(localStorage.getItem('rocket.relayListen') || 'null'); if (v) engine.setListenVolume?.(v); } catch { /* defaults */ }
       engine.on('event', onEvent);
       return engine;
     }, (e) => { engineP = null; throw e; });
@@ -203,7 +205,7 @@ async function syncMute(micOn) {
   } catch { refresh(); }
 }
 const shareState = () => ({ share: engine?.state.share || false, shareParts: engine?.state.shareParts || null,
-  shareSound: engine?.state.shareSound || null,
+  shareSound: engine?.state.shareSound || null, volume: engine?.state.volume || { mic: 1, sound: 1 }, listen: engine?.state.listen || { voices: 1, sound: 1 },
   pip: engine?.state.pip || null, pipActive: !!engine?.state.pipActive, camera: !!engine?.state.camera });
 
 /** Host only: share a screen, window or tab ('screen'), only a tab's sound ('sound'), or a sound input ({ device }). */
@@ -234,6 +236,20 @@ export async function setShareSound(id) {
 export function setShareParts(next) { engine?.setShareParts?.(next); patch(shareState()); }
 
 /** Host: the camera's corner and size in the shared screen, or on: false for a separate video. Remembered. */
+/** Speaker: how loud the mic and the shared sound go out to everyone ({ mic?, sound? }, 0..2). Remembered on this device. */
+export function setVolume(next) {
+  engine?.setVolume?.(next);
+  try { localStorage.setItem('rocket.relayVolume', JSON.stringify(engine?.state.volume)); } catch { /* private window */ }
+  patch(shareState());
+}
+
+/** Anyone: how loud others' voices and shared sound are for me only ({ voices?, sound? }, 0..2). Remembered on this device. */
+export function setListenVolume(next) {
+  engine?.setListenVolume?.(next);
+  try { localStorage.setItem('rocket.relayListen', JSON.stringify(engine?.state.listen)); } catch { /* private window */ }
+  patch(shareState());
+}
+
 export function setPip(next) {
   engine?.setPip?.(next);
   try { localStorage.setItem('rocket.relayPip', JSON.stringify(engine?.state.pip)); } catch { /* private window */ }

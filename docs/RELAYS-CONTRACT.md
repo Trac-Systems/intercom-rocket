@@ -97,6 +97,10 @@ await engine.setShare(on, source);
 engine.setShareParts({ picture?, sound? });
 await engine.setShareSound(inputId);                  // 0.1.26, during a screen share: that sound input's sound replaces the
                                                       // screen's own (state.shareSound = inputId; shareParts.sound = true)
+engine.setVolume({ mic?, sound? });                   // 0.1.31, a speaker: how loud the mic and the shared sound go out to
+                                                      // everyone, 0..2 (state.volume; a gain before the encoder)
+engine.setListenVolume({ voices?, sound? });          // 0.1.31, anyone: how loud others' voices and shared sound are for
+                                                      // this listener only, 0..2 (state.listen; the mix worklet's gain)
 engine.setPip({ on?, corner?, size? });
 engine.attachShare(key, canvas);                      // draw a person's shared screen (replay players have it too)
 engine.attachVideo(key, canvasElement);               // draw that speaker's video; detach with attachVideo(key, null)

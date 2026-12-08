@@ -4,7 +4,7 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton, copyLink } from './share.js';
@@ -145,7 +145,8 @@ function ShareStage({ r }) {
   if (kind === 'sound') {
     return html`<div class="share-note" role="status"><${Icon} n=${parts.sound === false ? 'soundoff' : 'sound'}/>
       <span>${mine ? (parts.sound === false ? 'Your shared sound is off' : 'You’re sharing sound') : nameOf(r.host) + ' is sharing sound'}</span>
-      ${mine && html`<${PartToggle} part="sound" on=${parts.sound !== false}/><button class="btn ghost sm" onClick=${() => setShare(false)}>Stop</button>`}</div>`;
+      ${!mine && html`<${VolumePop} r=${r} s=${s} cls="iconbtn"/>`}
+      ${mine && html`<${PartToggle} part="sound" on=${parts.sound !== false}/><${VolumePop} r=${r} s=${s} cls="share-tg"/><button class="btn ghost sm" onClick=${() => setShare(false)}>Stop</button>`}</div>`;
   }
   const full = () => {
     const el = box.current;
@@ -159,17 +160,46 @@ function ShareStage({ r }) {
       ${pictureOff && html`<div class="share-paused">Picture off · only you see this</div>`}
       <div class="vt-cap"><span class="vt-name"><${Icon} n="screen"/><span class="clamp">${mine ? 'Your screen' : nameOf(r.host)}</span></span>
         <span class="grow"></span>
+        ${!mine && html`<${VolumePop} r=${r} s=${s} cls="iconbtn share-full"/>`}
         <button class="iconbtn share-full" aria-label="Full screen" data-tip="Full screen" onClick=${full}><${Icon} n="expand"/></button></div>
     </div>
     ${mine && html`<div class="share-bar" role="group" aria-label="Your share">
       <${PartToggle} part="picture" on=${parts.picture !== false}/>
       ${parts.sound !== null && parts.sound !== undefined && html`<${PartToggle} part="sound" on=${parts.sound !== false}/>`}
       <${SoundFrom} s=${s} none=${parts.sound === null || parts.sound === undefined}/>
+      <${VolumePop} r=${r} s=${s} cls="share-tg"/>
       ${s.camera && parts.picture !== false && html`<${PipControl} s=${s}/>`}
       <span class="grow"></span>
       <button class="btn ghost sm" onClick=${() => setShare(false)}>Stop sharing</button>
     </div>`}
   </div>`;
+}
+
+const hasSound = (s) => !!s.share && s.shareParts?.sound !== null && s.shareParts?.sound !== undefined;
+
+/**
+ * Volume: what everyone hears of my mic and my shared sound (a game), and what I alone hear of others' voices and
+ * of a shared screen's sound (a stream's video). Both remembered on this device.
+ */
+function VolumePop({ r, s, cls }) {
+  const { me } = useApp();
+  const { mine, kind } = shareOf(r, s, me);
+  const out = s.volume || { mic: 1, sound: 1 };
+  const listen = s.listen || { voices: 1, sound: 1 };
+  const row = (value, set, label, icon) => html`<label class="vol-row">
+    <span class="vol-l"><${Icon} n=${icon}/>${label}</span>
+    <input type="range" min="0" max="200" step="5" value=${Math.round(value * 100)} aria-label=${label + ' volume'}
+      aria-valuetext=${Math.round(value * 100) + '%'} onInput=${(e) => set(+e.target.value / 100)}/>
+    <span class="vol-n">${Math.round(value * 100)}%</span></label>`;
+  const sending = s.mic || (mine && hasSound(s));
+  return html`<${Pop} label="Volume" tip="Volume" cls=${cls} pcls="vol-pop" btn=${html`<${Icon} n="volume"/>`}>${() => html`<div class="vol">
+    ${sending && html`<div class="menu-h">Everyone hears</div>`}
+    ${s.mic && row(out.mic, (v) => setVolume({ mic: v }), 'Your mic', 'mic')}
+    ${mine && hasSound(s) && row(out.sound, (v) => setVolume({ sound: v }), 'Your shared sound', 'sound')}
+    <div class="menu-h">You hear</div>
+    ${row(listen.voices, (v) => setListenVolume({ voices: v }), 'Voices', 'users')}
+    ${!mine && kind && row(listen.sound, (v) => setListenVolume({ sound: v }), 'Shared sound', 'sound')}
+  </div>`}<//>`;
 }
 
 /** One switch for the shared picture or sound: filled while it goes out, crossed out while it is off. */
@@ -462,6 +492,7 @@ function Bar({ r, onEnd }) {
   return html`<footer class="room-bar">
     ${speaker && html`<button class=${'rb mic' + (s.mic ? ' on' : '')} aria-pressed=${s.mic} onClick=${() => setMic(!s.mic)} aria-label=${s.mic ? 'Turn microphone off' : 'Turn microphone on'}>
       <${Icon} n=${s.mic ? 'mic' : 'micoff'}/><span class="rb-l">${s.mic ? 'Mic on' : 'Mic off'}</span></button>`}
+    <${VolumePop} r=${r} s=${s} cls="rb icon"/>
     ${speaker && r.kind === 'video' && html`<button class=${'rb' + (s.camera ? ' on' : '')} aria-pressed=${s.camera} onClick=${() => setCamera(!s.camera)} aria-label=${s.camera ? 'Turn camera off' : 'Turn camera on'}>
       <${Icon} n=${s.camera ? 'video' : 'videooff'}/><span class="rb-l">Camera</span></button>`}
     ${role === 'listener' && html`<button class=${'rb req' + (r.me.requested ? ' on' : '')} aria-pressed=${!!r.me.requested} onClick=${() => req(!r.me.requested)}>

@@ -30,7 +30,7 @@ const stageKeys = (r) => (r ? [r.host, ...(r.cohosts || []), ...(r.speakers || [
 export function createRelayEngine({ api, config = readConfig, pollMs = 250, levelMs = 100, now = () => Date.now() } = /** @type {any} */ ({})) {
   const listeners = new Map();
   const emit = (type, v) => { for (const fn of listeners.get(type) || []) { try { fn(v); } catch (e) { console.error(e); } } };
-  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null, pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'idle' };
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null, volume: { mic: 1, sound: 1 }, listen: { voices: 1, sound: 1 }, pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'idle' };
   const syncPip = () => { state.pipActive = !!(state.pip.on && state.camera && state.shareParts?.picture === true); };
   const granted = { mic: false, camera: false, share: false };
   const device = { mic: 'default', camera: 'facetime' };
@@ -302,6 +302,18 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
     state.shareParts = { ...state.shareParts, sound: id ? true : null };
     emit('share', state.share);
   }
+  function setVolume(next = {}) {
+    const volume = { ...state.volume };
+    for (const part of ['mic', 'sound']) { const v = Number(next[part]); if (Number.isFinite(v)) volume[part] = Math.min(2, Math.max(0, v)); }
+    state.volume = volume;
+    emit('share', state.share);
+  }
+  function setListenVolume(next = {}) {
+    const listen = { ...state.listen };
+    for (const part of ['voices', 'sound']) { const v = Number(next[part]); if (Number.isFinite(v)) listen[part] = Math.min(2, Math.max(0, v)); }
+    state.listen = listen;
+    emit('share', state.share);
+  }
   function setPip(next = {}) { state.pip = { ...state.pip, ...next }; syncPip(); emit('share', state.share); }
-  return { join, leave, setMic, setCamera, setShare, setShareParts, setShareSound, setPip, devices, useDevice, attachVideo, attachShare, on, off, replay, get state() { return { ...state }; }, fake: true };
+  return { join, leave, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, devices, useDevice, attachVideo, attachShare, on, off, replay, get state() { return { ...state }; }, fake: true };
 }

@@ -32,7 +32,7 @@ test('Relay engine and replay expose the documented controls before any browser 
     calls.push({ name, args });
     return { relay: { recording: { durationMs: 1200 } } };
   } } });
-  assert.deepEqual(engine.state, { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null,
+  assert.deepEqual(engine.state, { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null, volume: { mic: 1, sound: 1 }, listen: { voices: 1, sound: 1 },
     pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'ended' });
   assert.equal(typeof engine.setShare, 'function');
   assert.equal(typeof engine.attachShare, 'function');

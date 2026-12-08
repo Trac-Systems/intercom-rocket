@@ -142,6 +142,12 @@ class Playback {
 
   constructor(events) { this.events = events; }
 
+  /** What this listener hears: { voices, sound }, 0..2 each. */
+  setVolume(volume) {
+    this.listenVolume = volume;
+    this.mix?.port.postMessage({ volume });
+  }
+
   start() {
     if (this.starting) return this.starting;
     const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
@@ -157,12 +163,15 @@ class Playback {
           this.delay = data.delay;
           this.readAudio = data.received;
           this.audioStats = data.stats;
+          this.loudness = data.loudness;
+          this.heard = data.heard;
           const localKey = this.slots[this.localSlot];
           if (localKey && this.localLevel && performance.now() - this.localLevel.at < 160) {
             data.levels[localKey] = this.localLevel.value;
           }
           this.events.emit('levels', data.levels);
         };
+        if (this.listenVolume) this.mix.port.postMessage({ volume: this.listenVolume });
         this.target(this.role);
       }).catch(error => { if (!this.closed) report(this.events, error, 'audio_worklet'); });
     } catch (error) {
@@ -318,9 +327,16 @@ class Playback {
   }
 }
 
+/** Volume 0..2 (1 = as captured): a gain before the encoder, so everyone hears the change. Ramps to avoid clicks. */
+function volumeGain(ctx, volume) {
+  const gain = ctx.createGain();
+  gain.gain.value = volume;
+  return { node: gain, set(v) { gain.gain.setTargetAtTime(v, ctx.currentTime, 0.03); } };
+}
+
 function closeCodec(codec) { if (codec && codec.state !== 'closed') codec.close(); }
 
-async function microphone(playback, stream, send, fail) {
+async function microphone(playback, stream, send, fail, volume = 1) {
   await playback.start();
   if (!playback.mix || !globalThis.AudioEncoder || !globalThis.AudioData) {
     throw problem('unsupported', 'This browser cannot encode Opus microphone audio');
@@ -337,6 +353,7 @@ async function microphone(playback, stream, send, fail) {
   encoder.configure(opts);
   const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture', { outputChannelCount: [1] });
   const source = playback.ctx.createMediaStreamSource(stream);
+  const gain = volumeGain(playback.ctx, volume);
   let origin = clock() - playback.ctx.currentTime * 1000;
   let drifted = 0;
   capture.port.onmessage = ({ data: { samples, at } }) => {
@@ -358,12 +375,13 @@ async function microphone(playback, stream, send, fail) {
     captured.push(data.timestamp);
     try { encoder.encode(data); } finally { data.close(); }
   };
-  source.connect(capture).connect(playback.ctx.destination);
-  return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); } };
+  source.connect(gain.node).connect(capture).connect(playback.ctx.destination);
+  return { close() { capture.port.close(); source.disconnect(); gain.node.disconnect(); capture.disconnect(); closeCodec(encoder); },
+    volume: gain.set };
 }
 
 /** Shared sound (a tab, the screen or a sound input): stereo Opus, 128 kbps, no voice processing. */
-async function sharedSound(playback, stream, send, fail) {
+async function sharedSound(playback, stream, send, fail, volume = 1) {
   await playback.start();
   if (!playback.ctx || !globalThis.AudioEncoder || !globalThis.AudioData) {
     throw problem('unsupported', 'This browser cannot encode shared sound');
@@ -378,6 +396,7 @@ async function sharedSound(playback, stream, send, fail) {
   const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture-stereo', { channelCount: 2, channelCountMode: 'explicit',
     outputChannelCount: [1] });
   const source = playback.ctx.createMediaStreamSource(stream);
+  const gain = volumeGain(playback.ctx, volume);
   const origin = clock() - playback.ctx.currentTime * 1000;
   let paused = false;
   capture.port.onmessage = ({ data: { samples, right, at } }) => {
@@ -392,8 +411,9 @@ async function sharedSound(playback, stream, send, fail) {
     captured.push(data.timestamp);
     try { encoder.encode(data); } finally { data.close(); }
   };
-  source.connect(capture).connect(playback.ctx.destination);
-  return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); }, requestKey() {},
+  source.connect(gain.node).connect(capture).connect(playback.ctx.destination);
+  return { close() { capture.port.close(); source.disconnect(); gain.node.disconnect(); capture.disconnect(); closeCodec(encoder); }, requestKey() {},
+    volume: gain.set,
     /** Muted: nothing is sent, the share keeps running. */
     pause(on) { paused = !!on; } };
 }
@@ -603,7 +623,10 @@ export function createRelayEngine({ api }) {
   // share: false | 'screen' | 'sound'. shareParts: what the share carries, true = on, false = muted, null = none.
   // pip: the host's camera in a corner of the shared screen (one video for everyone); pipActive while it is drawn there.
   // shareSound: the sound input mixed into a screen share (its id), or null.
-  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null,
+  // volume: what everyone hears of this person's mic and shared sound, 0..2 (1 = as captured).
+  // listen: what this person hears of others' voices and shared sound, 0..2.
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null, volume: { mic: 1, sound: 1 },
+    listen: { voices: 1, sound: 1 },
     pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'ended' };
   const tracks = {};
   const device = {};
@@ -708,6 +731,32 @@ export function createRelayEngine({ api }) {
     else delete parts.sound;
     state.shareSound = id || null;
     state.shareParts = { ...state.shareParts, sound: sound ? true : null };
+    events.emit('share', state.share);
+  }
+
+  /** Speaker: how loud the mic and the shared sound go out to everyone ({ mic?, sound? }, 0..2). Kept across restarts. */
+  function setVolume(next = {}) {
+    const volume = { ...state.volume };
+    for (const part of ['mic', 'sound']) {
+      const v = Number(next[part]);
+      if (Number.isFinite(v)) volume[part] = Math.min(2, Math.max(0, v));
+    }
+    state.volume = volume;
+    tracks.mic?.encoder.volume?.(volume.mic);
+    tracks.share?.encoder.parts?.sound?.volume?.(volume.sound);
+    events.emit('share', state.share);
+  }
+
+  /** Anyone: how loud others' voices and shared sound (a stream's game or video) are for me only ({ voices?, sound? }, 0..2). */
+  function setListenVolume(next = {}) {
+    const listen = { ...state.listen };
+    for (const part of ['voices', 'sound']) {
+      const v = Number(next[part]);
+      if (Number.isFinite(v)) listen[part] = Math.min(2, Math.max(0, v));
+    }
+    state.listen = listen;
+    playback?.setVolume(listen);
+    activeReplay?.setVolume?.(listen);
     events.emit('share', state.share);
   }
 
@@ -847,6 +896,7 @@ export function createRelayEngine({ api }) {
     const serial = ++generation;
     state.relayId = id;
     playback = new Playback(events);
+    playback.setVolume(state.listen);
     for (const [key, canvas] of previewCanvases) playback.attachVideo(key, canvas);
     playback.start(); // Call resume in the Join gesture, before doing anything asynchronous.
     updateStatus({ state: 'connecting', peers: 0 });
@@ -957,7 +1007,7 @@ export function createRelayEngine({ api }) {
         drawVideo(currentPlayback.canvases.get(id()), image, image.videoWidth || image.width, image.videoHeight || image.height);
       };
       const ownKey = () => currentPlayback.slots[currentPlayback.localSlot];
-      if (kind === 'mic') encoder = await microphone(currentPlayback, stream, send, fail);
+      if (kind === 'mic') encoder = await microphone(currentPlayback, stream, send, fail, state.volume.mic);
       else if (kind === 'camera') encoder = await videoCapture(stream, send, fail, preview(ownKey), VIDEO_ENCODE);
       else {
         const parts = {};
@@ -968,7 +1018,7 @@ export function createRelayEngine({ api }) {
           requestKey() { parts.sound?.requestKey(); parts.video?.requestKey(); },
         };
         try {
-          if (stream.getAudioTracks().length) parts.sound = await sharedSound(currentPlayback, new MediaStream(stream.getAudioTracks()), send, fail);
+          if (stream.getAudioTracks().length) parts.sound = await sharedSound(currentPlayback, new MediaStream(stream.getAudioTracks()), send, fail, state.volume.sound);
           if (stream.getVideoTracks().length) {
             parts.video = await videoCapture(new MediaStream(stream.getVideoTracks()), send, fail,
               preview(() => shareId(ownKey())), SHARE_ENCODE, 2, compose);
@@ -977,7 +1027,7 @@ export function createRelayEngine({ api }) {
       }
       if (revision !== captureRevision[kind]) return;
       tracks[kind] = { stream, encoder };
-      if (kind === 'share') tracks.share.makeSound = input => sharedSound(currentPlayback, input, send, fail);
+      if (kind === 'share') tracks.share.makeSound = input => sharedSound(currentPlayback, input, send, fail, state.volume.sound);
       // A share ends with its video (Chrome's "Stop sharing"); sound-only shares end with their sound.
       const ending = kind === 'share' && stream.getVideoTracks().length ? stream.getVideoTracks() : stream.getTracks();
       for (const track of ending) track.addEventListener('ended', () => {
@@ -1022,14 +1072,14 @@ export function createRelayEngine({ api }) {
 
   function replay(id) {
     activeReplay?.pause();
-    const player = createPlayer(api, id, () => { if (state.relayId) leave(); });
+    const player = createPlayer(api, id, () => { if (state.relayId) leave(); }, () => state.listen);
     activeReplay = player;
     return player;
   }
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
   const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames }, audioFrames: { ...playback?.audioFrames },
-    audioStreams: [...(playback?.audio.keys() ?? [])], delayMs: Math.round(playback?.delay ?? 0) });
+    audioStreams: [...(playback?.audio.keys() ?? [])], loudness: { ...playback?.loudness }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
 
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
     /** Host only. source: 'screen' (screen, window or tab, with its sound), 'sound' (only a tab's or the screen's
@@ -1038,13 +1088,17 @@ export function createRelayEngine({ api }) {
     setShareParts, setPip,
     /** Host, during a screen share: setShareSound(inputId) sends that sound input's sound with the picture. */
     setShareSound,
+    /** Speaker: setVolume({ mic, sound }) sets how loud the mic and the shared sound go out to everyone, 0..2. */
+    setVolume,
+    /** Anyone: setListenVolume({ voices, sound }) sets how loud others are for me only, 0..2. */
+    setListenVolume,
     devices, useDevice, attachVideo,
     /** Draw a person's shared screen; detach with attachShare(key, null). */
     attachShare: (key, canvas) => attachVideo(shareId(key), canvas),
     on: events.on, state, replay, stats };
 }
 
-function createPlayer(api, id, leaveLive) {
+function createPlayer(api, id, leaveLive, listen = () => null) {
   const events = emitter();
   const canvases = new Map();
   let durationMs = 0;
@@ -1081,6 +1135,7 @@ function createPlayer(api, id, leaveLive) {
     leaveLive();
     playing = true;
     playback = new Playback(events);
+    if (listen()) playback.setVolume(listen());
     playback.start();
     for (const [key, canvas] of canvases) playback.attachVideo(key, canvas);
     setBuffering(true);
@@ -1128,7 +1183,7 @@ function createPlayer(api, id, leaveLive) {
     if (wasPlaying) play();
   }
 
-  return { play, pause, seek, on: events.on, get durationMs() { return durationMs; },
+  return { play, pause, seek, setVolume: volume => playback?.setVolume(volume), on: events.on, get durationMs() { return durationMs; },
     /** People whose video drew a frame in the last 2.5 s (a recording has no camera presence). */
     videoActive() {
       const now = performance.now();

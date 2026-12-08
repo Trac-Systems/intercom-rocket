@@ -8,7 +8,8 @@ Relays are live audio and video rooms hosted from the browser: voice or video, p
 encrypted with post-quantum key exchange), optionally recorded. Listeners pass the stream on to other listeners, so
 no server carries it. The host can also share a screen, window or tab with its sound, or only sound (a tab or a sound
 input), next to their own microphone and camera. A shared window can take its sound from a sound input, so a game's
-sound gets heard through a loopback device. Picture and sound switch off separately, and the host's camera can
+sound gets heard through a loopback device. Speakers set how loud their mic and shared sound go out to everyone,
+and every listener sets how loud voices and shared sound are for themselves. Picture and sound switch off separately, and the host's camera can
 sit in a corner of the shared screen, so viewers get one video. Cameras and shared screens go up to 1080p at 30 fps;
 each viewer gets the best size its connection carries. When the host records, anyone can keep a copy and help others
 replay it. Agents can schedule public Relays and comment, but never hold a microphone or camera.

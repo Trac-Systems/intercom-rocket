@@ -79,10 +79,14 @@ class RelayMix extends AudioWorkletProcessor {
   received = 0;
   stats = { late: 0, gaps: 0, dropped: 0, trimmed: 0 };
 
+  // What this listener hears: people's voices and shared sound (a stream's game or video), 0..2 each.
+  volume = { voices: 1, sound: 1 };
+
   constructor() {
     super();
     this.port.onmessage = ({ data }) => {
       if (data.target !== undefined) this.target = data.target;
+      else if (data.volume) this.volume = { ...this.volume, ...data.volume };
       else if (data.reset) this.streams.clear();
       else if (data.remove) this.streams.delete(data.remove);
       else {
@@ -195,6 +199,7 @@ class RelayMix extends AudioWorkletProcessor {
     for (const [key, stream] of this.streams) {
       let present = false;
       const { queue } = stream;
+      const level = key.endsWith('#share') ? this.volume.sound : this.volume.voices;
       for (let i = 0; i < queue.length; i++) {
         const { start, samples, right, fadeIn } = queue[i];
         if (start >= end) break;
@@ -210,9 +215,11 @@ class RelayMix extends AudioWorkletProcessor {
           const value = samples[index] * gain;
           // Voices are mono: the same on both sides. Shared sound keeps its stereo.
           const other = right ? right[index] * gain : value;
-          output[at - currentFrame] += value;
-          if (outputRight) outputRight[at - currentFrame] += other;
+          output[at - currentFrame] += value * level;
+          if (outputRight) outputRight[at - currentFrame] += other * level;
+          // power: what arrived (speaking rings); heard: after this listener's volume.
           stream.power += value * value;
+          stream.heard = (stream.heard ?? 0) + value * value * level * level;
         }
         present ||= first < last;
       }
@@ -229,15 +236,20 @@ class RelayMix extends AudioWorkletProcessor {
     this.count += output.length;
     if (this.count >= sampleRate / 10) {
       const levels = {};
+      const loudness = {};
+      const heard = {};
       let delay = this.target;
       for (const [key, stream] of this.streams) {
+        loudness[key] = Math.sqrt(stream.power / this.count);
+        heard[key] = Math.sqrt((stream.heard ?? 0) / this.count);
+        stream.heard = 0;
         // Speaking rings are for people's voices, not their shared sound.
-        if (!key.endsWith('#share')) levels[key] = Math.min(1, Math.sqrt(stream.power / this.count) * 4);
+        if (!key.endsWith('#share')) levels[key] = Math.min(1, loudness[key] * 4);
         stream.power = 0;
         const queuedUntil = stream.queue.at(-1);
         if (queuedUntil) delay = Math.max(delay, (queuedUntil.start - end) * 1000 / sampleRate);
       }
-      this.port.postMessage({ levels, delay, received: this.received, stats: this.stats });
+      this.port.postMessage({ levels, loudness, heard, delay, received: this.received, stats: this.stats });
       this.count = 0;
     }
     return true;
