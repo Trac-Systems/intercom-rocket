@@ -202,7 +202,9 @@ test('a 1080p shared screen over a 4 Mbit/s connection: the viewer stays connect
   const started = Date.now();
   let seq = 0;
   const send = (layer, flags, bytes) => host.plane.publish(frame(layer, { flags, stream: host.plane.slot, seq: seq++, bytes }));
-  const sound = setInterval(() => send(SHARE_AUDIO, 0, 400), 20);
+  // Windows timers fire every ~16 ms, so a 20 ms interval sends ~32 frames a second there: compare with what was sent.
+  const said = [];
+  const sound = setInterval(() => { said.push(Date.now()); send(SHARE_AUDIO, 0, 400); }, 20);
   let n = 0;
   const video = setInterval(() => {
     const key = n++ % 60 === 0;
@@ -213,11 +215,12 @@ test('a 1080p shared screen over a 4 Mbit/s connection: the viewer stays connect
   await new Promise(resolve => setTimeout(resolve, 12_000));
   clearInterval(sound); clearInterval(video); clearInterval(watch);
   const late = heard.filter(at => at - started > 4000);
+  const sent = said.filter(at => at - started > 4000).length;
   let gap = 0;
   for (let i = 1; i < late.length; i++) gap = Math.max(gap, late[i] - late[i - 1]);
-  t.diagnostic(`layers ${[...seen].join(',')}; sound frames after 4 s: ${late.length}; longest silence ${gap} ms; parent lost ${lost}x`);
+  t.diagnostic(`layers ${[...seen].join(',')}; sound frames after 4 s: ${late.length} of ${sent} sent; longest silence ${gap} ms; parent lost ${lost}x`);
   assert.equal(lost, 0, 'the viewer never loses its connection');
-  assert.ok(late.length > 300, 'the shared sound keeps coming (' + late.length + ')');
+  assert.ok(sent > 200 && late.length > sent * 0.75, `the shared sound keeps coming (${late.length} of ${sent})`);
   assert.ok(gap < 600, 'no long silence: ' + gap + ' ms');
   assert.ok(seen.has(SHARE_LOW) || seen.has(SHARE_HIGH), 'a picture size that fits the connection');
 });
