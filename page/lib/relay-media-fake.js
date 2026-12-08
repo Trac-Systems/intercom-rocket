@@ -30,7 +30,7 @@ const stageKeys = (r) => (r ? [r.host, ...(r.cohosts || []), ...(r.speakers || [
 export function createRelayEngine({ api, config = readConfig, pollMs = 250, levelMs = 100, now = () => Date.now() } = /** @type {any} */ ({})) {
   const listeners = new Map();
   const emit = (type, v) => { for (const fn of listeners.get(type) || []) { try { fn(v); } catch (e) { console.error(e); } } };
-  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'idle' };
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null, pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'idle' };
   const syncPip = () => { state.pipActive = !!(state.pip.on && state.camera && state.shareParts?.picture === true); };
   const granted = { mic: false, camera: false, share: false };
   const device = { mic: 'default', camera: 'facetime' };
@@ -223,7 +223,9 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
     if (on && relay?.me?.role !== 'host') { const e = { code: 'forbidden', message: 'Only the host can share' }; throw e; }
     if (on && !granted.share) await grant(source?.device ? 'mic' : 'share');
     state.share = on ? (source === 'screen' ? 'screen' : 'sound') : false;
-    state.shareParts = on ? { picture: source === 'screen' ? true : null, sound: true } : null;
+    // A window shares no sound in the fake either (like Chrome on a Mac); ?shareSound=1 gives the screen its sound.
+    state.shareParts = on ? { picture: source === 'screen' ? true : null, sound: source !== 'screen' || config().shareSound === '1' ? true : null } : null;
+    state.shareSound = null;
     syncPip();
     emit('share', state.share);
     if (state.relayId) emit('status', { state: state.status, latencyMs: 180, peers: 6, relayed: false });
@@ -294,6 +296,12 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
     for (const k of ['picture', 'sound']) if (typeof next[k] === 'boolean' && state.shareParts[k] !== null) state.shareParts = { ...state.shareParts, [k]: next[k] };
     syncPip(); emit('share', state.share);
   }
+  async function setShareSound(id) {
+    if (state.share !== 'screen') return;
+    state.shareSound = id || null;
+    state.shareParts = { ...state.shareParts, sound: id ? true : null };
+    emit('share', state.share);
+  }
   function setPip(next = {}) { state.pip = { ...state.pip, ...next }; syncPip(); emit('share', state.share); }
-  return { join, leave, setMic, setCamera, setShare, setShareParts, setPip, devices, useDevice, attachVideo, attachShare, on, off, replay, get state() { return { ...state }; }, fake: true };
+  return { join, leave, setMic, setCamera, setShare, setShareParts, setShareSound, setPip, devices, useDevice, attachVideo, attachShare, on, off, replay, get state() { return { ...state }; }, fake: true };
 }

@@ -95,6 +95,8 @@ engine.useDevice({ mic?, camera? });
 // drawn into the shared screen (one video), its own camera stream paused while state.pipActive. Event 'share'.
 await engine.setShare(on, source);
 engine.setShareParts({ picture?, sound? });
+await engine.setShareSound(inputId);                  // 0.1.26, during a screen share: that sound input's sound replaces the
+                                                      // screen's own (state.shareSound = inputId; shareParts.sound = true)
 engine.setPip({ on?, corner?, size? });
 engine.attachShare(key, canvas);                      // draw a person's shared screen (replay players have it too)
 engine.attachVideo(key, canvasElement);               // draw that speaker's video; detach with attachVideo(key, null)

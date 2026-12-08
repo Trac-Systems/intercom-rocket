@@ -4,7 +4,7 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton, copyLink } from './share.js';
@@ -164,6 +164,7 @@ function ShareStage({ r }) {
     ${mine && html`<div class="share-bar" role="group" aria-label="Your share">
       <${PartToggle} part="picture" on=${parts.picture !== false}/>
       ${parts.sound !== null && parts.sound !== undefined && html`<${PartToggle} part="sound" on=${parts.sound !== false}/>`}
+      <${SoundFrom} s=${s} none=${parts.sound === null || parts.sound === undefined}/>
       ${s.camera && parts.picture !== false && html`<${PipControl} s=${s}/>`}
       <span class="grow"></span>
       <button class="btn ghost sm" onClick=${() => setShare(false)}>Stop sharing</button>
@@ -178,6 +179,25 @@ function PartToggle({ part, on }) {
     aria-label=${on ? `Turn shared ${name.toLowerCase()} off` : `Turn shared ${name.toLowerCase()} on`}
     onClick=${() => setShareParts({ [part]: !on })}><${Icon} n=${part === 'picture' ? (on ? 'screen' : 'screenoff') : (on ? 'sound' : 'soundoff')}/>
     <span>${on ? name : name + ' off'}</span></button>`;
+}
+
+/** The computer's sound inputs (not the default entries): loopback devices, mixers, other microphones. */
+function useInputs() {
+  const [inputs, setInputs] = useState([]);
+  const load = () => { getEngine()?.devices?.().then((d) => setInputs((d?.mics || []).filter((m) => m.id && m.id !== 'default' && m.id !== 'communications'))).catch(() => {}); };
+  return [inputs, load];
+}
+
+/** Host, during a screen share: take the sound from a sound input (a game through a loopback device). */
+function SoundFrom({ s, none }) {
+  const [inputs, load] = useInputs();
+  const btn = none ? html`<${Icon} n="plus"/><span>Add sound</span>` : html`<${Icon} n="down"/>`;
+  return html`<${Pop} label=${none ? 'Add sound' : 'Choose the sound'} tip=${none ? null : 'Choose the sound'} cls="share-tg" start onOpen=${load} btn=${btn}>${(close) => html`<div class="menu" role="menu">
+    <div class="menu-h">Sound from</div>
+    ${inputs.map((m, i) => html`<button role="menuitemradio" aria-checked=${s.shareSound === m.id} key=${m.id} onClick=${() => { close(false); setShareSound(m.id); }}>
+      <${Icon} n=${s.shareSound === m.id ? 'check' : 'sound'}/><span class="clamp">${m.label || 'Sound input ' + (i + 1)}</span></button>`)}
+    ${inputs.length === 0 && html`<button role="menuitem" disabled>No sound inputs</button>`}
+  </div>`}<//>`;
 }
 
 const CORNERS = [['tl', 'Top left'], ['tr', 'Top right'], ['bl', 'Bottom left'], ['br', 'Bottom right']];
@@ -200,8 +220,7 @@ function PipControl({ s }) {
 /** Host: share a screen, window or tab (video Relays), only a tab's sound, or a sound input such as a mixer. */
 function ShareControl({ r }) {
   const s = useSession();
-  const [inputs, setInputs] = useState([]);
-  const load = () => { getEngine()?.devices?.().then((d) => setInputs((d?.mics || []).filter((m) => m.id && m.id !== 'default' && m.id !== 'communications'))).catch(() => {}); };
+  const [inputs, load] = useInputs();
   if (s.share) {
     return html`<button class="rb icon on share" aria-pressed="true" onClick=${() => setShare(false)} aria-label="Stop sharing" data-tip="Stop sharing">
       <${Icon} n=${s.share === 'screen' ? 'screen' : 'sound'}/></button>`;

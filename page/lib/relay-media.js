@@ -137,6 +137,7 @@ class Playback {
   writtenAudio = 0;
   readAudio = 0;
   videoFrames = {};
+  audioFrames = {};
   videoAt = {};
 
   constructor(events) { this.events = events; }
@@ -261,6 +262,7 @@ class Playback {
       this.audio.set(key, decoder);
     }
     if (decoder.decodeQueueSize < 48) {
+      this.audioFrames[key] = (this.audioFrames[key] ?? 0) + 1;
       decoder.sent.push(frame.tsMs);
       decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: frame.timestamp, data: frame.payload }));
     }
@@ -583,7 +585,8 @@ export function createRelayEngine({ api }) {
   const events = emitter();
   // share: false | 'screen' | 'sound'. shareParts: what the share carries, true = on, false = muted, null = none.
   // pip: the host's camera in a corner of the shared screen (one video for everyone); pipActive while it is drawn there.
-  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null,
+  // shareSound: the sound input mixed into a screen share (its id), or null.
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, shareSound: null,
     pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'ended' };
   const tracks = {};
   const device = {};
@@ -627,7 +630,7 @@ export function createRelayEngine({ api }) {
       const canvas = playback.canvases.get(kind === 'share' ? shareId(key) : key);
       canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     }
-    if (kind === 'share') state.shareParts = null;
+    if (kind === 'share') { state.shareParts = null; state.shareSound = null; }
     if (kind !== 'mic') syncPip();
     if (kind === 'share' && track) events.emit('share', false);
   }
@@ -652,6 +655,42 @@ export function createRelayEngine({ api }) {
       tracks.share?.encoder.parts?.[part === 'picture' ? 'video' : 'sound']?.pause(!next[part]);
     }
     syncPip();
+    events.emit('share', state.share);
+  }
+
+  /**
+   * Host: during a screen share, send the sound of a sound input (a game's sound through a loopback device, a mixer)
+   * in place of the shared screen's own sound. Windows on a Mac share no sound, so this is how a game gets heard.
+   */
+  async function setShareSound(id) {
+    const track = tracks.share;
+    if (!track || state.share !== 'screen' || (id || null) === state.shareSound) return;
+    const revision = captureRevision.share;
+    const input = id ? await shareStream({ device: id }) : null;
+    if (revision !== captureRevision.share || tracks.share !== track) {
+      for (const media of input?.getTracks() ?? []) media.stop();
+      return;
+    }
+    const { parts } = track.encoder;
+    let sound = null;
+    try {
+      if (input) sound = await track.makeSound(input);
+    } catch (error) {
+      for (const media of input.getTracks()) media.stop();
+      throw error;
+    }
+    if (revision !== captureRevision.share || tracks.share !== track) {
+      sound?.close();
+      for (const media of input?.getTracks() ?? []) media.stop();
+      return;
+    }
+    parts.sound?.close();
+    for (const media of track.stream.getAudioTracks()) { media.stop(); track.stream.removeTrack(media); }
+    for (const media of input?.getAudioTracks() ?? []) track.stream.addTrack(media);
+    if (sound) parts.sound = sound;
+    else delete parts.sound;
+    state.shareSound = id || null;
+    state.shareParts = { ...state.shareParts, sound: sound ? true : null };
     events.emit('share', state.share);
   }
 
@@ -921,6 +960,7 @@ export function createRelayEngine({ api }) {
       }
       if (revision !== captureRevision[kind]) return;
       tracks[kind] = { stream, encoder };
+      if (kind === 'share') tracks.share.makeSound = input => sharedSound(currentPlayback, input, send, fail);
       // A share ends with its video (Chrome's "Stop sharing"); sound-only shares end with their sound.
       const ending = kind === 'share' && stream.getVideoTracks().length ? stream.getVideoTracks() : stream.getTracks();
       for (const track of ending) track.addEventListener('ended', () => {
@@ -971,7 +1011,7 @@ export function createRelayEngine({ api }) {
   }
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
-  const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames },
+  const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames }, audioFrames: { ...playback?.audioFrames },
     audioStreams: [...(playback?.audio.keys() ?? [])], delayMs: Math.round(playback?.delay ?? 0) });
 
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
@@ -979,6 +1019,8 @@ export function createRelayEngine({ api }) {
      * sound) or { device } (a sound input such as a loopback device). setShare(false) stops sharing. */
     setShare: (on, source = 'screen') => capture('share', on, source),
     setShareParts, setPip,
+    /** Host, during a screen share: setShareSound(inputId) sends that sound input's sound with the picture. */
+    setShareSound,
     devices, useDevice, attachVideo,
     /** Draw a person's shared screen; detach with attachShare(key, null). */
     attachShare: (key, canvas) => attachVideo(shareId(key), canvas),

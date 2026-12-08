@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useApp, toast } from '../lib/ui.js';
 import { onStage } from '../lib/relay-format.js';
 
 const S = {
-  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, pip: null, pipActive: false,
+  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, shareSound: null, pip: null, pipActive: false,
   error: null, mediaErr: null,
   ended: false, comments: null, bursts: [], panel: null, start: null, confirmRec: false,
 };
@@ -203,6 +203,7 @@ async function syncMute(micOn) {
   } catch { refresh(); }
 }
 const shareState = () => ({ share: engine?.state.share || false, shareParts: engine?.state.shareParts || null,
+  shareSound: engine?.state.shareSound || null,
   pip: engine?.state.pip || null, pipActive: !!engine?.state.pipActive, camera: !!engine?.state.camera });
 
 /** Host only: share a screen, window or tab ('screen'), only a tab's sound ('sound'), or a sound input ({ device }). */
@@ -215,6 +216,17 @@ export async function setShare(on, source) {
     // Closing the browser's picker is not an error.
     if (e?.code === 'cancelled') return;
     patch({ ...shareState(), mediaErr: { code: e?.code || 'error', what: source?.device ? 'sound' : 'screen', source } });
+  }
+}
+
+/** Host, during a screen share: send a sound input's sound (a game through a loopback device) with the picture. */
+export async function setShareSound(id) {
+  if (!engine?.setShareSound) return;
+  try {
+    await engine.setShareSound(id);
+    patch({ ...shareState(), mediaErr: null });
+  } catch (e) {
+    patch({ ...shareState(), mediaErr: { code: e?.code || 'error', what: 'sound', source: { device: id } } });
   }
 }
 

@@ -214,6 +214,22 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   moved = await growth();
   assert.ok(moved.share > 10 && moved.camera > 10, 'camera as its own video next to the share ' + JSON.stringify(moved));
   await send.page.evaluate(() => window.relay.engine.setCamera(false));
+  // Sound from a sound input (a game's sound through a loopback device) in place of the screen's own sound.
+  const input = await send.page.evaluate(() => window.relay.engine.devices()
+    .then(d => d.mics.find(m => m.id && m.id !== 'default' && m.id !== 'communications')?.id));
+  assert.ok(input, 'a sound input to pick');
+  await send.page.evaluate(id => window.relay.engine.setShareSound(id), input);
+  assert.deepEqual(await send.page.evaluate(() => [window.relay.engine.state.shareSound, window.relay.engine.state.shareParts]),
+    [input, { picture: true, sound: true }], 'the input sound is on, even after the screen sound was off');
+  const heard = () => receive.page.evaluate(key => window.relay.engine.stats().audioFrames[key + '#share'] ?? 0, host.room.me);
+  let sound = await heard();
+  await delay(1500);
+  assert.ok(await heard() - sound > 20, 'the input sound reaches the listener');
+  await send.page.evaluate(() => window.relay.engine.setShareParts({ sound: false }));
+  await delay(1000);
+  sound = await heard();
+  await delay(1000);
+  assert.equal(await heard(), sound, 'sound off: the input sound stops, the share goes on');
   // The browser's "Stop sharing" ends the share like the page's button.
   await send.page.evaluate(() => window.relay.engine.setShare(false));
   assert.equal(await send.page.evaluate(() => window.relay.engine.state.share), false);
