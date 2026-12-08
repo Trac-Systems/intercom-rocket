@@ -141,6 +141,10 @@ class Playback {
   videoAt = {};
   // When this computer could not decode pictures fast enough (a full decoder queue): the engine asks for smaller ones.
   overloads = [];
+  // Encoded pictures waiting for their sound (lip sync), per picture id.
+  videoWait = new Map();
+  // How long pictures wait for their sound, ms (smoothed), per picture id: diagnostics and tests.
+  videoHold = {};
 
   constructor(events) { this.events = events; }
 
@@ -165,6 +169,8 @@ class Playback {
           this.delay = data.delay;
           this.readAudio = data.received;
           this.audioStats = data.stats;
+          this.anchors = data.anchors ?? {};
+          this.anchorsAt = performance.now();
           this.loudness = data.loudness;
           this.heard = data.heard;
           const localKey = this.slots[this.localSlot];
@@ -200,6 +206,7 @@ class Playback {
 
   resetKey(key) {
     for (const id of [key, shareId(key)]) {
+      this.videoWait.delete(id);
       closeCodec(this.audio.get(id));
       closeCodec(this.video.get(id)?.decoder);
       this.audio.delete(id);
@@ -230,8 +237,60 @@ class Playback {
     else if (frame.layer === SHARE_AUDIO) this.receiveAudio(shareId(key), frame, true);
     else {
       const id = frame.layer & SHARE_VIDEO ? shareId(key) : key;
-      if (this.canvases.has(id)) this.receiveVideo(id, frame);
+      if (this.canvases.has(id)) this.syncVideo(id, frame);
     }
+  }
+
+  /**
+   * Lip sync: hold a picture until the sound with the same sender time plays (the sound waits in its jitter buffer,
+   * on stage 80 ms and more, listeners 250 ms and more). Pictures without sound (camera with the mic off, a share
+   * without sound) show at once. Frames wait encoded, in order, at most 1.5 s.
+   */
+  syncVideo(id, frame) {
+    const waiting = this.videoWait.get(id);
+    const due = this.videoDue(id, frame.tsMs);
+    const now = performance.now();
+    if (!waiting?.length && due - now < 8) {
+      this.videoHold[id] = Math.round((this.videoHold[id] ?? 0) * 0.9);
+      return this.receiveVideo(id, frame);
+    }
+    if (!waiting) this.videoWait.set(id, [{ frame, due, at: now }]);
+    else {
+      waiting.push({ frame, due, at: now });
+      if (waiting.length > 90) this.receiveVideo(id, waiting.shift().frame);
+    }
+    this.scheduleVideo();
+  }
+
+  /** performance.now() at which the sound for this sender time plays, or now when that stream has no sound. */
+  videoDue(id, tsMs) {
+    const now = performance.now();
+    const anchor = this.anchors?.[id];
+    const out = this.ctx?.getOutputTimestamp?.();
+    if (!anchor || !out?.performanceTime || now - (this.anchorsAt ?? 0) > 1000) return now;
+    const [anchorTs, anchorAt] = anchor;
+    const playsAt = out.performanceTime + (anchorAt - out.contextTime) * 1000 + (((tsMs - anchorTs) | 0));
+    // Frames come about 15 ms before their decoded picture is drawn.
+    return Math.min(now + 1500, Math.max(now, playsAt - 15));
+  }
+
+  scheduleVideo() {
+    if (this.videoTimer || this.closed) return;
+    let next = Infinity;
+    for (const waiting of this.videoWait.values()) if (waiting.length) next = Math.min(next, waiting[0].due);
+    if (next === Infinity) return;
+    this.videoTimer = setTimeout(() => {
+      this.videoTimer = null;
+      const now = performance.now();
+      for (const [id, waiting] of this.videoWait) {
+        while (waiting.length && waiting[0].due <= now + 4) {
+          const { frame, at } = waiting.shift();
+          this.videoHold[id] = Math.round((this.videoHold[id] ?? 0) * 0.9 + (now - at) * 0.1);
+          this.receiveVideo(id, frame);
+        }
+      }
+      this.scheduleVideo();
+    }, Math.max(0, next - performance.now()));
   }
 
   receiveAudio(key, frame, stereo = false) {
@@ -326,6 +385,8 @@ class Playback {
 
   close() {
     this.closed = true;
+    clearTimeout(this.videoTimer);
+    this.videoWait.clear();
     this.reset();
     this.mix?.disconnect();
     this.mix?.port.close();
@@ -1111,7 +1172,7 @@ export function createRelayEngine({ api }) {
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
   const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames }, audioFrames: { ...playback?.audioFrames },
-    audioStreams: [...(playback?.audio.keys() ?? [])], size: view.size, loudness: { ...playback?.loudness }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
+    audioStreams: [...(playback?.audio.keys() ?? [])], size: view.size, loudness: { ...playback?.loudness }, videoHold: { ...playback?.videoHold }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
 
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
     /** Host only. source: 'screen' (screen, window or tab, with its sound), 'sound' (only a tab's or the screen's

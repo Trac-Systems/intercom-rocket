@@ -225,6 +225,11 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   let sound = await heard();
   await delay(1500);
   assert.ok(await heard() - sound > 20, 'the input sound reaches the listener');
+  // Lip sync: the shared picture waits for its sound (the listener's sound buffer is at least 250 ms).
+  await delay(1500);
+  const hold = await receive.page.evaluate(key => window.relay.engine.stats().videoHold[key + '#share'] ?? 0, host.room.me);
+  t.diagnostic('shared picture waits ' + hold + ' ms for its sound');
+  assert.ok(hold >= 150 && hold <= 1500, 'the picture waits for its sound: ' + hold + ' ms');
   // Volume: the host turns the shared sound (a game) and the mic down for everyone; the listener hears it quieter.
   const loudest = (stream, ms = 2500, what = 'loudness') => receive.page.evaluate(async ({ stream, ms, what }) => {
     let peak = 0;

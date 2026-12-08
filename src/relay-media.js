@@ -11,6 +11,18 @@ import {
 
 /** Picture sizes a page can ask for: the largest size its computer keeps up with. */
 export const VIEW_TIERS = { full: 3, high: 2, low: 1 };
+// ROCKET_MEDIA_DEBUG=1: one stderr line per parent change, lost parent (with the reason) and tree assignment.
+const DEBUG = !!process.env.ROCKET_MEDIA_DEBUG;
+const short = key => (typeof key === 'string' ? key.slice(0, 8) : String(key));
+const debug = (...parts) => { if (DEBUG) console.error(new Date().toISOString().slice(11, 23), 'media', ...parts); };
+// Always on, at most 30 lines a minute: a lost parent and its reason, time without a parent, viewers the tree cannot
+// place. Rare events that tell why someone saw "Reconnecting" (the AgentHub log keeps them).
+let noted = { minute: 0, n: 0 };
+const note = (...parts) => {
+  const minute = Math.floor(Date.now() / 60_000);
+  if (noted.minute !== minute) noted = { minute, n: 0 };
+  if (++noted.n <= 30) console.error(new Date().toISOString(), 'relay media', ...parts);
+};
 const keyPattern = /^[a-f0-9]{64}$/u;
 const instancePattern = /^[a-f0-9]{32}$/u;
 const relayPattern = /^r_[a-zA-Z0-9_-]{32}$/u;
@@ -301,6 +313,9 @@ class MediaRoom extends EventEmitter {
     const sharing = Date.now() - (this.shareAt ?? -Infinity) < 5000 ? (this.room.kind === 'video' ? SHARE_KBPS : 0) + 128 : 0;
     const streamKbps = (this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32) + sharing;
     const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, kind: this.room.kind, streamKbps });
+    const homeless = [...members.keys()].filter(key => key !== this.room.me && !edges.get(key)?.parent);
+    if (homeless.length && homeless.join() !== this.homeless) note('no parent for', homeless.map(short).join(','), 'stream', streamKbps, 'kbps');
+    this.homeless = homeless.join();
     const old = this.edges;
     this.edges = edges;
     const changes = [];
@@ -378,6 +393,7 @@ class MediaRoom extends EventEmitter {
         }
       }
     }
+    if (key === me) debug('assigned', 'parent', short(parent), 'standby', short(standby), 'rev', revision);
     if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby });
     else this.edges.delete(key);
     if (key === me && before?.parent !== parent) this.failedParent = null;
@@ -445,7 +461,8 @@ class MediaRoom extends EventEmitter {
         if (this.links.get(peer) !== disconnected) return;
         this.links.delete(peer);
         this.nextDial.set(remoteSwarm, Date.now() + 350);
-        if (this.parent === peer) this.loseParent(peer);
+        debug('link closed', short(peer), 'parent', this.parent === peer);
+        if (this.parent === peer) this.loseParent(peer, false, 'link closed');
         this.emitStatus();
       },
       message: (type, wire) => this.receiveLink(peer, type, wire),
@@ -488,6 +505,13 @@ class MediaRoom extends EventEmitter {
     const before = this.parent;
     this.parent = [edge?.parent, edge?.standby].find(key => key && key !== this.failedParent && this.links.get(key)?.ready) ?? null;
     if (before !== this.parent) {
+      debug('parent', short(before), '->', short(this.parent), 'edge', short(edge?.parent), short(edge?.standby),
+        'ready', [edge?.parent, edge?.standby].map(key => !!this.links.get(key)?.ready).join('/'), 'failed', short(this.failedParent));
+      if (!this.parent && before) this.orphanAt = Date.now();
+      if (this.parent && this.orphanAt) {
+        note('parent', short(this.parent), 'after', Date.now() - this.orphanAt, 'ms without one');
+        this.orphanAt = undefined;
+      }
       this.links.get(before)?.subscribe(false, 0);
       this.subscription = undefined;
       this.updateSubscription();
@@ -501,7 +525,8 @@ class MediaRoom extends EventEmitter {
     this.emitStatus();
   }
 
-  loseParent(peer, integrity = false) {
+  loseParent(peer, integrity = false, reason = integrity ? 'integrity' : 'lost') {
+    note('lost parent', short(peer), reason);
     this.failedParent = peer;
     this.selectParent();
     this.announce({ failed: peer, integrity, want: true });
@@ -557,7 +582,7 @@ class MediaRoom extends EventEmitter {
       const instance = this.members.get(key)?.instance;
       if (!key || !instance || directs && key !== peer || !maySendAny(this.room, key)) return;
       const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
-      if (!batch) return this.badLink(peer, link);
+      if (!batch) return this.badLink(peer, link, 'no batch (private)');
       // Keep a few recent batches: voice can be forwarded ahead of older queued video from the same speaker.
       const recent = (link.proofs.get(batch.stream) ?? []).filter(old => old.seq !== batch.seq).slice(-3);
       link.proofs.set(batch.stream, [...recent, batch]);
@@ -583,7 +608,9 @@ class MediaRoom extends EventEmitter {
       // shared screen out for a minute.)
       const covered = proofs?.some(candidate => frame.seq >= candidate.seq && frame.seq < candidate.seq + candidate.count);
       const newer = proofs?.length && frame.seq >= Math.max(...proofs.map(candidate => candidate.seq + candidate.count));
-      if (covered || newer || ++link.unproven > UNPROVEN_FRAMES) return this.badLink(peer, link);
+      if (covered || newer || ++link.unproven > UNPROVEN_FRAMES) {
+        return this.badLink(peer, link, covered ? 'frame outside its batch' : newer ? 'frame newer than proofs' : 'too many unproven');
+      }
       return;
     }
     link.unproven = 0;
@@ -599,7 +626,7 @@ class MediaRoom extends EventEmitter {
         return;
       }
       if (epoch >= 0 && !this.room.mediaKey(epoch)) return;
-      return this.badLink(peer, link);
+      return this.badLink(peer, link, 'private frame did not open');
     }
     this.seen.set(track, frame.seq);
     this.distribute({ frame, wire, proof: batch?.proof }, plain, peer);
@@ -614,8 +641,9 @@ class MediaRoom extends EventEmitter {
     }
   }
 
-  badLink(peer, link) {
-    if (this.parent === peer) this.loseParent(peer, true);
+  badLink(peer, link, reason = 'bad') {
+    note('refused link', short(peer), reason, this.parent === peer ? '(parent)' : '(child)');
+    if (this.parent === peer) this.loseParent(peer, true, reason);
     link.close();
   }
 
@@ -773,7 +801,7 @@ class MediaRoom extends EventEmitter {
     if (proofs.length !== count) return;
     if (createHash('sha256').update(Buffer.concat(proofs.map(([, proof]) => proof))).digest('hex') !== hash) {
       const link = this.links.get(this.parent);
-      if (link) this.badLink(this.parent, link);
+      if (link) this.badLink(this.parent, link, 'checkpoint hash');
     }
   }
 
@@ -796,7 +824,7 @@ class MediaRoom extends EventEmitter {
     // more than a second; the parent's pings wait behind it. Give such a link longer before it counts as gone.
     const big = upstream?.extended && (this.subscription & (FULL | SHARE_VIDEO_LAYERS));
     if (upstream?.ready && now - upstream.lastHeard > (big ? EXTENDED_LINK_TIMEOUT : LINK_TIMEOUT)) {
-      this.loseParent(this.parent);
+      this.loseParent(this.parent, false, 'silent ' + (now - upstream.lastHeard) + ' ms');
       upstream.close();
     }
     // Children ping every 200 ms too: a child that went silent frees its slot (its close may never arrive).

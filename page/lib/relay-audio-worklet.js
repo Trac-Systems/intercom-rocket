@@ -194,6 +194,9 @@ class RelayMix extends AudioWorkletProcessor {
     if (fadeIn && !idle) this.stats.gaps++;
     stream.nextStart = start + length;
     stream.queue.push({ start, samples, right, fadeIn });
+    // Where this sender's clock lands on the audio clock: the page shows video frames at the same moment.
+    stream.anchorTs = tsMs;
+    stream.anchorAt = start / sampleRate;
   }
 
   process(inputs, [[output, outputRight]]) {
@@ -242,9 +245,11 @@ class RelayMix extends AudioWorkletProcessor {
       const levels = {};
       const loudness = {};
       const heard = {};
+      const anchors = {};
       let delay = this.target;
       for (const [key, stream] of this.streams) {
         loudness[key] = Math.sqrt(stream.power / this.count);
+        if (stream.anchorAt !== undefined) anchors[key] = [stream.anchorTs, stream.anchorAt];
         heard[key] = Math.sqrt((stream.heard ?? 0) / this.count);
         stream.heard = 0;
         // Speaking rings are for people's voices, not their shared sound.
@@ -253,7 +258,7 @@ class RelayMix extends AudioWorkletProcessor {
         const queuedUntil = stream.queue.at(-1);
         if (queuedUntil) delay = Math.max(delay, (queuedUntil.start - end) * 1000 / sampleRate);
       }
-      this.port.postMessage({ levels, loudness, heard, delay, received: this.received, stats: this.stats });
+      this.port.postMessage({ levels, loudness, heard, anchors, delay, received: this.received, stats: this.stats });
       this.count = 0;
     }
     return true;

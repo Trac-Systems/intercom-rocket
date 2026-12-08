@@ -106,6 +106,11 @@ engine.setPip({ on?, corner?, size? });
 // on its media socket and climbs back one size after a calm stretch (30 s, doubling to 4 min after a failed climb);
 // hello caps.max carries the size across reconnects. stats().size shows it. Shared sound keeps a 250 ms buffer floor
 // on stage too (voices 80 ms).
+// 0.1.33: lip sync. The mix worklet reports, per sound stream, which sender time plays at which audio-clock moment;
+// the page holds encoded pictures until the sound with the same sender time plays (camera <- voice, share <- share
+// sound; at most 1.5 s; pictures without sound show at once). stats().videoHold shows the wait per picture.
+// Nodes log lost parents (with the reason), time without a parent and viewers the tree cannot place to stderr
+// (at most 30 lines a minute); ROCKET_MEDIA_DEBUG=1 adds every assignment and parent change.
 engine.attachShare(key, canvas);                      // draw a person's shared screen (replay players have it too)
 engine.attachVideo(key, canvasElement);               // draw that speaker's video; detach with attachVideo(key, null)
 engine.on('levels', ({ [key]: 0..1 }) => {});         // ~10/s, for speaking rings
