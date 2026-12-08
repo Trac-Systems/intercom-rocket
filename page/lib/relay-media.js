@@ -441,6 +441,9 @@ async function videoCapture(stream, send, fail, preview, plans, previewEvery = 1
   let source = '';
   let configuring = null;
   let frames = 0;
+  let lastFrame = 0;
+  let redraw = false;
+  let wasLive = false;
   let paused = false;
   const dropped = new Set();
   const closeEncoders = () => { for (const { encoder } of encoders) closeCodec(encoder); encoders = []; };
@@ -488,8 +491,9 @@ async function videoCapture(stream, send, fail, preview, plans, previewEvery = 1
       return;
     }
     if (!encoders.length || encoders.some(({ encoder }) => encoder.state !== 'configured')) return;
+    lastFrame = performance.now();
     const image = compose(video);
-    if (++frames % previewEvery === 0) preview(image);
+    if (++frames % previewEvery === 0 || redraw) { redraw = false; preview(image); }
     if (paused) return;
     const now = clock();
     const keyFrame = forceKey || now - lastKey >= 2000;
@@ -518,6 +522,17 @@ async function videoCapture(stream, send, fail, preview, plans, previewEvery = 1
       if (active) callback = video.requestVideoFrameCallback(next);
     };
     callback = video.requestVideoFrameCallback(next);
+    // A shared screen sends new frames only when something on it changes. On a still screen the camera in its
+    // corner (drawn here, not on the screen) must keep moving, and late viewers need a key frame: keep 30 fps while
+    // the camera is drawn in, else at least one frame a second.
+    if (compose.live) {
+      interval = setInterval(() => {
+        // The camera moving in or out of the corner shows at once, in the preview too.
+        const live = compose.live();
+        if (live !== wasLive) { wasLive = live; redraw = true; encode(); }
+        else if (performance.now() - lastFrame >= (live ? 36 : 1000)) encode();
+      }, 12);
+    }
   } else interval = setInterval(encode, 1000 / 30);
   return { close, requestKey() { forceKey = true; },
     /** Muted: the preview goes on, nothing is encoded; the next frame after it is a key frame. */
@@ -573,6 +588,8 @@ function pipComposer(camera, pip) {
     return canvas;
   };
   compose.close = () => { face.srcObject = null; };
+  /** True while the camera is drawn in: the screen alone may not change for a long time. */
+  compose.live = () => !!camera();
   return compose;
 }
 

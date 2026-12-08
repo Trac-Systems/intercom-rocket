@@ -242,6 +242,46 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   assert.equal(await receive.page.evaluate(key => window.relay.engine.stats().videoFrames[key + '#share'] ?? 0, host.room.me), before,
     'no picture while sharing sound only');
   await send.page.evaluate(() => window.relay.engine.setShare(false));
+  // A still screen (a desktop, a paused game) sends no new frames by itself: the camera in its corner must still move,
+  // for viewers and in the host's own preview.
+  await send.page.evaluate(key => {
+    const still = document.createElement('canvas');
+    still.width = 1280; still.height = 720;
+    const g = still.getContext('2d');
+    g.fillStyle = '#0000ff'; g.fillRect(0, 0, 1280, 720);
+    const stream = still.captureStream(0);
+    stream.getVideoTracks()[0].requestFrame?.();
+    navigator.mediaDevices.getDisplayMedia = async () => stream;
+    const mine = document.createElement('canvas');
+    mine.id = 'mine';
+    mine.width = mine.height = 1;
+    document.body.append(mine);
+    window.relay.engine.attachShare(key, mine);
+  }, host.room.me);
+  await send.page.evaluate(() => window.relay.engine.setShare(true, 'screen'));
+  await send.page.evaluate(() => window.relay.engine.setCamera(true));
+  await send.page.evaluate(() => window.relay.engine.setPip({ on: true, corner: 'br', size: 'l' }));
+  await delay(800);
+  moved = await growth();
+  assert.ok(moved.share > 20 && moved.camera === 0, 'still screen: the share keeps moving with the camera in it ' + JSON.stringify(moved));
+  const corner = () => send.page.evaluate(() => {
+    const c = document.getElementById('mine');
+    const [r, g, b] = c.getContext('2d').getImageData(Math.round(c.width * 0.8), Math.round(c.height * 0.8), 1, 1).data;
+    return { r, g, b, w: c.width };
+  });
+  const seen = await corner();
+  assert.ok(seen.w >= 1280 && !(seen.r < 20 && seen.g < 20 && seen.b > 230), 'my own preview shows my camera in the corner ' + JSON.stringify(seen));
+  // Own video and back: the camera leaves the corner and comes back.
+  await send.page.evaluate(() => window.relay.engine.setPip({ on: false }));
+  await delay(600);
+  const away = await corner();
+  assert.ok(away.r < 20 && away.g < 20 && away.b > 230, 'camera as its own video: the corner shows the screen ' + JSON.stringify(away));
+  await send.page.evaluate(() => window.relay.engine.setPip({ on: true, corner: 'br' }));
+  await delay(600);
+  const back = await corner();
+  assert.ok(!(back.r < 20 && back.g < 20 && back.b > 230), 'back in the corner ' + JSON.stringify(back));
+  await send.page.evaluate(() => window.relay.engine.setCamera(false));
+  await send.page.evaluate(() => window.relay.engine.setShare(false));
   await send.page.evaluate(() => window.relay.engine.leave());
   await receive.page.evaluate(() => window.relay.engine.leave());
   await receive.page.evaluate(({ id, host }) => {
