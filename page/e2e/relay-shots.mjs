@@ -133,6 +133,8 @@ const SURFACES = [
   ['room-host-sharing-sound', async (pg, env) => { await startOwn(pg, env, 'Listening party: new album'); await pg.locator('.room-bar .rb.share').click();
     await pg.getByRole('menuitem', { name: 'Only a tab’s sound' }).click(); await pg.waitForSelector('.share-note'); }],
   ['room-video-shared-screen', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage'); await pg.waitForTimeout(700); }],
+  ['room-shared-person-menu', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage');
+    await pg.locator('.vt.off .t-av').last().click(); await pg.waitForSelector('.pop .menu'); await pg.waitForTimeout(300); }],
   ['room-voice-shared-sound', async (pg, env) => { env.server.relayDev.share(env.ids.voice, 'sound'); await join(pg, env.ids.voice); await pg.waitForSelector('.share-note'); }],
   ['room-share-denied', async (pg, env) => { await fake(pg, { share: 'denied' }); await startOwn(pg, env, 'Speedrun night: level 3', 'video');
     await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.merr'); }],

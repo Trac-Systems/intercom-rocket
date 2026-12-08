@@ -154,7 +154,7 @@ export async function relayTestnet(t, base) {
   };
 }
 
-export function relayMemory(t, { isRelayed = () => false } = {}) {
+export function relayMemory(t, { isRelayed = () => false, kbps = 0, delayMs = 0 } = {}) {
   const peers = new Map();
   const blocked = new Set();
   const stalled = new Set();
@@ -162,19 +162,28 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
   const pairKey = (left, right) => [left, right].sort().join('/');
   function connect(left, right) {
     if (!right || blocked.has(pairKey(left.swarmKey, right.swarmKey)) || left.sockets.has(right.swarmKey)) return;
+    // kbps: a home connection's speed, each direction on its own; a write completes once it is through.
+    const busy = [0, 0];
+    // The sender is done once the bytes are on the wire (speed); they arrive delayMs later (latency, pipelined).
+    const later = (i, bytes, deliver, done) => {
+      if (!kbps && !delayMs) return queueMicrotask(() => { deliver(); done(); });
+      busy[i] = Math.max(Date.now(), busy[i]) + (kbps ? bytes * 8 / kbps : 0);
+      const sent = busy[i] - Date.now();
+      setTimeout(deliver, sent + delayMs);
+      setTimeout(done, sent);
+    };
     const sockets = [left, right].map((owner, i) => new Duplex({
       objectMode: true,
       read() {},
       write(frame, encoding, done) {
-        queueMicrotask(() => {
+        later(i, frame.length, () => {
           const pair = pairKey(left.swarmKey, right.swarmKey);
           // A paused pair delivers later, in order (a reliable stream across an outage); a stalled pair loses data.
           if (paused.has(pair)) paused.get(pair).push(() => sockets[1 - i].destroyed || sockets[1 - i].push(Buffer.from(frame)));
           else if (!sockets[1 - i].destroyed && !stalled.has(pair)) {
             sockets[1 - i].push(Buffer.from(frame));
           }
-          done();
-        });
+        }, done);
       },
       destroy(error, done) {
         sockets[1 - i].destroy();

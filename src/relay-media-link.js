@@ -42,6 +42,7 @@ export class RelayLink {
   pendingAck = 0;
   lastPing = 0;
   lastHeard = Date.now();
+  unproven = 0;
   createdAt = Date.now();
 
   constructor({ mux, id, handshake, verify, message, open, close, keyframe, layers = true }) {

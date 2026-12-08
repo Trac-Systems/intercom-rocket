@@ -6,6 +6,9 @@ const MAX_PENDING_BYTES = 1536 * 1024;
 const PRESENT_MS = 2500;
 const KEY_REQUEST_MS = 500;
 const TOP_TIER = 3;
+// A new link starts at 720p and climbs to 1080p after a calm stretch: a 1080p key frame first thing could take
+// longer than a home connection carries in the time the other side waits before it gives the link up.
+const START_TIER = 2;
 
 /**
  * Frames waiting for one link. The subscribed layers say which quality tiers the other side wants (one bit per
@@ -19,13 +22,13 @@ export class RelaySendQueue {
   open = new Set();
   seen = new Map();
   lagged = false;
-  cap = TOP_TIER;
+  cap = START_TIER;
   sentTier = [];
 
   constructor(keyframe, layer = HIGH) {
     this.keyframe = keyframe;
     this.preferred = layer;
-    this.layer = layer;
+    this.layer = this.#effective();
   }
 
   setLayer(layer) {

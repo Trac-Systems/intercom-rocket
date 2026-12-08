@@ -43,8 +43,23 @@ function queueOf(layer) {
   return { queue, sent, push, keys: () => keys };
 }
 
+test('a new link starts at 720p and climbs to 1080p after a calm stretch', () => {
+  const { queue, sent, push } = queueOf(FULL);
+  queue.resetVideo();
+  push(HIGH, KEY, 0);
+  push(FULL, KEY, 10); // not yet: a first 1080p key frame could stall a slow connection
+  assert.deepEqual(sent, [HIGH]);
+  assert.equal(queue.limited, true, 'the owner keeps calling recovered() while it is below the top size');
+  queue.recovered();
+  push(FULL, KEY, 20);
+  push(HIGH, 0, 30);
+  assert.deepEqual(sent, [HIGH, FULL]);
+  assert.equal(queue.limited, false);
+});
+
 test('a 1080p wish gets 720p until a 1080p key frame arrives, then only 1080p', () => {
   const { queue, sent, push } = queueOf(FULL);
+  queue.recovered(); // past the start at 720p
   queue.resetVideo();
   push(HIGH, KEY, 0);
   push(FULL, 0, 10); // no 1080p key frame yet: not available
@@ -57,6 +72,7 @@ test('a 1080p wish gets 720p until a 1080p key frame arrives, then only 1080p', 
 
 test('a congested link steps down one size and climbs back one size per calm stretch', () => {
   const { queue, sent, push, keys } = queueOf(FULL);
+  queue.recovered(); // past the start at 720p
   queue.resetVideo();
   push(HIGH, KEY, 0);
   push(FULL, KEY, 10);
@@ -163,4 +179,74 @@ test('only the host shares, a muted host keeps camera and share, and an older no
   // The recording keeps 720p of the shared screen and its sound, like the cameras.
   const recorded = bus.recorded.map(bytes => decodeFrame(bytes).layer);
   assert.ok(recorded.includes(SHARE_HIGH) && recorded.includes(SHARE_AUDIO) && recorded.includes(HIGH));
+});
+
+test('a 1080p shared screen over a 4 Mbit/s connection: the viewer stays connected and keeps hearing it', { timeout: 40_000 }, async t => {
+  const bus = new FakeRelayBus({ kind: 'video' });
+  const net = relayMemory(t, { kbps: 4000 });
+  const host = enter(net.add(bus, 'host'));
+  const viewer = enter(net.add(bus, 'listener'));
+  await waitFor(() => host.plane.slot >= 0 && viewer.plane.parent);
+  viewer.plane.hello({ audio: true, video: true, share: true, codecs: [] }, 'page');
+  let lost = 0;
+  const wasParent = { at: viewer.plane.parent };
+  const heard = [];
+  const seen = new Set();
+  viewer.plane.on('frame', bytes => {
+    const { layer } = decodeFrame(bytes);
+    seen.add(layer);
+    if (layer === SHARE_AUDIO) heard.push(Date.now());
+  });
+  // What a browser sends for a busy 1080p screen: big key frames every 2 s at each size, 30 fps, and 50 sound frames a second.
+  const sizes = { [SHARE_LOW]: [60_000, 2_000], [SHARE_HIGH]: [180_000, 6_000], [SHARE_FULL]: [450_000, 16_000] };
+  const started = Date.now();
+  let seq = 0;
+  const send = (layer, flags, bytes) => host.plane.publish(frame(layer, { flags, stream: host.plane.slot, seq: seq++, bytes }));
+  const sound = setInterval(() => send(SHARE_AUDIO, 0, 400), 20);
+  let n = 0;
+  const video = setInterval(() => {
+    const key = n++ % 60 === 0;
+    for (const [layer, [k, d]] of Object.entries(sizes)) send(Number(layer), key ? KEY | AVC : AVC, key ? k : d);
+  }, 33);
+  const watch = setInterval(() => { if (!viewer.plane.parent && wasParent.at) lost++; wasParent.at = viewer.plane.parent; }, 50);
+  t.after(() => { clearInterval(sound); clearInterval(video); clearInterval(watch); });
+  await new Promise(resolve => setTimeout(resolve, 12_000));
+  clearInterval(sound); clearInterval(video); clearInterval(watch);
+  const late = heard.filter(at => at - started > 4000);
+  let gap = 0;
+  for (let i = 1; i < late.length; i++) gap = Math.max(gap, late[i] - late[i - 1]);
+  t.diagnostic(`layers ${[...seen].join(',')}; sound frames after 4 s: ${late.length}; longest silence ${gap} ms; parent lost ${lost}x`);
+  assert.equal(lost, 0, 'the viewer never loses its connection');
+  assert.ok(late.length > 300, 'the shared sound keeps coming (' + late.length + ')');
+  assert.ok(gap < 600, 'no long silence: ' + gap + ' ms');
+  assert.ok(seen.has(SHARE_LOW) || seen.has(SHARE_HIGH), 'a picture size that fits the connection');
+});
+
+test('a viewer who joins while the host already shares a screen gets connected (internet delay)', { timeout: 40_000 }, async t => {
+  const bus = new FakeRelayBus({ kind: 'video' });
+  const net = relayMemory(t, { kbps: 20_000, delayMs: 25 });
+  const host = enter(net.add(bus, 'host'));
+  await waitFor(() => host.plane.slot >= 0);
+  let seq = 0;
+  const send = (layer, flags, bytes) => host.plane.publish(frame(layer, { flags, stream: host.plane.slot, seq: seq++, bytes }));
+  const sizes = { [SHARE_LOW]: [60_000, 2_000], [SHARE_HIGH]: [180_000, 6_000], [SHARE_FULL]: [450_000, 16_000] };
+  let n = 0;
+  const sound = setInterval(() => { send(SHARE_AUDIO, 0, 400); send(AUDIO, 0, 120); }, 20);
+  const video = setInterval(() => {
+    const key = n++ % 60 === 0;
+    for (const [layer, [k, d]] of Object.entries(sizes)) send(Number(layer), key ? KEY | AVC : AVC, key ? k : d);
+  }, 33);
+  t.after(() => { clearInterval(sound); clearInterval(video); });
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  const viewer = enter(net.add(bus, 'listener'));
+  viewer.plane.hello({ audio: true, video: true, share: true, codecs: [] }, 'page');
+  const seen = new Set();
+  viewer.plane.on('frame', bytes => seen.add(decodeFrame(bytes).layer));
+  const started = Date.now();
+  await waitFor(() => viewer.plane.parent && seen.has(SHARE_AUDIO) && seen.has(AUDIO) && (seen.has(SHARE_LOW) || seen.has(SHARE_HIGH) || seen.has(SHARE_FULL)), 15_000).catch(() => {});
+  t.diagnostic(`parent ${!!viewer.plane.parent} after ${Date.now() - started} ms; layers ${[...seen].join(',')}; host links ${[...host.plane.links.values()].filter(l => l.ready).length}`);
+  clearInterval(sound); clearInterval(video);
+  assert.ok(viewer.plane.parent, 'the viewer has a parent');
+  assert.ok(seen.has(SHARE_AUDIO) && seen.has(AUDIO), 'sound arrives');
+  assert.ok(seen.has(SHARE_LOW) || seen.has(SHARE_HIGH) || seen.has(SHARE_FULL), 'the shared screen arrives');
 });

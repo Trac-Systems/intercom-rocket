@@ -312,7 +312,26 @@ function VideoGrid({ r }) {
   }, [speaking.join(','), cams.join(',')]);
   return html`<div class=${'vidgrid' + (active && !sharing ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => camOn(p)
     ? html`<${VideoTile} key=${p.key} r=${r} p=${p} main=${!sharing && p.key === active}/>`
-    : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${48}/></div>`)}</div>`;
+    : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${40}/></div>`)}</div>`;
+}
+
+/** True while this person's video is arriving (new frames in the last second or so); my own preview always draws. */
+function useDrawing(key, mine) {
+  const [live, setLive] = useState(mine);
+  useEffect(() => {
+    if (mine) { setLive(true); return undefined; }
+    let last = -1;
+    const check = () => {
+      const stats = getEngine()?.stats?.();
+      const frames = stats ? stats.videoFrames?.[key] ?? 0 : null;
+      setLive(frames === null || last >= 0 && frames > last);
+      last = frames ?? 0;
+    };
+    check();
+    const t = setInterval(check, 1200);
+    return () => clearInterval(t);
+  }, [key, mine]);
+  return live;
 }
 
 function VideoTile({ r, p, main }) {
@@ -323,8 +342,11 @@ function VideoTile({ r, p, main }) {
   useEffect(() => { const e = getEngine(); e?.attachVideo(p.key, c.current); return () => e?.attachVideo(p.key, null); }, [p.key]);
   const mine = p.key === me?.key;
   const muted = mine ? !s.mic : !!p.muted;
-  return html`<div class=${'vt' + (main ? ' main' : '')} role="listitem" ref=${ring} data-rk=${p.key}>
-    <canvas ref=${c} aria-label=${'Video of ' + nameOf(p)} role="img"></canvas>
+  // Until the video arrives (or while it is stuck) the tile shows the person, not a black box.
+  const live = useDrawing(p.key, mine);
+  return html`<div class=${'vt' + (main ? ' main' : '') + (live ? '' : ' waiting')} role="listitem" ref=${ring} data-rk=${p.key}>
+    <canvas ref=${c} aria-label=${'Video of ' + nameOf(p)} role="img" hidden=${!live}></canvas>
+    ${!live && html`<div class="vt-wait"><${Avatar} p=${p} size=${56}/></div>`}
     <div class="vt-cap"><${PersonMenu} r=${r} p=${p} cls="vt-name" label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}`}><span class="clamp">${mine ? 'You' : nameOf(p)}</span><//>
       <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>${muted && html`<${Icon} n="micoff"/>`}</div>
   </div>`;

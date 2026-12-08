@@ -16,6 +16,9 @@ const PRESENCE_MS = 8500;
 const STALE_MS = 35_000;
 const FAILURE_MS = 5000;
 const CORRUPT_LINK_MS = 60_000;
+const EXTENDED_LINK_TIMEOUT = 4000;
+// Frames in a row without a usable proof before a link counts as corrupt (a few seconds of media).
+const UNPROVEN_FRAMES = 400;
 const MAX_CAMERAS = 8;
 const BATCH_MS = 90;
 const ASSIGN_BATCH = 5;
@@ -409,6 +412,8 @@ class MediaRoom extends EventEmitter {
       verify: actual => key ? actual?.length === 36 && actual.readUInt32LE() === epoch &&
         checkProof(actual.subarray(4), channelProof(this.room.id, epoch, key, remoteSwarm, this.media.swarmKey)) : actual?.length === 0,
       open: connected => {
+        // A new link is a new chance: the parent that failed before (a timeout) may be the only one there is.
+        if (this.failedParent === peer) this.failedParent = null;
         connected.relayed = this.media.transport.isRelayed?.(stream) ?? false;
         if (speakerRoles.has(this.room.role(me)) && ownEdge?.parent === peer) connected.queue.setLayer(this.uploadLayers(connected));
         this.selectParent();
@@ -546,8 +551,20 @@ class MediaRoom extends EventEmitter {
     if (!source || !maySend(this.room, source, frame.layer) || directs && source !== peer) return;
     const track = trackOf(frame);
     if (frame.seq <= (this.seen.get(track) ?? -1)) return;
-    const batch = link.proofs.get(frame.stream)?.findLast(candidate => batchContains(candidate, wire, frame));
-    if (!this.private && !batch) return this.badLink(peer, link);
+    const proofs = link.proofs.get(frame.stream);
+    const batch = proofs?.findLast(candidate => batchContains(candidate, wire, frame));
+    if (!this.private && !batch) {
+      // A frame can come before its proof is usable: the proof arrived before this node knew the sender's instance
+      // (its presence travels separately and can be a moment late on a real network), or newer proofs replaced it.
+      // Such a frame is not passed on, and the link stays. A frame that a kept proof should cover but does not
+      // match is forged: that parent is dropped at once. (Punishing every unproven frame locked new viewers of a
+      // shared screen out for a minute.)
+      const covered = proofs?.some(candidate => frame.seq >= candidate.seq && frame.seq < candidate.seq + candidate.count);
+      const newer = proofs?.length && frame.seq >= Math.max(...proofs.map(candidate => candidate.seq + candidate.count));
+      if (covered || newer || ++link.unproven > UNPROVEN_FRAMES) return this.badLink(peer, link);
+      return;
+    }
+    link.unproven = 0;
     const plain = this.private ? openFrame(wire, frame, epoch => this.room.mediaKey(epoch)) : wire;
     if (!plain) {
       // A frame from an unavailable epoch may precede the sealed epoch update.
@@ -753,7 +770,10 @@ class MediaRoom extends EventEmitter {
         count: proofs.length, hash: createHash('sha256').update(Buffer.concat(proofs)).digest('hex') });
     }
     const upstream = this.links.get(this.parent);
-    if (upstream?.ready && now - upstream.lastHeard > LINK_TIMEOUT) {
+    // A link that carries 1080p or a shared screen can bring a key frame (up to 512 KiB) that takes a home connection
+    // more than a second; the parent's pings wait behind it. Give such a link longer before it counts as gone.
+    const big = upstream?.extended && (this.subscription & (FULL | SHARE_VIDEO_LAYERS));
+    if (upstream?.ready && now - upstream.lastHeard > (big ? EXTENDED_LINK_TIMEOUT : LINK_TIMEOUT)) {
       this.loseParent(this.parent);
       upstream.close();
     }
@@ -775,7 +795,8 @@ class MediaRoom extends EventEmitter {
     } else this.parentlessSince = undefined;
     for (const link of this.links.values()) {
       link.tick(now);
-      if (link.active && link.queue.lagged && link.queue.items.length === 0 && link.mux.drained &&
+      // Lagging or below the top size: after each calm stretch one size up (it never climbed back after a step down).
+      if (link.active && link.queue.limited && link.queue.items.length === 0 && link.mux.drained &&
           now - (link.recoveryAt ??= now) > 2500) {
         link.queue.recovered();
         link.recoveryAt = null;

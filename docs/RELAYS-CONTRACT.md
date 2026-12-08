@@ -156,3 +156,8 @@ best size it has at or below that, steps one size down when a link lags and back
 know the newer layers send SUBSCRIBE [2, 1] when a link opens; older nodes ignore it and are only ever sent layers 0-2
 (a 1080p wish becomes 720p for them). The tree puts forwarders that know the newer layers above those that do not.
 Recordings keep voice, shared sound and the 720p camera and screen layers.
+Since 0.1.30: a new link starts at 720p and climbs one size per calm stretch; a link carrying 1080p or a shared screen
+counts as gone after 4 s of silence (other links 1.5 s), because a large key frame can hold the parent's pings back
+on a home connection; a fresh link to the parent that timed out is taken again; a frame whose proof is not usable
+yet (proof before the sender's presence, or replaced) is skipped, while a frame a kept proof should cover but does not
+match still drops that parent at once.
