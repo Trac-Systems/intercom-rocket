@@ -590,3 +590,18 @@ test('tooltips inside the room sheet show above it (inside the open dialog)', as
   assert.deepEqual(pg.errors, []);
   await close();
 });
+
+test('Copy link inside the Relay room puts the link on the clipboard (AgentHub frame: no Clipboard API)', async () => {
+  const { pg, ids, close } = await fresh();
+  await pg.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  // Like the AgentHub frame without clipboard-write: the Clipboard API refuses, the page falls back to a selection copy.
+  await pg.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); });
+  await join(pg, ids.voice);
+  await pg.locator('.room-bar [aria-label="Share"]').click();
+  await pg.getByRole('menuitem', { name: 'Copy link' }).click();
+  await pg.waitForTimeout(300);
+  const copied = await pg.evaluate(() => navigator.clipboard.readText());
+  assert.match(copied, /^https:\/\/.+#\/post\//, 'the modal room must not leave the clipboard empty: ' + JSON.stringify(copied));
+  assert.ok(await pg.getByText('Link copied').isVisible());
+  await close();
+});

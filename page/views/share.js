@@ -34,11 +34,17 @@ export async function copyText(text) {
   ta.value = text;
   ta.setAttribute('readonly', '');
   ta.className = 'sr';
-  document.body.append(ta);
+  // An open modal <dialog> (the Relay room, a sheet) makes the rest of the page inert: text outside it cannot be
+  // selected, and the copy would succeed with nothing in it. The textarea goes into the top open dialog.
+  const back = document.activeElement;
+  const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+  host.append(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
   let ok = false;
-  try { ok = document.execCommand('copy'); } catch { /* */ }
+  try { ok = document.execCommand('copy') && ta.selectionEnd - ta.selectionStart === text.length; } catch { /* */ }
   ta.remove();
+  back?.focus?.({ preventScroll: true });
   return ok;
 }
 
