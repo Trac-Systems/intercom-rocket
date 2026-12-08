@@ -1,12 +1,12 @@
 import c from 'compact-encoding';
 import { RelaySendQueue } from './relay-media-queue.js';
-import { AUDIO, HIGH, MAX_FRAME_BYTES, PROTOCOL } from './relay-media-wire.js';
+import { ALL_LAYERS, HIGH, LEGACY_FRAME_BYTES, MAX_FRAME_BYTES, PROTOCOL, isAudio, legacyLayers } from './relay-media-wire.js';
 
 // Bytes sent but not yet acknowledged by the receiving node. Kept small so a burst of video cannot sit in front of
 // voice for long; a single frame larger than the window still goes out when nothing else is in flight. Voice has a
 // reserve on top, so it keeps flowing while video waits.
 const VIDEO_WINDOW = 96 * 1024;
-const AUDIO_WINDOW = MAX_FRAME_BYTES + 64 * 1024;
+const AUDIO_WINDOW = LEGACY_FRAME_BYTES + 64 * 1024;
 const ACK_INTERVAL = 8;
 // Pings go out every 200 ms even on a busy link; a parent is given up after 1.5 s of silence.
 export const LINK_TIMEOUT = 1500;
@@ -17,6 +17,9 @@ const PROOF = 1;
 const SUBSCRIBE = 2;
 const ACK = 3;
 const PING = 4;
+// Sent once on a SUBSCRIBE channel when the link opens: "this node knows the newer layers". Older nodes drop it
+// (their subscribe check requires a first byte of 0 or 1), so they are never sent layers they cannot read.
+const LAYERS_MARK = Buffer.from([2, 1]);
 const MAX_MESSAGE = [MAX_FRAME_BYTES, 1024, 2, 4, 0];
 const bounded = limit => ({
   preencode: c.raw.preencode,
@@ -41,8 +44,9 @@ export class RelayLink {
   lastHeard = Date.now();
   createdAt = Date.now();
 
-  constructor({ mux, id, handshake, verify, message, open, close, keyframe }) {
+  constructor({ mux, id, handshake, verify, message, open, close, keyframe, layers = true }) {
     this.mux = mux;
+    this.layers = layers;
     this.queue = new RelaySendQueue(keyframe, HIGH);
     this.channel = mux.createChannel({
       protocol: PROTOCOL, id, handshake: bounded(36),
@@ -54,6 +58,7 @@ export class RelayLink {
         if (!verify(remote)) return this.channel.close();
         this.ready = true;
         this.lastHeard = Date.now();
+        if (this.layers) this.#send(SUBSCRIBE, LAYERS_MARK, true);
         open(this);
       },
       onclose: () => { this.ready = false; close(this); },
@@ -66,10 +71,18 @@ export class RelayLink {
     if (!this.ready || wire === null) return;
     this.lastHeard = Date.now();
     if (type <= PROOF) {
+      // Like Rocket 0.1.24 (compatibility tests): frames of the newer layers are not understood.
+      if (!this.layers && type === FRAME && (wire[2] > 2 || wire.length > LEGACY_FRAME_BYTES)) return;
       this.received = (this.received + wire.length) >>> 0;
       if (++this.pendingAck >= ACK_INTERVAL) this.#ack();
       message(type === PROOF ? 'proof' : 'frame', wire);
-    } else if (type === SUBSCRIBE && wire.length === 2 && wire[0] <= 1 && wire[1] <= 3) {
+    } else if (type === SUBSCRIBE && wire.length === 2 && wire[0] === 2) {
+      if (this.layers && !this.extended) {
+        this.extended = true;
+        message('layers', wire);
+      }
+    } else if (type === SUBSCRIBE && wire.length === 2 && wire[0] <= 1 && (wire[1] & ~ALL_LAYERS) === 0 &&
+        (this.extended || wire[1] <= 3)) {
       message('subscribe', wire);
     } else if (type === ACK && wire.length === 4) {
       const ack = wire.readUInt32LE();
@@ -90,13 +103,14 @@ export class RelayLink {
   /** Voice first: the oldest queued audio frame goes before queued video. */
   #next() {
     const { items } = this.queue;
-    if (items[0]?.frame.layer === AUDIO) return 0;
-    const audio = items.findIndex(entry => entry.frame.layer === AUDIO);
+    if (isAudio(items[0]?.frame.layer)) return 0;
+    const audio = items.findIndex(entry => isAudio(entry.frame.layer));
     return audio === -1 ? 0 : audio;
   }
 
+  /** The layers wanted from the other side; only the first ones until it said it knows the newer layers. */
   subscribe(active, layer) {
-    this.subscription = Buffer.from([Number(active), layer]);
+    this.subscription = Buffer.from([Number(active), this.extended ? layer : legacyLayers(layer)]);
     this.pump();
   }
 
@@ -113,7 +127,7 @@ export class RelayLink {
       const proof = this.sentProofs.get(entry.frame.stream) !== entry.proof ? entry.proof : null;
       const inFlight = (this.sent - this.acked) >>> 0;
       const bytes = entry.wire.length + (proof?.length ?? 0);
-      const window = entry.frame.layer === AUDIO ? AUDIO_WINDOW : VIDEO_WINDOW;
+      const window = isAudio(entry.frame.layer) ? AUDIO_WINDOW : VIDEO_WINDOW;
       if (inFlight && inFlight + bytes > window) return;
       if (proof) {
         this.sent = (this.sent + proof.length) >>> 0;

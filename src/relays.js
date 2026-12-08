@@ -231,8 +231,11 @@ export class Relays {
     const role = room?.role(this.me) ?? (meta.root === this.me ? 'host' : 'none');
     const recording = record && this.recordings.view(data);
     // People on stage carry their mute mark and whether their camera is sending (signed presence from their node).
+    const mediaOf = member => (member === this.me ? room?.media : room?.presence.get(member)?.media);
     const onStage = member => ({ ...this.#person(member), muted: data.muted.includes(member),
-      camera: !!(member === this.me ? room?.media?.camera : room?.presence.get(member)?.media?.camera) });
+      camera: !!mediaOf(member)?.camera,
+      // The host's shared screen or sound (signed presence, like the camera).
+      ...(member === meta.root && ['screen', 'sound'].includes(mediaOf(member)?.share) && { share: mediaOf(member).share }) });
     const moderator = role === 'host' || role === 'cohost';
     return {
       id, title, kind, audience, state, host: onStage(meta.root), cohosts: data.cohosts.map(onStage),

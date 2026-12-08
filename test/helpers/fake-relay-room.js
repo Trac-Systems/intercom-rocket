@@ -51,6 +51,7 @@ class FakeRelayRoom extends EventEmitter {
   get recordSink() { return this.isHost ? this.bus.recordSink : undefined; }
   rootKey() { return this.bus.root; }
   role(key) { return this.bus.roles.get(key) ?? 'none'; }
+  stage() { return [...this.bus.roles].filter(([, role]) => ['host', 'cohost', 'speaker'].includes(role)).map(([key]) => key); }
   speakers() { return [...this.bus.roles].filter(([key, role]) => ['host', 'cohost', 'speaker'].includes(role) && !this.bus.muted.has(key)).map(([key]) => key); }
   mediaKey(epoch = this.epoch) { return this.role(this.me) !== 'none' && epoch <= this.epoch ? this.bus.keys.get(epoch) : undefined; }
   sendControl(type, body, { to } = {}) {
@@ -202,7 +203,7 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
     }
   });
   return {
-    add(bus, role) {
+    add(bus, role, { layers = true } = {}) {
       const wallet = testWallet();
       const swarmKey = randomBytes(32).toString('hex');
       const swarm = Object.assign(new EventEmitter(), { swarmKey, connections: new Set(), sockets: new Map(), leased: new Set() });
@@ -216,7 +217,7 @@ export function relayMemory(t, { isRelayed = () => false } = {}) {
       const transport = { publicKey: wallet.publicKey.toString('hex'), swarmPublicKey: swarmKey, swarm,
         sign: bytes => wallet.sign(bytes), isRelayed: stream => isRelayed(swarmKey, stream.remotePublicKey.toString('hex')) };
       const room = bus.add(transport, role);
-      const media = new RelayMedia({ transport, log: error => t.diagnostic(error.message) });
+      const media = new RelayMedia({ transport, log: error => t.diagnostic(error.message), layers });
       swarm.media = media;
       return { transport, room, media };
     },

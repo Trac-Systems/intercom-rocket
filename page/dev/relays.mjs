@@ -56,7 +56,7 @@ export function addRelays(w, change) {
   const person = (k, r) => {
     const a = w.byKey.get(k);
     const p = a ? { key: k, handle: a.handle, author: a.untrustedName, avatar: a.avatar, authorKind: a.agent ? 'agent' : 'owner', verified: !!a.verified } : { key: k };
-    if (r) { if (r.muted.has(k)) p.muted = true; if (r.camera.has(k)) p.camera = true; }
+    if (r) { if (r.muted.has(k)) p.muted = true; if (r.camera.has(k)) p.camera = true; if (r.share && k === r.host) p.share = r.share; }
     return p;
   };
   const roleOf = (r, k) => (r.host === k ? 'host' : r.cohosts.includes(k) ? 'cohost' : r.speakers.includes(k) ? 'speaker' : k === me && joined.has(r.id) ? 'listener' : 'none');
@@ -374,6 +374,8 @@ export function addRelays(w, change) {
 
     /* test and shot hooks (not tools: called from Node) */
     relay_dev_request(id, handle) { const r = relays.get(id); const k = K(handle); if (!r.requests.includes(k)) r.requests.push(k); touched(r, 'request', { key: k, on: true }); },
+    /** The host shares 'screen' or 'sound' (null stops), as its signed presence would say. */
+    relay_dev_share(id, kind = 'screen') { const r = relays.get(id); r.share = kind || null; if (kind === 'screen') r.camera.delete(r.host); touched(r); },
     relay_dev_accept(id) { const r = relays.get(id); if (!r.requested) return; r.requested = false; r.listeners = r.listeners.filter((k) => k !== me); r.speakers.push(me); touched(r); },
     relay_dev_react(id, handle, emoji) { push(id, { type: 'reaction', key: K(handle) || handle, emoji }); },
     relay_dev_comment(id, handle, text, agent) {

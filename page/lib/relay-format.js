@@ -202,13 +202,25 @@ export function loudest(levels, keys, floor = 0.12) {
 
 /** Plain-language messages for media errors (engine codes, contract §4). */
 export function mediaError(code, what = 'microphone') {
-  const W = what === 'camera' ? 'camera' : 'microphone';
+  if (what === 'screen') return shareError(code);
+  const W = what === 'camera' ? 'camera' : what === 'sound' ? 'sound input' : 'microphone';
   switch (code) {
     case 'denied': return { title: `Your browser blocked the ${W}`, fix: `Allow the ${W} for this page in your browser’s site settings (the icon left of the address), then try again.` };
     case 'nodevice': return { title: `No ${W} found`, fix: `Connect a ${W}, or choose another one in Settings → Relays, then try again.` };
     case 'frame_blocked': return { title: `Allow ${W} for AgentHub`, fix: `AgentHub’s page does not let Rocket use the ${W} yet. Update AgentHub, or open Rocket in its own browser tab with “rocket open”.` };
     case 'insecure': return { title: `The ${W} needs a secure page`, fix: 'Open Rocket at http://127.0.0.1 (as “rocket open” does), not through another address.' };
     default: return { title: `Could not start the ${W}`, fix: 'Try again. If it keeps failing, reload the page.' };
+  }
+}
+
+function shareError(code) {
+  switch (code) {
+    case 'denied': return { title: 'Your browser blocked screen sharing', fix: 'Allow screen sharing for this page in your browser’s site settings. On a Mac, also allow your browser in System Settings → Privacy & Security → Screen & System Audio Recording.' };
+    case 'frame_blocked': return { title: 'Allow screen sharing for AgentHub', fix: 'AgentHub’s page does not let Rocket share your screen yet. Update AgentHub, or open Rocket in its own browser tab with “rocket open”.' };
+    case 'nosound': return { title: 'Nothing to hear there', fix: 'Pick a tab and turn on “Also share tab audio”. On Windows you can also share the whole screen with its sound.' };
+    case 'insecure': return { title: 'Screen sharing needs a secure page', fix: 'Open Rocket at http://127.0.0.1 (as “rocket open” does), not through another address.' };
+    case 'unsupported': return { title: 'This browser can’t share a screen here', fix: 'Use a current Chrome, Edge or Brave on a computer.' };
+    default: return { title: 'Could not start sharing', fix: 'Try again. If it keeps failing, reload the page.' };
   }
 }
 

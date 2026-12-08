@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RelayMedia, readStreamMap, relayPattern } from './relay-media.js';
-import { AUDIO, KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, openFrame } from './relay-media-wire.js';
+import { KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, isAudio, isLegacy, openFrame, trackOf } from './relay-media-wire.js';
 
 const PATH = '/api/v1/relay/ws';
-const PAGE_BUFFER = 256 * 1024;
+// The page is on this machine. Room for a 1080p key frame of the shared screen next to the cameras.
+const PAGE_BUFFER = 2 * 1024 * 1024;
 const TOKEN = /^[a-zA-Z0-9_-]{22,128}$/u;
 const reject = (socket, code, message) => socket.end('HTTP/1.1 ' + code + ' ' + message +
   '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
@@ -18,12 +19,15 @@ function sendEvent(ws, event) {
 
 function liveSocket(ws, plane) {
   const waiting = new Set();
+  // Shared screens, shared sound and 1080p only for a page that said it plays them.
+  let newer = false;
   const frame = wire => {
     if (ws.readyState !== WebSocket.OPEN) return;
     const frame = decodeFrame(wire);
-    const track = frame.stream * 4 + frame.layer;
+    if (!newer && !isLegacy(frame.layer)) return;
+    const track = trackOf(frame);
     if (ws.bufferedAmount + wire.length > PAGE_BUFFER) {
-      if (frame.layer !== AUDIO) {
+      if (!isAudio(frame.layer)) {
         waiting.add(track);
         plane.requestKey();
       }
@@ -64,6 +68,7 @@ function liveSocket(ws, plane) {
     if (body?.type !== 'hello' || body.relay !== plane.room.id || typeof body.caps?.audio !== 'boolean' ||
         typeof body.caps?.video !== 'boolean' || !Array.isArray(body.caps?.codecs)) return ws.close(1008, 'Invalid media hello');
     greeted = true;
+    newer = body.caps.share === true;
     plane.hello(body.caps, ws);
   });
   event(plane.streamEvent());
@@ -111,16 +116,16 @@ async function replaySocket(ws, room, relay, fromMs, log) {
       }
       const elapsed = Math.max(0, (frame.tsMs - first) | 0);
       if (elapsed < fromMs) {
-        if (frame.layer !== AUDIO) waiting.add(frame.stream * 4 + frame.layer);
+        if (!isAudio(frame.layer)) waiting.add(trackOf(frame));
         continue;
       }
       playAt ??= Date.now() - elapsed;
       const wait = elapsed - (Date.now() - playAt);
       if (wait > 0) await delay(wait, undefined, { signal });
       if (ws.readyState !== WebSocket.OPEN) break;
-      const track = frame.stream * 4 + frame.layer;
+      const track = trackOf(frame);
       if (ws.bufferedAmount + wire.length > PAGE_BUFFER) {
-        if (frame.layer !== AUDIO) waiting.add(track);
+        if (!isAudio(frame.layer)) waiting.add(track);
         continue;
       }
       if (waiting.has(track) && !(frame.flags & KEY)) continue;

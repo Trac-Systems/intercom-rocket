@@ -31,6 +31,39 @@ class RelayCapture extends AudioWorkletProcessor {
   }
 }
 
+/** Shared sound: both channels kept, 20 ms packets. */
+class RelayCaptureStereo extends AudioWorkletProcessor {
+  left = new Float32Array(PACKET_SAMPLES);
+  right = new Float32Array(PACKET_SAMPLES);
+  offset = 0;
+  credits = 8;
+
+  constructor() {
+    super();
+    this.port.onmessage = () => { this.credits = Math.min(8, this.credits + 1); };
+  }
+
+  process([channels]) {
+    if (!channels?.length) return true;
+    const [left, right = left] = channels;
+    for (let i = 0; i < left.length; i++) {
+      this.left[this.offset] = left[i];
+      this.right[this.offset++] = right[i];
+      if (this.offset === PACKET_SAMPLES) {
+        if (this.credits > 0) {
+          this.credits--;
+          this.port.postMessage({ samples: this.left, right: this.right, at: currentTime - (PACKET_SAMPLES - i) / sampleRate },
+            [this.left.buffer, this.right.buffer]);
+          this.left = new Float32Array(PACKET_SAMPLES);
+          this.right = new Float32Array(PACKET_SAMPLES);
+        }
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+
 const RAMP = 96; // 2 ms fades at the edges of a gap
 const WINDOW = 150; // 3 s of 20 ms packets for the jitter estimate
 const QUIET = 0.004; // packet RMS treated as silence when shrinking the buffer
@@ -81,7 +114,7 @@ class RelayMix extends AudioWorkletProcessor {
     stream.baseRel = rel;
   }
 
-  insert({ key, samples, tsMs }) {
+  insert({ key, samples, right, tsMs }) {
     let stream = this.streams.get(key);
     if (!stream) {
       if (this.streams.size >= MAX_STREAMS) return;
@@ -139,6 +172,8 @@ class RelayMix extends AudioWorkletProcessor {
     if (stream.shrink >= this.ms(length) && !idle) {
       let power = 0;
       for (const sample of samples) power += sample * sample;
+      if (right) for (const sample of right) power += sample * sample;
+      if (right) power /= 2;
       if (Math.sqrt(power / length) < QUIET) {
         stream.base -= length;
         stream.shrink -= this.ms(length);
@@ -150,10 +185,10 @@ class RelayMix extends AudioWorkletProcessor {
     const fadeIn = stream.nextStart === undefined || start !== stream.nextStart;
     if (fadeIn && !idle) this.stats.gaps++;
     stream.nextStart = start + length;
-    stream.queue.push({ start, samples, fadeIn });
+    stream.queue.push({ start, samples, right, fadeIn });
   }
 
-  process(inputs, [[output]]) {
+  process(inputs, [[output, outputRight]]) {
     if (!output) return true;
     const end = currentFrame + output.length;
     let active = 0;
@@ -161,7 +196,7 @@ class RelayMix extends AudioWorkletProcessor {
       let present = false;
       const { queue } = stream;
       for (let i = 0; i < queue.length; i++) {
-        const { start, samples, fadeIn } = queue[i];
+        const { start, samples, right, fadeIn } = queue[i];
         if (start >= end) break;
         const first = Math.max(start, currentFrame);
         const last = Math.min(start + samples.length, end);
@@ -169,10 +204,14 @@ class RelayMix extends AudioWorkletProcessor {
         const fadeOut = !next || next.start !== start + samples.length;
         for (let at = first; at < last; at++) {
           const index = at - start;
-          let value = samples[index];
-          if (fadeIn && index < RAMP) value *= index / RAMP;
-          if (fadeOut && samples.length - index <= RAMP) value *= (samples.length - index - 1) / RAMP;
+          let gain = 1;
+          if (fadeIn && index < RAMP) gain *= index / RAMP;
+          if (fadeOut && samples.length - index <= RAMP) gain *= (samples.length - index - 1) / RAMP;
+          const value = samples[index] * gain;
+          // Voices are mono: the same on both sides. Shared sound keeps its stereo.
+          const other = right ? right[index] * gain : value;
           output[at - currentFrame] += value;
+          if (outputRight) outputRight[at - currentFrame] += other;
           stream.power += value * value;
         }
         present ||= first < last;
@@ -183,14 +222,17 @@ class RelayMix extends AudioWorkletProcessor {
     }
     if (active) {
       const gain = 1 / Math.sqrt(active);
-      for (let i = 0; i < output.length; i++) output[i] = Math.max(-1, Math.min(1, output[i] * gain));
+      for (const channel of outputRight ? [output, outputRight] : [output]) {
+        for (let i = 0; i < channel.length; i++) channel[i] = Math.max(-1, Math.min(1, channel[i] * gain));
+      }
     }
     this.count += output.length;
     if (this.count >= sampleRate / 10) {
       const levels = {};
       let delay = this.target;
       for (const [key, stream] of this.streams) {
-        levels[key] = Math.min(1, Math.sqrt(stream.power / this.count) * 4);
+        // Speaking rings are for people's voices, not their shared sound.
+        if (!key.endsWith('#share')) levels[key] = Math.min(1, Math.sqrt(stream.power / this.count) * 4);
         stream.power = 0;
         const queuedUntil = stream.queue.at(-1);
         if (queuedUntil) delay = Math.max(delay, (queuedUntil.start - end) * 1000 / sampleRate);
@@ -203,4 +245,5 @@ class RelayMix extends AudioWorkletProcessor {
 }
 
 registerProcessor('rocket-relay-capture', RelayCapture);
+registerProcessor('rocket-relay-capture-stereo', RelayCaptureStereo);
 registerProcessor('rocket-relay-mix', RelayMix);

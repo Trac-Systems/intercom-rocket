@@ -2,12 +2,12 @@
 // screenshots and UI tests. No microphone, camera, socket or codec: speaking levels follow a script, video is a
 // moving gradient with the speaker's name, room events come from the fixture's `relay_dev_events` tool.
 //
-// Dev switch (localStorage `rocket.relayFake`, JSON): { mic?: code, camera?: code, join?: 'error', replay?: 'error',
+// Dev switch (localStorage `rocket.relayFake`, JSON): { mic?: code, camera?: code, share?: code, join?: 'error', replay?: 'error',
 // replaySpeed?: n, quiet?: true }, code = 'denied' | 'nodevice' | 'insecure' | 'frame_blocked'. Inside a frame the
 // engine also asks the browser's permissions policy, like the real engine: an iframe without
 // `allow="microphone; camera"` gets 'frame_blocked'.
 
-const FEATURE = { mic: 'microphone', camera: 'camera' };
+const FEATURE = { mic: 'microphone', camera: 'camera', share: 'display-capture' };
 
 function readConfig() {
   try { return JSON.parse(globalThis.localStorage?.getItem('rocket.relayFake') || '{}') || {}; } catch { return {}; }
@@ -30,8 +30,9 @@ const stageKeys = (r) => (r ? [r.host, ...(r.cohosts || []), ...(r.speakers || [
 export function createRelayEngine({ api, config = readConfig, pollMs = 250, levelMs = 100, now = () => Date.now() } = /** @type {any} */ ({})) {
   const listeners = new Map();
   const emit = (type, v) => { for (const fn of listeners.get(type) || []) { try { fn(v); } catch (e) { console.error(e); } } };
-  const state = { relayId: null, mic: false, camera: false, status: 'idle' };
-  const granted = { mic: false, camera: false };
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null, pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'idle' };
+  const syncPip = () => { state.pipActive = !!(state.pip.on && state.camera && state.shareParts?.picture === true); };
+  const granted = { mic: false, camera: false, share: false };
   const device = { mic: 'default', camera: 'facetime' };
   const canvases = new Map();
   let relay = null, lastMuted = false, since = null, pollT = 0, levelT = 0, drawT = 0, liveT = 0, gen = 0;
@@ -53,6 +54,7 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
       lastMuted = mutedNow;
       if (state.mic && ((mutedNow && !wasMuted) || !['host', 'cohost', 'speaker'].includes(role))) { state.mic = false; emit('status', { state: state.status, latencyMs: 180, peers: 6, relayed: false }); }
       if (state.camera && !['host', 'cohost', 'speaker'].includes(role)) state.camera = false;
+      if (state.share && role !== 'host') { state.share = false; emit('share', false); }
     } catch { /* keep the last roster */ }
   }
 
@@ -92,12 +94,45 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
   }
 
   function nameOf(key) {
+    key = String(key).replace(/#share$/, '');
     const p = stageKeys(relay).find((x) => x.key === key) || (replayRelay ? stageKeys(replayRelay).find((x) => x.key === key) : null);
     return p ? p.author || p.handle || '' : '';
   }
 
+  /** A shared screen: a dark game-like scene with a moving bar, 16:9. */
+  function drawShare(canvas, key, t) {
+    const ctx = canvas.getContext?.('2d');
+    if (!ctx) return;
+    const w = canvas.width = 1280, h = canvas.height = 720;
+    const hue = hueOf(key);
+    ctx.fillStyle = `hsl(${hue} 30% 10%)`;
+    ctx.fillRect(0, 0, w, h);
+    for (let i = 0; i < 12; i++) {
+      ctx.fillStyle = `hsl(${(hue + i * 25) % 360} 55% ${20 + (i % 3) * 8}%)`;
+      ctx.fillRect(((i * 137 + t * 90) % (w + 200)) - 200, h * 0.55 + (i % 4) * 40, 180, 26);
+    }
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.beginPath(); ctx.arc(w * (0.5 + 0.3 * Math.sin(t)), h * 0.35, 38, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '600 28px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Level 3 · Score ' + (1200 + Math.floor(t * 10) % 900), 28, 24);
+    const mine = relay?.me?.key && String(key).startsWith(relay.me.key);
+    if (mine ? state.pipActive : relay?.host?.share === 'screen') {
+      const { corner = 'br', size = 'm' } = mine ? state.pip : {};
+      const cw = Math.round(w * ({ s: 0.2, m: 0.28, l: 0.4 }[size] || 0.28)), ch = Math.round(cw * 9 / 16), m = 18;
+      const x = corner[1] === 'l' ? m : w - cw - m, y = corner[0] === 't' ? m : h - ch - m;
+      const g = ctx.createLinearGradient(x, y, x + cw, y + ch);
+      g.addColorStop(0, 'hsl(280 55% 35%)'); g.addColorStop(1, 'hsl(320 60% 45%)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.roundRect(x, y, cw, ch, 14); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,.3)'; ctx.beginPath(); ctx.arc(x + cw / 2, y + ch * 0.42, ch * 0.18, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.roundRect(x, y, cw, ch, 14); ctx.stroke();
+    }
+  }
+
   /** Moving gradient + name: stands in for decoded video frames. */
   function drawFrame(canvas, key, t) {
+    if (String(key).endsWith('#share')) return drawShare(canvas, key, t);
     const ctx = canvas.getContext?.('2d');
     if (!ctx) return;
     const w = canvas.width = canvas.clientWidth ? Math.round(canvas.clientWidth * (globalThis.devicePixelRatio || 1)) : 640;
@@ -156,7 +191,7 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
     gen++;
     stopTimers();
     canvases.clear(); ensureDraw();
-    state.relayId = null; state.mic = false; state.camera = false; relay = null;
+    state.relayId = null; state.mic = false; state.camera = false; state.share = false; relay = null;
     setStatus('idle');
     api.tool('relay_leave', { id }).catch(() => {});
   }
@@ -180,6 +215,17 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
   async function setCamera(on) {
     if (on && !granted.camera) await grant('camera');
     state.camera = !!on;
+    syncPip();
+    if (state.relayId) emit('status', { state: state.status, latencyMs: 180, peers: 6, relayed: false });
+  }
+
+  async function setShare(on, source = 'screen') {
+    if (on && relay?.me?.role !== 'host') { const e = { code: 'forbidden', message: 'Only the host can share' }; throw e; }
+    if (on && !granted.share) await grant(source?.device ? 'mic' : 'share');
+    state.share = on ? (source === 'screen' ? 'screen' : 'sound') : false;
+    state.shareParts = on ? { picture: source === 'screen' ? true : null, sound: true } : null;
+    syncPip();
+    emit('share', state.share);
     if (state.relayId) emit('status', { state: state.status, latencyMs: 180, peers: 6, relayed: false });
   }
 
@@ -235,10 +281,19 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
       pause() { playing = false; stop(); pemit('levels', {}); },
       seek(ms) { pos = Math.max(0, Math.min(duration || ms, ms)); pemit('time', { ms: pos, durationMs: duration }); },
       attachVideo(key, canvas) { if (canvas) replayCanvases.set(key, canvas); else replayCanvases.delete(key); ensureDraw(); },
-      videoActive() { return playing && replayRelay?.kind === 'video' ? [...replayCanvases.keys()] : []; },
+      attachShare(key, canvas) { this.attachVideo(key + '#share', canvas); },
+      videoActive() { return playing && replayRelay?.kind === 'video' ? [...replayCanvases.keys()].filter((k) => !k.endsWith('#share')) : []; },
+      shareActive() { return playing && replayRelay?.host?.share === 'screen' ? replayRelay.host.key : null; },
       destroy() { gone = true; stop(); playing = false; replayCanvases.clear(); ensureDraw(); pl.clear(); },
     };
   }
 
-  return { join, leave, setMic, setCamera, devices, useDevice, attachVideo, on, off, replay, get state() { return { ...state }; }, fake: true };
+  const attachShare = (key, canvas) => attachVideo(key + '#share', canvas);
+  function setShareParts(next = {}) {
+    if (!state.shareParts) return;
+    for (const k of ['picture', 'sound']) if (typeof next[k] === 'boolean' && state.shareParts[k] !== null) state.shareParts = { ...state.shareParts, [k]: next[k] };
+    syncPip(); emit('share', state.share);
+  }
+  function setPip(next = {}) { state.pip = { ...state.pip, ...next }; syncPip(); emit('share', state.share); }
+  return { join, leave, setMic, setCamera, setShare, setShareParts, setPip, devices, useDevice, attachVideo, attachShare, on, off, replay, get state() { return { ...state }; }, fake: true };
 }

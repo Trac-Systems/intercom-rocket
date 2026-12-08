@@ -4,7 +4,8 @@ import { useState, useEffect, useRef, useApp, toast } from '../lib/ui.js';
 import { onStage } from '../lib/relay-format.js';
 
 const S = {
-  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, error: null, mediaErr: null,
+  id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, pip: null, pipActive: false,
+  error: null, mediaErr: null,
   ended: false, comments: null, bursts: [], panel: null, start: null, confirmRec: false,
 };
 const subs = new Set();
@@ -74,6 +75,9 @@ export function loadEngine(a) {
       engine.on('levels', (lv) => { levels = lv || {}; for (const f of levelSubs) f(levels); });
       engine.on('status', (st) => { if (!S.id) return; patch({ status: st.state === 'ended' ? 'ended' : st.state, mic: !!engine.state.mic, camera: !!engine.state.camera, ...(st.state === 'ended' && { ended: true }) }); });
       engine.on('error', (e) => { if (S.id) patch({ error: e }); });
+      // Sharing can stop outside the page (the browser's "Stop sharing" bar); picture, sound and camera corner change here.
+      engine.on('share', () => { if (S.id) patch(shareState()); });
+      try { const pip = JSON.parse(localStorage.getItem('rocket.relayPip') || 'null'); if (pip) engine.setPip?.(pip); } catch { /* defaults */ }
       engine.on('event', onEvent);
       return engine;
     }, (e) => { engineP = null; throw e; });
@@ -112,7 +116,7 @@ function onEvent(ev) {
     else live = mergeComments(live, [ev.comment]).slice(-100);
     return;
   }
-  if (ev.type === 'ended') { patch({ ended: true, status: 'ended', mic: false, camera: false }); refresh(); return; }
+  if (ev.type === 'ended') { patch({ ended: true, status: 'ended', mic: false, camera: false, share: false }); refresh(); return; }
   refresh();
 }
 
@@ -146,7 +150,7 @@ export async function joinRelay(a, id, { open = true } = {}) {
   if (S.id === id) { patch({ open }); return; }
   if (S.id) leaveRelay();
   live = [];
-  patch({ id, open, relay: null, status: 'connecting', mic: false, camera: false, error: null, mediaErr: null, ended: false, comments: null, bursts: [], panel: null, confirmRec: false });
+  patch({ id, open, relay: null, status: 'connecting', mic: false, camera: false, share: false, error: null, mediaErr: null, ended: false, comments: null, bursts: [], panel: null, confirmRec: false });
   levels = {};
   let eng;
   try { eng = await loadEngine(a); } catch {
@@ -167,7 +171,7 @@ export function leaveRelay() {
   try { engine?.leave(); } catch { /* */ }
   levels = {};
   for (const f of levelSubs) f(levels);
-  patch({ id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, error: null, mediaErr: null, ended: false, comments: null, bursts: [], panel: null, confirmRec: false });
+  patch({ id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, error: null, mediaErr: null, ended: false, comments: null, bursts: [], panel: null, confirmRec: false });
 }
 
 /** Open the Start / Schedule sheet (composer Relay button). */
@@ -198,6 +202,32 @@ async function syncMute(micOn) {
     if (S.id === r.id && d?.relay) patch({ relay: d.relay });
   } catch { refresh(); }
 }
+const shareState = () => ({ share: engine?.state.share || false, shareParts: engine?.state.shareParts || null,
+  pip: engine?.state.pip || null, pipActive: !!engine?.state.pipActive, camera: !!engine?.state.camera });
+
+/** Host only: share a screen, window or tab ('screen'), only a tab's sound ('sound'), or a sound input ({ device }). */
+export async function setShare(on, source) {
+  if (!engine?.setShare || !S.relay) return;
+  try {
+    await engine.setShare(on, source);
+    patch({ ...shareState(), mediaErr: null });
+  } catch (e) {
+    // Closing the browser's picker is not an error.
+    if (e?.code === 'cancelled') return;
+    patch({ ...shareState(), mediaErr: { code: e?.code || 'error', what: source?.device ? 'sound' : 'screen', source } });
+  }
+}
+
+/** Host: turn the shared picture or sound off and on ({ picture?, sound? }). */
+export function setShareParts(next) { engine?.setShareParts?.(next); patch(shareState()); }
+
+/** Host: the camera's corner and size in the shared screen, or on: false for a separate video. Remembered. */
+export function setPip(next) {
+  engine?.setPip?.(next);
+  try { localStorage.setItem('rocket.relayPip', JSON.stringify(engine?.state.pip)); } catch { /* private window */ }
+  patch(shareState());
+}
+
 export async function setCamera(on) {
   if (!engine || !S.relay) return;
   try {

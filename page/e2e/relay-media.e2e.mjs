@@ -92,8 +92,16 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
     await window.relay.engine.setCamera(true);
   });
   const playStarted = Date.now();
-  await receive.page.waitForFunction(() => window.relay.peak > 0.001 && document.querySelector('canvas').width === 1280);
-  t.diagnostic('First speaking level and 720p canvas frame observed after ' + (Date.now() - playStarted) + ' ms');
+  try {
+    await receive.page.waitForFunction(() => window.relay.peak > 0.001 && document.querySelector('canvas').width >= 1280, null, { timeout: 15_000 });
+  } catch (error) {
+    t.diagnostic('canvas ' + await receive.page.evaluate(() => document.querySelector('canvas').width + ' peak ' + window.relay.peak +
+      ' errors ' + JSON.stringify(window.relay.errors) + ' stats ' + JSON.stringify(window.relay.engine.stats())));
+    t.diagnostic('sender ' + await send.page.evaluate(() => JSON.stringify(window.relay.errors)));
+    throw error;
+  }
+  t.diagnostic('First speaking level and 720p+ canvas frame observed after ' + (Date.now() - playStarted) + ' ms (' +
+    await receive.page.evaluate(() => document.querySelector('canvas').width) + ' px wide)');
   assert.ok(await receive.page.evaluate(() => {
     const canvas = document.querySelector('canvas');
     const pixel = canvas.getContext('2d').getImageData(320, 180, 1, 1).data;
@@ -126,6 +134,112 @@ test('fake microphone and camera round trip over real Rocket media sockets and p
   }, { id: bus.id, host: host.room.me });
   await receive.page.waitForFunction(() => window.relay.player.time >= 500 && document.querySelector('canvas').width === 1280);
   await receive.page.waitForFunction(() => window.relay.player.ended);
+  assert.deepEqual(await receive.page.evaluate(() => window.relay.player.errors), []);
+  for (const client of [send, receive]) {
+    assert.deepEqual(client.errors, []);
+    assert.deepEqual(await client.page.evaluate(() => window.relay.errors), []);
+  }
+});
+
+test('the host shares a screen with sound at 1080p, a listener cannot share, and the recording keeps 720p', { timeout: 60_000 }, async t => {
+  const net = await relayTestnet(t, 7683);
+  const bus = new FakeRelayBus({ kind: 'video', record: true });
+  const host = net.add(bus, 'host');
+  const listener = net.add(bus, 'listener');
+  await net.start();
+  const hostHttp = await relayHttpFixture(t, host, 7690);
+  const listenerHttp = await relayHttpFixture(t, listener, 7691);
+  let browser;
+  const dataDir = await scratchDir(t, () => browser?.close());
+  browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: dataDir },
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required',
+      '--auto-select-desktop-capture-source=Entire screen'] });
+  const [send, receive] = await Promise.all([
+    openPage(t, browser, hostHttp, host.room, 'host'),
+    openPage(t, browser, listenerHttp, listener.room, 'listener'),
+  ]);
+  await receive.page.evaluate(key => {
+    const screen = document.createElement('canvas');
+    screen.id = 'screen';
+    screen.width = screen.height = 1;
+    document.body.append(screen);
+    window.relay.engine.attachShare(key, screen);
+  }, host.room.me);
+  await waitFor(() => host.plane.links.get(listener.room.me)?.active && host.plane.slot >= 0);
+  const refused = await receive.page.evaluate(() => window.relay.engine.setShare(true, 'screen').then(() => null, error => error.code));
+  assert.equal(refused, 'forbidden', 'only the host shares');
+  await send.page.evaluate(() => window.relay.engine.setShare(true, 'screen'));
+  assert.equal(await send.page.evaluate(() => window.relay.engine.state.share), 'screen');
+  const started = Date.now();
+  await receive.page.waitForFunction(key => document.getElementById('screen').width === 1920 &&
+    window.relay.engine.stats().audioStreams.includes(key + '#share'), host.room.me, { timeout: 20_000 });
+  t.diagnostic('Shared screen at 1080p with its sound after ' + (Date.now() - started) + ' ms');
+  assert.ok(await receive.page.evaluate(() => {
+    const pixel = document.getElementById('screen').getContext('2d').getImageData(960, 540, 1, 1).data;
+    return pixel[3] === 255;
+  }));
+  // Camera on: it goes into the shared screen's corner (one video) and its own stream pauses.
+  await receive.page.evaluate(key => {
+    const face = document.createElement('canvas');
+    face.id = 'face';
+    document.body.append(face);
+    window.relay.engine.attachVideo(key, face);
+  }, host.room.me);
+  await send.page.evaluate(() => window.relay.engine.setCamera(true));
+  assert.equal(await send.page.evaluate(() => window.relay.engine.state.pipActive), true);
+  const frames = () => receive.page.evaluate(key => window.relay.engine.stats().videoFrames, host.room.me);
+  const growth = async (ms = 1500) => {
+    const before = await frames();
+    await delay(ms);
+    const after = await frames();
+    const key = host.room.me;
+    return { camera: (after[key] ?? 0) - (before[key] ?? 0), share: (after[key + '#share'] ?? 0) - (before[key + '#share'] ?? 0) };
+  };
+  await delay(500);
+  let moved = await growth();
+  assert.ok(moved.share > 10 && moved.camera === 0, 'camera inside the share, no second camera video: ' + JSON.stringify(moved));
+  // Picture off: the shared picture stops, the camera comes back as its own video; the share keeps running.
+  await send.page.evaluate(() => window.relay.engine.setShareParts({ picture: false }));
+  assert.equal(await send.page.evaluate(() => window.relay.engine.state.pipActive), false);
+  await delay(800);
+  moved = await growth();
+  assert.ok(moved.share === 0 && moved.camera > 10, 'picture off: camera alone ' + JSON.stringify(moved));
+  await send.page.evaluate(() => window.relay.engine.setShareParts({ picture: true, sound: false }));
+  await delay(800);
+  moved = await growth();
+  assert.ok(moved.share > 10 && moved.camera === 0, 'picture back on with the camera in its corner ' + JSON.stringify(moved));
+  assert.deepEqual(await send.page.evaluate(() => window.relay.engine.state.shareParts), { picture: true, sound: false });
+  await send.page.evaluate(() => window.relay.engine.setPip({ on: false }));
+  await delay(800);
+  moved = await growth();
+  assert.ok(moved.share > 10 && moved.camera > 10, 'camera as its own video next to the share ' + JSON.stringify(moved));
+  await send.page.evaluate(() => window.relay.engine.setCamera(false));
+  // The browser's "Stop sharing" ends the share like the page's button.
+  await send.page.evaluate(() => window.relay.engine.setShare(false));
+  assert.equal(await send.page.evaluate(() => window.relay.engine.state.share), false);
+  // Sound only: the picked tab's or screen's sound, no picture.
+  await send.page.evaluate(() => window.relay.engine.setShare(true, 'sound'));
+  assert.equal(await send.page.evaluate(() => window.relay.engine.state.share), 'sound');
+  await delay(1000); // pictures still on the way from the share before
+  const before = await receive.page.evaluate(key => window.relay.engine.stats().videoFrames[key + '#share'] ?? 0, host.room.me);
+  await delay(1500);
+  assert.equal(await receive.page.evaluate(key => window.relay.engine.stats().videoFrames[key + '#share'] ?? 0, host.room.me), before,
+    'no picture while sharing sound only');
+  await send.page.evaluate(() => window.relay.engine.setShare(false));
+  await send.page.evaluate(() => window.relay.engine.leave());
+  await receive.page.evaluate(() => window.relay.engine.leave());
+  await receive.page.evaluate(({ id, host }) => {
+    const player = window.relay.engine.replay(id);
+    const screen = document.getElementById('screen');
+    screen.width = screen.height = 1;
+    player.attachShare(host, screen);
+    window.relay.player = { player, ended: false, errors: [] };
+    player.on('ended', () => { window.relay.player.ended = true; });
+    player.on('error', error => window.relay.player.errors.push(error));
+    player.play();
+  }, { id: bus.id, host: host.room.me });
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 1280, null, { timeout: 20_000 });
+  await receive.page.waitForFunction(() => window.relay.player.ended, null, { timeout: 30_000 });
   assert.deepEqual(await receive.page.evaluate(() => window.relay.player.errors), []);
   for (const client of [send, receive]) {
     assert.deepEqual(client.errors, []);

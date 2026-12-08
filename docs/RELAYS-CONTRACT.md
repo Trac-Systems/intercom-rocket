@@ -29,6 +29,7 @@ Relay = {
   private?: { members: Person[], memberCount, epoch },     // only for members
 }
 Person = { key, handle, author, avatar?, authorKind?, verified? }   // same fields as Post authors
+// People on stage also carry muted and camera; the host carries share: 'screen'|'sound' while sharing (0.1.25).
 RelayComment = { relay, id, key (author), handle, author, authorKind, at (ISO), text (untrusted), atMs (ms since
   startedAt, for replay), post?: {key,id} }   // public comments are posts: post set, text from the post
 RelayEvent (SSE + room stream) = { relay, type: 'state'|'roles'|'request'|'reaction'|'comment'|'presence'|'ended'|
@@ -88,6 +89,14 @@ await engine.setMic(on);                              // getUserMedia on first c
 await engine.setCamera(on);                           // video relays, speakers only; same errors
 engine.devices();                                     // Promise<{mics:[{id,label}], cameras:[...]}>
 engine.useDevice({ mic?, camera? });
+// Host only (0.1.25): share a screen/window/tab with its sound ('screen', video Relays), only sound ('sound') or a sound
+// input ({ device }). state.share = false|'screen'|'sound'; state.shareParts = { picture, sound } (true on, false off,
+// null not part of this share); state.pip = { on, corner: 'tl'|'tr'|'bl'|'br', size: 's'|'m'|'l' }: the host's camera
+// drawn into the shared screen (one video), its own camera stream paused while state.pipActive. Event 'share'.
+await engine.setShare(on, source);
+engine.setShareParts({ picture?, sound? });
+engine.setPip({ on?, corner?, size? });
+engine.attachShare(key, canvas);                      // draw a person's shared screen (replay players have it too)
 engine.attachVideo(key, canvasElement);               // draw that speaker's video; detach with attachVideo(key, null)
 engine.on('levels', ({ [key]: 0..1 }) => {});         // ~10/s, for speaking rings
 engine.on('event', (relayEvent) => {});               // room events (state/roles/request/reaction/comment/presence/ended)
@@ -134,3 +143,14 @@ in Rocket-owned code, no dependency patches, no edits to vendored Intercom files
   `page/views/feeds.js`/`post.js` (Relay card, live bar, composer button), `page/styles.css` (append a Relays section),
   `page/dev/*` fixtures, `page/e2e/relay*.mjs` (not relay-media*), `page/index.html` CSP.
 - Coordinator: this file, integration, `agenthub.json`, release.
+
+## 7. Layers (0.1.25)
+
+Layer byte: 0 voice (Opus mono 32 kbps), 1 camera 360p, 2 camera 720p (both VP8, max 192 KiB per frame, as in 0.1.24),
+4 camera 1080p, 8 shared sound (Opus stereo 128 kbps), 16/32/64 shared screen 360p/720p/1080p. The newer layers may
+be H.264 (flag 2 on the frame) and up to 512 KiB per frame. Only the host may send the shared layers; a muted
+microphone stops only layer 0. A subscription names one top size per camera and screen; each forwarder passes the
+best size it has at or below that, steps one size down when a link lags and back up after calm stretches. Nodes that
+know the newer layers send SUBSCRIBE [2, 1] when a link opens; older nodes ignore it and are only ever sent layers 0-2
+(a 1080p wish becomes 720p for them). The tree puts forwarders that know the newer layers above those that do not.
+Recordings keep voice, shared sound and the 720p camera and screen layers.

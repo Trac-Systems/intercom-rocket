@@ -106,6 +106,21 @@ const SURFACES = [
     await pg.locator('.vgrid .t-av').nth(1).click(); await pg.waitForSelector('.pop .menu'); }],
   ['room-host-comments-empty', async (pg, env) => { await startOwn(pg, env); await pg.getByRole('button', { name: 'Comments', exact: true }).click(); await pg.waitForSelector('.rcom-empty'); }],
   ['room-host-video-camera', async (pg, env) => { await startOwn(pg, env, 'Show and tell: camera test', 'video'); await pg.getByRole('button', { name: 'Turn camera on' }).click(); await pg.waitForTimeout(700); }],
+  ['room-host-share-menu', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video'); await pg.locator('.room-bar .rb.share').click(); await pg.waitForSelector('.pop .menu'); }],
+  ['room-host-sharing-screen', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video'); await pg.getByRole('button', { name: 'Turn camera on' }).click();
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage'); await pg.waitForTimeout(700); }],
+  ['room-host-sharing-pip-menu', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video'); await pg.getByRole('button', { name: 'Turn camera on' }).click();
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage');
+    await pg.getByRole('button', { name: 'Camera in the shared screen' }).click(); await pg.getByRole('radio', { name: 'Top left' }).click(); await pg.waitForTimeout(500); }],
+  ['room-host-sharing-picture-off', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video');
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage');
+    await pg.getByRole('button', { name: 'Turn shared picture off' }).click(); await pg.waitForSelector('.share-paused'); await pg.waitForTimeout(400); }],
+  ['room-host-sharing-sound', async (pg, env) => { await startOwn(pg, env, 'Listening party: new album'); await pg.locator('.room-bar .rb.share').click();
+    await pg.getByRole('menuitem', { name: 'Only a tab’s sound' }).click(); await pg.waitForSelector('.share-note'); }],
+  ['room-video-shared-screen', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage'); await pg.waitForTimeout(700); }],
+  ['room-voice-shared-sound', async (pg, env) => { env.server.relayDev.share(env.ids.voice, 'sound'); await join(pg, env.ids.voice); await pg.waitForSelector('.share-note'); }],
+  ['room-share-denied', async (pg, env) => { await fake(pg, { share: 'denied' }); await startOwn(pg, env, 'Speedrun night: level 3', 'video');
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.merr'); }],
   ['room-end-confirm', async (pg, env) => { await startOwn(pg, env); await pg.getByRole('button', { name: 'End', exact: true }).click(); await pg.waitForSelector('dialog.small[open]'); }],
   ['room-ended', async (pg, env) => { await startOwn(pg, env); await pg.getByRole('button', { name: 'End', exact: true }).click(); await pg.getByRole('button', { name: 'End Relay' }).click(); await pg.waitForSelector('.room-msg.ended'); await pg.waitForTimeout(300); }],
   ['notifications-relays', async (pg) => { await go(pg, 'notifications'); await pg.waitForSelector('.rnote'); await pg.waitForTimeout(400); }],

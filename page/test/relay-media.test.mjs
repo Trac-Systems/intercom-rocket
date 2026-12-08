@@ -32,7 +32,10 @@ test('Relay engine and replay expose the documented controls before any browser 
     calls.push({ name, args });
     return { relay: { recording: { durationMs: 1200 } } };
   } } });
-  assert.deepEqual(engine.state, { relayId: null, mic: false, camera: false, status: 'ended' });
+  assert.deepEqual(engine.state, { relayId: null, mic: false, camera: false, share: false, shareParts: null,
+    pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'ended' });
+  assert.equal(typeof engine.setShare, 'function');
+  assert.equal(typeof engine.attachShare, 'function');
   assert.deepEqual(await engine.devices(),
     { mics: [], cameras: [] });
   assert.equal(typeof engine.on('status', () => {}), 'function');
@@ -182,4 +185,34 @@ test('mix worklet removes spare delay by skipping silent packets only', () => {
   const { stats } = playout({ packets, until: 48 * 8400 });
   assert.ok(stats.trimmed > 0, 'trimmed silent packets');
   assert.equal(stats.dropped, 0);
+});
+
+test('shared sound keeps its stereo, voices play on both sides, and only voices light speaking rings', () => {
+  const test = worklets();
+  const capture = test.create('capture-stereo');
+  for (let i = 0; i < 8; i++) capture.process([[new Float32Array(128).fill(0.5), new Float32Array(128).fill(-0.25)]]);
+  const [packet] = capture.messages;
+  assert.equal(packet.samples.length, 960);
+  assert.ok(packet.samples.every(sample => sample === 0.5) && packet.right.every(sample => sample === -0.25));
+
+  const mix = test.create('mix');
+  mix.port.onmessage({ data: { target: 120 } });
+  mix.port.onmessage({ data: { key: 'host', tsMs: 1000, samples: new Float32Array(960).fill(0.2) } });
+  mix.port.onmessage({ data: { key: 'host#share', tsMs: 1000, samples: new Float32Array(960).fill(0.3),
+    right: new Float32Array(960).fill(-0.1) } });
+  test.advance(5760);
+  const left = new Float32Array(128);
+  const right = new Float32Array(128);
+  mix.process([], [[left, right]]);
+  const gain = 1 / Math.sqrt(2);
+  assert.ok(Math.abs(left[120] - (0.2 + 0.3) * gain) < 1e-6, 'left = voice + shared left');
+  assert.ok(Math.abs(right[120] - (0.2 - 0.1) * gain) < 1e-6, 'right = voice + shared right');
+  for (let i = 0; i < 40; i++) {
+    left.fill(0);
+    right.fill(0);
+    test.advance(128);
+    mix.process([], [[left, right]]);
+  }
+  const levels = mix.messages.find(message => message.levels?.host > 0)?.levels;
+  assert.ok(levels && !Object.hasOwn(levels, 'host#share'));
 });

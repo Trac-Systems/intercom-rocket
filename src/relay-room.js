@@ -64,6 +64,12 @@ export class RelayRoom extends EventEmitter {
     return this.presence.has(key) || key === this.me && this.joined ? 'listener' : 'none';
   }
 
+  /** Everyone on stage (host, co-hosts, speakers), muted or not: muting the microphone stops only the voice. */
+  stage() {
+    if (!this.joined || !active(this.data.meta.state) || this.lostRootAt !== undefined || this.awaitingEpoch) return [];
+    return [this.rootKey(), ...this.data.cohosts, ...this.data.speakers];
+  }
+
   speakers() {
     if (!this.joined || !active(this.data.meta.state) || this.lostRootAt !== undefined || this.awaitingEpoch) return [];
     return [this.rootKey(), ...this.data.cohosts, ...this.data.speakers].filter(key => !this.data.muted.includes(key));

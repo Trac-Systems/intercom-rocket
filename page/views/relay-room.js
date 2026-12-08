@@ -4,7 +4,7 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton, copyLink } from './share.js';
@@ -67,6 +67,7 @@ function Room() {
           ${mod && r.requests?.length > 0 && html`<button class="reqbar" onClick=${() => patch({ panel: 'people', peopleTab: 'requests' })}>
             <${Faces} people=${r.requests} size=${22} max=${3}/><b>${r.requests.length} ${r.requests.length === 1 ? 'request' : 'requests'} to speak</b><span class="grow"></span><span class="lnk">Review</span></button>`}
           <div class="room-body">
+            <${ShareStage} r=${r}/>
             ${r.kind === 'video' ? html`<${VideoGrid} r=${r}/>` : html`<${VoiceGrid} r=${r}/>`}
             <${Listeners} r=${r}/>
           </div>
@@ -108,13 +109,112 @@ function RoomState({ s }) {
 }
 
 function MediaError({ err }) {
-  const m = mediaError(err.code, err.what === 'camera' ? 'camera' : 'microphone');
+  const share = err.what === 'screen' || err.what === 'sound';
+  const m = mediaError(err.code, share || err.what === 'camera' ? err.what : 'microphone');
+  const retry = () => (share ? setShare(true, err.source) : err.what === 'camera' ? setCamera(true) : setMic(true, { confirmed: true }));
   return html`<div class=${'merr' + (err.code === 'frame_blocked' ? ' hub' : '')} role="alert">
-    <${Icon} n=${err.what === 'camera' ? 'videooff' : 'micoff'}/>
+    <${Icon} n=${share ? (err.what === 'screen' ? 'screen' : 'sound') : err.what === 'camera' ? 'videooff' : 'micoff'}/>
     <div class="grow"><b>${m.title}</b><div class="sm">${m.fix}</div></div>
-    <div class="merr-b"><button class="btn sm ghost" onClick=${() => (err.what === 'camera' ? setCamera(true) : setMic(true, { confirmed: true }))}>Try again</button>
+    <div class="merr-b"><button class="btn sm ghost" onClick=${retry}>Try again</button>
       <button class="iconbtn" aria-label="Dismiss" onClick=${() => patch({ mediaErr: null })}><${Icon} n="x"/></button></div>
   </div>`;
+}
+
+/* ---------- shared screen or sound (host only) ---------- */
+/** What the host shares: 'screen', 'sound' or nothing. My own share from the engine, the host's from its signed presence. */
+function shareOf(r, s, me) {
+  const mine = !!me && r.host?.key === me.key;
+  return { mine, kind: (mine ? s.share : r.host?.share) || null };
+}
+
+function ShareStage({ r }) {
+  const { me } = useApp();
+  const s = useSession();
+  const { mine, kind } = shareOf(r, s, me);
+  const c = useRef(null);
+  const box = useRef(null);
+  const key = r.host?.key;
+  useEffect(() => {
+    if (kind !== 'screen' || !key || !c.current) return;
+    const e = getEngine();
+    e?.attachShare?.(key, c.current);
+    return () => e?.attachShare?.(key, null);
+  }, [key, kind]);
+  if (!kind) return null;
+  const parts = mine ? s.shareParts || {} : {};
+  if (kind === 'sound') {
+    return html`<div class="share-note" role="status"><${Icon} n=${parts.sound === false ? 'soundoff' : 'sound'}/>
+      <span>${mine ? (parts.sound === false ? 'Your shared sound is off' : 'You’re sharing sound') : nameOf(r.host) + ' is sharing sound'}</span>
+      ${mine && html`<${PartToggle} part="sound" on=${parts.sound !== false}/><button class="btn ghost sm" onClick=${() => setShare(false)}>Stop</button>`}</div>`;
+  }
+  const full = () => {
+    const el = box.current;
+    const done = document.fullscreenElement ? document.exitFullscreen?.() : el?.requestFullscreen?.();
+    done?.catch?.(() => {});
+  };
+  const pictureOff = mine && parts.picture === false;
+  return html`<div class="share-wrap">
+    <div class=${'share-stage' + (pictureOff ? ' paused' : '')} ref=${box}>
+      <canvas ref=${c} role="img" aria-label=${mine ? 'Your shared screen' : 'Screen shared by ' + nameOf(r.host)}></canvas>
+      ${pictureOff && html`<div class="share-paused">Picture off · only you see this</div>`}
+      <div class="vt-cap"><span class="vt-name"><${Icon} n="screen"/><span class="clamp">${mine ? 'Your screen' : nameOf(r.host)}</span></span>
+        <span class="grow"></span>
+        <button class="iconbtn share-full" aria-label="Full screen" data-tip="Full screen" onClick=${full}><${Icon} n="expand"/></button></div>
+    </div>
+    ${mine && html`<div class="share-bar" role="group" aria-label="Your share">
+      <${PartToggle} part="picture" on=${parts.picture !== false}/>
+      ${parts.sound !== null && parts.sound !== undefined && html`<${PartToggle} part="sound" on=${parts.sound !== false}/>`}
+      ${s.camera && parts.picture !== false && html`<${PipControl} s=${s}/>`}
+      <span class="grow"></span>
+      <button class="btn ghost sm" onClick=${() => setShare(false)}>Stop sharing</button>
+    </div>`}
+  </div>`;
+}
+
+/** One switch for the shared picture or sound: filled while it goes out, crossed out while it is off. */
+function PartToggle({ part, on }) {
+  const name = part === 'picture' ? 'Picture' : 'Sound';
+  return html`<button class=${'share-tg' + (on ? ' on' : '')} aria-pressed=${on}
+    aria-label=${on ? `Turn shared ${name.toLowerCase()} off` : `Turn shared ${name.toLowerCase()} on`}
+    onClick=${() => setShareParts({ [part]: !on })}><${Icon} n=${part === 'picture' ? (on ? 'screen' : 'screenoff') : (on ? 'sound' : 'soundoff')}/>
+    <span>${on ? name : name + ' off'}</span></button>`;
+}
+
+const CORNERS = [['tl', 'Top left'], ['tr', 'Top right'], ['bl', 'Bottom left'], ['br', 'Bottom right']];
+const SIZES = [['s', 'Small'], ['m', 'Medium'], ['l', 'Large']];
+
+/** Host: where the camera sits in the shared screen (everyone sees one video), or as its own video. */
+function PipControl({ s }) {
+  const pip = s.pip || { on: true, corner: 'br', size: 'm' };
+  return html`<${Pop} label="Camera in the shared screen" cls=${'share-tg' + (pip.on ? ' on' : '')} start
+      btn=${html`<${Icon} n="pip"/><span>Camera</span>`}>${() => html`<div class="pip-pop">
+    <b>Your camera</b>
+    <div class="pip-screen" role="radiogroup" aria-label="Corner">${CORNERS.map(([k, l]) => html`<button key=${k} role="radio" class=${'pip-c ' + k}
+      aria-checked=${pip.on && pip.corner === k} aria-label=${l} onClick=${() => setPip({ on: true, corner: k })}><span style=${'--w:' + ({ s: 30, m: 40, l: 54 }[pip.size] || 40) + '%'}></span></button>`)}</div>
+    <div class="seg" role="radiogroup" aria-label="Size">${SIZES.map(([k, l]) => html`<button key=${k} role="radio" aria-checked=${pip.size === k}
+      class=${pip.size === k ? 'on' : ''} onClick=${() => setPip({ on: true, size: k })}>${l}</button>`)}</div>
+    <button class=${'pip-sep' + (!pip.on ? ' on' : '')} role="radio" aria-checked=${!pip.on} onClick=${() => setPip({ on: false })}>Show as its own video</button>
+  </div>`}<//>`;
+}
+
+/** Host: share a screen, window or tab (video Relays), only a tab's sound, or a sound input such as a mixer. */
+function ShareControl({ r }) {
+  const s = useSession();
+  const [inputs, setInputs] = useState([]);
+  const load = () => { getEngine()?.devices?.().then((d) => setInputs((d?.mics || []).filter((m) => m.id && m.id !== 'default' && m.id !== 'communications'))).catch(() => {}); };
+  if (s.share) {
+    return html`<button class="rb icon on share" aria-pressed="true" onClick=${() => setShare(false)} aria-label="Stop sharing" data-tip="Stop sharing">
+      <${Icon} n=${s.share === 'screen' ? 'screen' : 'sound'}/></button>`;
+  }
+  const label = r.kind === 'video' ? 'Share screen or sound' : 'Share sound';
+  return html`<${Pop} label=${label} tip=${label} cls="rb icon share" onOpen=${load}
+      btn=${html`<${Icon} n=${r.kind === 'video' ? 'screen' : 'sound'}/>`}>${(close) => html`<div class="menu" role="menu">
+    ${r.kind === 'video' && html`<button role="menuitem" onClick=${() => { close(false); setShare(true, 'screen'); }}><${Icon} n="screen"/>Screen, window or tab</button>`}
+    <button role="menuitem" onClick=${() => { close(false); setShare(true, 'sound'); }}><${Icon} n="sound"/>Only a tab’s sound</button>
+    ${inputs.length > 0 && html`<div class="menu-h">Sound input</div>`}
+    ${inputs.map((m, i) => html`<button role="menuitem" key=${m.id} onClick=${() => { close(false); setShare(true, { device: m.id }); }}>
+      <${Icon} n="sound"/><span class="clamp">${m.label || 'Sound input ' + (i + 1)}</span></button>`)}
+  </div>`}<//>`;
 }
 
 /* ---------- stage ---------- */
@@ -146,16 +246,19 @@ function VideoGrid({ r }) {
   const s = useSession();
   const speaking = useSpeaking();
   const people = stage(r);
-  const camOn = (p) => (p.key === me?.key ? s.camera : !!p.camera);
+  // My camera inside my shared screen is not a second tile.
+  const camOn = (p) => (p.key === me?.key ? s.camera && !s.pipActive : !!p.camera);
   const cams = people.filter(camOn).map((p) => p.key);
+  // A shared screen is the big picture; cameras stay small next to it.
+  const sharing = shareOf(r, s, me).kind === 'screen';
   const [active, setActive] = useState(null);
   useEffect(() => {
     const k = loudest(currentLevels(), cams);
     if (k && k !== active) setActive(k);
     else if (!cams.includes(active)) setActive(cams[0] || null);
   }, [speaking.join(','), cams.join(',')]);
-  return html`<div class=${'vidgrid' + (active ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => camOn(p)
-    ? html`<${VideoTile} key=${p.key} r=${r} p=${p} main=${p.key === active}/>`
+  return html`<div class=${'vidgrid' + (active && !sharing ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => camOn(p)
+    ? html`<${VideoTile} key=${p.key} r=${r} p=${p} main=${!sharing && p.key === active}/>`
     : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${48}/></div>`)}</div>`;
 }
 
@@ -289,6 +392,7 @@ function Bar({ r, onEnd }) {
     ${role === 'listener' && html`<button class=${'rb req' + (r.me.requested ? ' on' : '')} aria-pressed=${!!r.me.requested} onClick=${() => req(!r.me.requested)}>
       <${Icon} n="hand"/><span class="rb-l">${r.me.requested ? 'Cancel request' : 'Request to speak'}</span></button>`}
     <span class="grow"></span>
+    ${role === 'host' && html`<${ShareControl} r=${r}/>`}
     <button class="rb icon" aria-label=${'People' + (pending ? `, ${pending} requests` : '')} data-tip="People" onClick=${() => patch({ panel: 'people', peopleTab: pending ? 'requests' : null })}>
       <${Icon} n="users"/>${pending > 0 && html`<span class="nbadge">${pending}</span>`}</button>
     <${Pop} label="React" tip="React" cls="rb icon" btn=${html`<${Icon} n="smile"/>`}>${(close) => html`<div class="reacts" role="menu">${REACTIONS.map((e) => html`<button role="menuitem" key=${e} aria-label=${'React ' + e}

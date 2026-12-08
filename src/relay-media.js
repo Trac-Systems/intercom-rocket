@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { RelayLink, LINK_TIMEOUT, OPEN_TIMEOUT } from './relay-media-link.js';
 import { assignTree, maxFanout, startFanout } from './relay-media-tree.js';
 import {
-  AUDIO, HIGH, LOW, KEY, MAX_FRAME_BYTES, MAX_STREAMS, MAX_BATCH, PROTOCOL, STREAM_MAP,
-  batchContains, channelId, channelProof, checkProof, decodeFrame, encodeFrame, newNoncePrefix, openFrame,
+  ALL_LAYERS, AUDIO, CAMERA_LAYERS, FULL, HIGH, LAYERS, LEGACY_FRAME_BYTES, LEGACY_LAYERS, LOW, KEY, MAX_FRAME_BYTES,
+  MAX_STREAMS, MAX_BATCH, PROTOCOL, SHARE_AUDIO, SHARE_FULL, SHARE_HIGH, SHARE_VIDEO_LAYERS, STREAM_MAP,
+  isLegacy, isShare, isVideo, legacyLayers, trackOf, batchContains, channelId, channelProof, checkProof, decodeFrame, encodeFrame, newNoncePrefix, openFrame,
   sealFrame, signBatch, verifyBatch,
 } from './relay-media-wire.js';
 
@@ -26,6 +27,14 @@ const isSpeaker = (room, key) => {
   const keys = room.speakers();
   return keys instanceof Set ? keys.has(key) : keys.includes(key);
 };
+// Muting the microphone stops only the voice: a muted person's camera, and the host's shared screen or sound, go on.
+const onStage = (room, key) => (room.stage?.() ?? room.speakers()).includes(key);
+const maySend = (room, key, layer) => layer === AUDIO ? isSpeaker(room, key)
+  : isShare(layer) ? room.role(key) === 'host' && onStage(room, key) : onStage(room, key);
+const maySendAny = (room, key) => onStage(room, key);
+// Shared screen and sound in the recording: 720p, like the cameras.
+const RECORDED = new Set([AUDIO, HIGH, SHARE_AUDIO, SHARE_HIGH]);
+const SHARE_KBPS = 2000;
 const encodeMap = slots => Buffer.from(JSON.stringify(slots));
 
 export function readStreamMap(payload) {
@@ -110,7 +119,10 @@ class MediaRoom extends EventEmitter {
   }
 
   hello(caps, viewer) {
-    this.viewers.set(viewer, this.room.kind === 'video' && caps?.video === true);
+    const video = this.room.kind === 'video' && caps?.video === true;
+    // A page that knows shared screens wants up to 1080p of everything (the best size each sender has, one size per
+    // camera and screen); its node steps down when the link lags.
+    this.viewers.set(viewer, caps?.share === true ? (video ? FULL | SHARE_FULL : 0) | SHARE_AUDIO : video ? HIGH : 0);
     this.updateViewers();
     this.emitStatus();
   }
@@ -121,7 +133,7 @@ class MediaRoom extends EventEmitter {
   }
 
   updateViewers() {
-    this.localVideo = [...this.viewers.values()].some(Boolean) ? HIGH : 0;
+    this.localVideo = [...this.viewers.values()].reduce((layers, wanted) => layers | wanted, 0);
     this.updateSubscription();
   }
 
@@ -137,7 +149,8 @@ class MediaRoom extends EventEmitter {
     const { room, media } = this;
     const value = { swarmKey: media.swarmKey, fanout: this.fanout, relayed: this.relayed,
       upKbps: this.observedKbps ?? 0, uploadLimited: this.uploadLimited === true, natOpen: !this.relayed,
-      instance: this.prefix.toString('hex'), caps: { protocol: 1, audio: true, video: room.kind === 'video' } };
+      instance: this.prefix.toString('hex'), caps: { protocol: 1, audio: true, video: room.kind === 'video',
+        ...(media.layers && { layers: ALL_LAYERS }) } };
     this.members.set(room.me, { ...value, at: Date.now() });
     if (!to) {
       const now = Date.now();
@@ -184,7 +197,8 @@ class MediaRoom extends EventEmitter {
       const before = this.members.get(from);
       const next = { swarmKey: media.swarmKey, upKbps: Number.isFinite(media.upKbps) && media.upKbps > 0
         ? Math.min(media.upKbps, 1_000_000) : 0, fanout: Number.isInteger(media.fanout) ? media.fanout : undefined,
-      instance: media.instance, uploadLimited: media.uploadLimited !== false, relayed: media.relayed === true, weak: media.weak === true, at: Date.now() };
+      instance: media.instance, uploadLimited: media.uploadLimited !== false, relayed: media.relayed === true, weak: media.weak === true,
+      layers: Number.isInteger(media.caps?.layers) && (media.caps.layers & ~LEGACY_LAYERS) !== 0, at: Date.now() };
       if (before?.instance && before.instance !== next.instance) {
         this.resetTrack(from);
         this.progress.delete(from);
@@ -209,7 +223,8 @@ class MediaRoom extends EventEmitter {
         if (!before || next.swarmKey !== before.swarmKey || next.relayed !== before.relayed ||
             next.fanout !== before.fanout ||
             (next.uploadLimited || before.uploadLimited) && next.upKbps !== before.upKbps ||
-            next.uploadLimited !== before.uploadLimited || next.weak !== before.weak || failed) this.scheduleTree();
+            next.uploadLimited !== before.uploadLimited || next.weak !== before.weak || next.layers !== before.layers ||
+            failed) this.scheduleTree();
       }
       this.sync();
     } else if (type === 'media_assign' && from === this.rootKey) {
@@ -219,14 +234,14 @@ class MediaRoom extends EventEmitter {
     } else if (type === 'media_keyreq' && speakerRoles.has(this.room.role(this.room.me))) {
       if (body.key && body.key !== this.room.me) return;
       this.requestLocalKey();
-    } else if (type === 'media_sig' && !this.private && isSpeaker(this.room, from)) {
+    } else if (type === 'media_sig' && !this.private && onStage(this.room, from)) {
       this.verifyCheckpoint(from, body);
     }
   }
 
   resetTrack(key) {
     const slot = this.slots.indexOf(key);
-    for (const layer of [AUDIO, LOW, HIGH]) this.seen.delete(slot * 4 + layer);
+    for (const layer of LAYERS) this.seen.delete(trackOf({ stream: slot, layer }));
   }
 
   scheduleTree() {
@@ -248,7 +263,9 @@ class MediaRoom extends EventEmitter {
       if (failure?.until > now) failed.set(key, failure.key);
     }
     const slots = this.slots.map(key => key && speakerRoles.has(this.room.role(key)) ? key : null);
-    for (const key of this.room.speakers()) {
+    // The host keeps a stream while muted: a shared screen or sound goes on.
+    // Everyone on stage keeps a stream while muted: their camera, and the host's share, go on.
+    for (const key of new Set(this.room.stage?.() ?? this.room.speakers())) {
       if (slots.includes(key) || !isKey(key)) continue;
       const hole = slots.indexOf(null);
       if (hole !== -1) slots[hole] = key;
@@ -256,7 +273,8 @@ class MediaRoom extends EventEmitter {
     }
     if (this.setSlots(slots) || !this.slotsReceived) this.sendSlots();
     const activeSpeakers = Math.max(1, [...this.room.speakers()].length);
-    const streamKbps = this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32;
+    const sharing = Date.now() - (this.shareAt ?? -Infinity) < 5000 ? (this.room.kind === 'video' ? SHARE_KBPS : 0) + 128 : 0;
+    const streamKbps = (this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32) + sharing;
     const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, kind: this.room.kind, streamKbps });
     const old = this.edges;
     this.edges = edges;
@@ -293,7 +311,7 @@ class MediaRoom extends EventEmitter {
     this.flushBatch();
     for (let slot = 0; slot < MAX_STREAMS; slot++) {
       if (slots[slot] === this.slots[slot]) continue;
-      for (const layer of [AUDIO, LOW, HIGH]) this.seen.delete(slot * 4 + layer);
+      for (const layer of LAYERS) this.seen.delete(trackOf({ stream: slot, layer }));
       this.cameras.delete(slot);
       for (const link of this.links.values()) link.proofs.delete(slot);
     }
@@ -387,12 +405,12 @@ class MediaRoom extends EventEmitter {
       channelProof(this.room.id, epoch, key, this.media.swarmKey, remoteSwarm).copy(proof, 4);
     }
     const link = new RelayLink({
-      mux: stream.userData, id, handshake: proof,
+      mux: stream.userData, id, handshake: proof, layers: this.media.layers,
       verify: actual => key ? actual?.length === 36 && actual.readUInt32LE() === epoch &&
         checkProof(actual.subarray(4), channelProof(this.room.id, epoch, key, remoteSwarm, this.media.swarmKey)) : actual?.length === 0,
       open: connected => {
         connected.relayed = this.media.transport.isRelayed?.(stream) ?? false;
-        if (speakerRoles.has(this.room.role(me)) && ownEdge?.parent === peer) connected.queue.setLayer(LOW | HIGH);
+        if (speakerRoles.has(this.room.role(me)) && ownEdge?.parent === peer) connected.queue.setLayer(this.uploadLayers(connected));
         this.selectParent();
         this.emitStatus();
       },
@@ -467,6 +485,7 @@ class MediaRoom extends EventEmitter {
     if (!link?.ready) return;
     let layer = this.localVideo;
     for (const [key, child] of this.links) if (child.active && key !== this.parent) layer |= child.queue.layer;
+    if (!link.extended) layer = legacyLayers(layer);
     if (layer === this.subscription) return;
     this.subscription = layer;
     link.subscribe(true, layer);
@@ -479,6 +498,16 @@ class MediaRoom extends EventEmitter {
     const downstream = child?.parent === this.room.me || child?.standby === this.room.me;
     const directs = this.root && downstream && speakerRoles.has(this.room.role(peer));
     // A direct speaker can upload whether or not its browser is receiving.
+    if (type === 'layers') {
+      // The other side knows the newer layers: ask the parent again with them, upload them to it.
+      if (peer === this.parent) {
+        this.subscription = undefined;
+        this.updateSubscription();
+      }
+      if (link.queue.preferred === LEGACY_LAYERS && speakerRoles.has(this.room.role(this.room.me)) &&
+          this.edges.get(this.room.me)?.parent === peer) link.queue.setLayer(this.uploadLayers(link));
+      return;
+    }
     if (type === 'subscribe') {
       if (!downstream) return;
       const active = wire[0] === 1;
@@ -499,7 +528,7 @@ class MediaRoom extends EventEmitter {
       if (this.private) return;
       const key = this.slots[wire[0]];
       const instance = this.members.get(key)?.instance;
-      if (!key || !instance || directs && key !== peer || !isSpeaker(this.room, key)) return;
+      if (!key || !instance || directs && key !== peer || !maySendAny(this.room, key)) return;
       const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
       if (!batch) return this.badLink(peer, link);
       // Keep a few recent batches: voice can be forwarded ahead of older queued video from the same speaker.
@@ -512,10 +541,10 @@ class MediaRoom extends EventEmitter {
       return;
     }
     const frame = decodeFrame(wire);
-    if (!frame || frame.stream === STREAM_MAP || frame.layer !== AUDIO && this.room.kind !== 'video') return;
+    if (!frame || frame.stream === STREAM_MAP || isVideo(frame.layer) && this.room.kind !== 'video') return;
     const source = this.slots[frame.stream];
-    if (!source || !isSpeaker(this.room, source) || directs && source !== peer) return;
-    const track = frame.stream * 4 + frame.layer;
+    if (!source || !maySend(this.room, source, frame.layer) || directs && source !== peer) return;
+    const track = trackOf(frame);
     if (frame.seq <= (this.seen.get(track) ?? -1)) return;
     const batch = link.proofs.get(frame.stream)?.findLast(candidate => batchContains(candidate, wire, frame));
     if (!this.private && !batch) return this.badLink(peer, link);
@@ -554,20 +583,23 @@ class MediaRoom extends EventEmitter {
   publish(wire) {
     const frame = decodeFrame(wire);
     if (!frame || frame.stream !== this.slot || this.slot === -1 ||
-        !isSpeaker(this.room, this.room.me) ||
-        frame.layer !== AUDIO && this.room.kind !== 'video' || this.seq > 0xffffffff ||
-        this.private && wire.length + PRIVATE_OVERHEAD > MAX_FRAME_BYTES) return false;
+        !maySend(this.room, this.room.me, frame.layer) ||
+        isVideo(frame.layer) && this.room.kind !== 'video' || this.seq > 0xffffffff ||
+        this.private && wire.length + PRIVATE_OVERHEAD > (isLegacy(frame.layer) ? LEGACY_FRAME_BYTES : MAX_FRAME_BYTES)) return false;
     const now = Date.now();
     if (this.acceptSecond !== Math.floor(now / 1000)) {
       this.acceptSecond = Math.floor(now / 1000);
       this.accepted = 0;
       this.acceptedBytes = 0;
     }
-    if (++this.accepted > 160 || (this.acceptedBytes += wire.length) > 600 * 1024) return false;
+    // Voice and camera, plus the host's shared screen (three layers up to 1080p) and sound.
+    if (++this.accepted > 400 || (this.acceptedBytes += wire.length) > 3 * 1024 * 1024) return false;
     // The browser is on this node. Keep a malformed timestamp from shifting the recording timeline.
     if (Math.abs(((now >>> 0) - frame.tsMs) | 0) > 2500) frame.tsMs = now >>> 0;
     frame.seq = this.seq++;
-    if (frame.layer !== AUDIO) this.cameraSeen(now);
+    if (frame.layer & CAMERA_LAYERS) this.mediaSeen('camera', now);
+    else if (frame.layer & SHARE_VIDEO_LAYERS) this.mediaSeen('screen', now);
+    else if (frame.layer === SHARE_AUDIO) this.mediaSeen('sound', now);
     const plain = encodeFrame(frame);
     if (this.private) {
       const key = this.room.mediaKey();
@@ -582,19 +614,26 @@ class MediaRoom extends EventEmitter {
     return true;
   }
 
-  /** Tell the room (signed presence) whether this node's camera is sending, so other pages show the video tile. */
-  cameraSeen(now) {
-    this.cameraAt = now;
-    if (!this.cameraOn) this.setCamera(true);
-    this.cameraTimer ??= setInterval(() => {
-      if (Date.now() - this.cameraAt > 2500) this.setCamera(false);
-    }, 1000).unref();
+  /** Tell the room (signed presence) whether this node's camera and shared screen or sound are sending, so other
+   * pages show the video tile and the shared screen. */
+  mediaSeen(what, now) {
+    this.sendingAt = { ...this.sendingAt, [what]: now };
+    this.updateSending(now);
+    this.cameraTimer ??= setInterval(() => this.updateSending(Date.now()), 1000).unref();
   }
 
-  setCamera(on) {
-    this.cameraOn = on;
-    if (!on) { clearInterval(this.cameraTimer); this.cameraTimer = undefined; }
-    try { this.room.setPresence?.({ ...(this.room.media ?? {}), camera: on }); } catch (error) { this.media.log(error); }
+  updateSending(now) {
+    const recent = what => now - (this.sendingAt?.[what] ?? -Infinity) <= 2500;
+    const camera = recent('camera');
+    const share = recent('screen') ? 'screen' : recent('sound') ? 'sound' : null;
+    if (camera === !!this.cameraOn && share === (this.shareOn ?? null)) return;
+    this.cameraOn = camera;
+    this.shareOn = share;
+    if (!camera && !share) { clearInterval(this.cameraTimer); this.cameraTimer = undefined; }
+    const media = { ...(this.room.media ?? {}), camera };
+    if (share) media.share = share;
+    else delete media.share;
+    try { this.room.setPresence?.(media); } catch (error) { this.media.log(error); }
   }
 
   flushBatch() {
@@ -609,29 +648,33 @@ class MediaRoom extends EventEmitter {
   }
 
   sendPublished(entry, plain) {
-    if (!isSpeaker(this.room, this.room.me) || this.slots[entry.frame.stream] !== this.room.me) return;
+    if (!maySend(this.room, this.room.me, entry.frame.layer) || this.slots[entry.frame.stream] !== this.room.me) return;
     if (this.root) this.distribute(entry, plain);
     else this.enqueue(this.links.get(this.parent), entry);
   }
 
+  /** A speaker uploads every layer it makes; only the first ones to a parent that does not know the newer layers. */
+  uploadLayers(link) { return link.extended ? ALL_LAYERS : LEGACY_LAYERS; }
+
   enqueue(link, entry) {
     if (!link?.ready) return;
-    if (this.parent && link === this.links.get(this.parent) && link.queue.preferred !== (LOW | HIGH)) {
-      link.queue.setLayer(LOW | HIGH);
+    if (this.parent && link === this.links.get(this.parent) && link.queue.preferred !== this.uploadLayers(link)) {
+      link.queue.setLayer(this.uploadLayers(link));
     }
     link.queue.push(entry, Date.now());
     link.pump();
   }
 
   distribute(entry, plain, peer) {
-    if (this.root && entry.frame.layer !== AUDIO && !this.acceptCamera(entry.frame.stream)) return;
+    if (this.root && entry.frame.layer & CAMERA_LAYERS && !this.acceptCamera(entry.frame.stream)) return;
+    if (this.root && isShare(entry.frame.layer) && entry.frame.layer !== SHARE_AUDIO) this.shareAt = Date.now();
     if (peer && this.slots[entry.frame.stream] !== this.room.me) this.emit('frame', plain);
     if (this.root || !this.relayed) {
       for (const [key, link] of this.links) {
         if (link.active && key !== this.parent && (this.root || key !== peer)) this.enqueue(link, entry);
       }
     }
-    if (!this.root || !this.room.recordSink || entry.frame.layer === LOW) return;
+    if (!this.root || !this.room.recordSink || !RECORDED.has(entry.frame.layer)) return;
     this.record(entry);
   }
 
@@ -806,7 +849,9 @@ export class RelayMedia {
   leases = new Map();
   redialed = new Map();
 
-  constructor({ transport, relays, log = () => {} }) {
+  /** layers: false makes this node's media links behave like Rocket 0.1.24 (first layers only), for compatibility tests. */
+  constructor({ transport, relays, log = () => {}, layers = true }) {
+    this.layers = layers;
     this.transport = transport;
     this.relays = relays;
     this.log = log;

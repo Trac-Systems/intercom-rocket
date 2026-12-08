@@ -22,6 +22,16 @@ function ReplayTile({ pl, p, main, live, talking }) {
   </div>`;
 }
 
+/** The host's shared screen in a recording: the canvas is always attached, shown while it draws. */
+function ReplayShare({ pl, host, on }) {
+  const c = useRef(null);
+  useEffect(() => { if (!pl?.attachShare || !host) return; pl.attachShare(host.key, c.current); return () => pl.attachShare(host.key, null); }, [pl, host?.key]);
+  return html`<div class="share-stage rp-share" hidden=${!on}>
+    <canvas ref=${c} role="img" aria-label=${'Screen shared by ' + nameOf(host)}></canvas>
+    <div class="vt-cap"><span class="vt-name"><${Icon} n="screen"/><span class="clamp">${nameOf(host)}</span></span></div>
+  </div>`;
+}
+
 export function Replay({ id, query }) {
   const { api } = useApp();
   const sup = useRelaySupport();
@@ -54,9 +64,14 @@ export function Replay({ id, query }) {
   // that followed the speaker froze on the last frame while someone without a camera spoke.)
   const people = r ? stage(r) : [];
   const [cams, setCams] = useState([]);
+  const [shareOn, setShareOn] = useState(false);
   useEffect(() => {
     if (!pl || r?.kind !== 'video' || !pl.videoActive) return;
-    const timer = setInterval(() => { const k = pl.videoActive().sort(); setCams((o) => (o.join() === k.join() ? o : k)); }, 500);
+    const timer = setInterval(() => {
+      const k = pl.videoActive().sort();
+      setCams((o) => (o.join() === k.join() ? o : k));
+      setShareOn(!!pl.shareActive?.());
+    }, 500);
     return () => clearInterval(timer);
   }, [pl, r?.kind]);
   const [main, setMain] = useState(null);
@@ -84,8 +99,9 @@ export function Replay({ id, query }) {
       <h2 class="rp-t">${r.title}</h2>
       <div class="muted sm rp-meta"><${Avatar} p=${r.host} size=${20}/>${nameOf(r.host)} · ${r.startedAt ? whenLabel(r.startedAt) : ''} · ${lengthLabel(dur)}</div>
       ${!ok ? html`<${Empty} title="No recording" sub=${r.record ? 'No peer has this recording right now. Try again later.' : 'This Relay wasn’t recorded.'}/>` : html`
-        ${r.kind === 'video' ? html`<div class=${'vidgrid rp-vid' + (main ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => html`<${ReplayTile} key=${p.key}
-          pl=${pl} p=${p} main=${p.key === main} live=${cams.includes(p.key)} talking=${st.talk.includes(p.key)}/>`)}</div>` : html`
+        ${r.kind === 'video' ? html`<${ReplayShare} pl=${pl} host=${r.host} on=${shareOn}/>
+          <div class=${'vidgrid rp-vid' + (main && !shareOn ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => html`<${ReplayTile} key=${p.key}
+          pl=${pl} p=${p} main=${!shareOn && p.key === main} live=${cams.includes(p.key)} talking=${st.talk.includes(p.key)}/>`)}</div>` : html`
         <div class="rp-stage" role="list" aria-label="Speakers">${people.map((p) => html`<div class="rtile" role="listitem" key=${p.key}>
           <div class=${'t-ring' + (st.talk.includes(p.key) ? ' speaking' : '')} style="--lv:.6"><span class="t-av"><${Avatar} p=${p} size=${48}/></span></div>
           <span class="t-name clamp">${nameOf(p)}</span><span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span></div>`)}</div>`}

@@ -1,18 +1,46 @@
 const HEADER = 12;
-const MAX_FRAME = 192 * 1024 - 36;
-const MAX_SOCKET_BUFFER = 256 * 1024;
+// Voice, 360p and 720p camera frames stay within the size every Rocket version accepts; the newer layers
+// (1080p camera, shared screen and sound) may be larger and are never sent to older versions.
+const LEGACY_FRAME = 192 * 1024 - 36;
+const MAX_FRAME = 512 * 1024 - 36;
+const MAX_SOCKET_BUFFER = 1024 * 1024;
 const AUDIO = 0;
 const LOW = 1;
 const HIGH = 2;
+const FULL = 4;
+const SHARE_AUDIO = 8;
+const SHARE_LOW = 16;
+const SHARE_HIGH = 32;
+const SHARE_FULL = 64;
+const LAYERS = [AUDIO, LOW, HIGH, FULL, SHARE_AUDIO, SHARE_LOW, SHARE_HIGH, SHARE_FULL];
+const SHARE_VIDEO = SHARE_LOW | SHARE_HIGH | SHARE_FULL;
 const KEY = 1;
+const AVC = 2;
+const tierOf = layer => layer & (LOW | SHARE_LOW) ? 1 : layer & (HIGH | SHARE_HIGH) ? 2 : 3;
+const frameLimit = layer => layer <= HIGH ? LEGACY_FRAME : MAX_FRAME;
+/** Playback and canvas id of a person's shared screen or sound, next to their camera and voice under their key. */
+const shareId = key => key + '#share';
 const AUDIO_DECODE = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 };
+// Shared sound is music or a game: stereo, no voice processing, no DTX.
+const SHARE_AUDIO_CODEC = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 };
+const SHARE_AUDIO_ENCODE = { ...SHARE_AUDIO_CODEC, bitrate: 128_000, opus: { format: 'opus', frameDuration: 20_000, usedtx: false } };
+// H.264 in hardware where the computer has it (High profile, level 4.0 = 1080p30), else VP8.
+const AVC_CODEC = 'avc1.640028';
 // No DTX: Chrome's Opus encoder and decoder label packets by counting 20 ms frames, so every packet that is
 // skipped (silence, loss) would shift the timestamps of everything after it. Each packet carries its own capture time.
 const AUDIO_ENCODE = { ...AUDIO_DECODE, bitrate: 32_000, opus: { format: 'opus', frameDuration: 20_000, usedtx: false } };
 const PACKET_MS = 20;
+// Each camera and shared screen goes out in up to three sizes; every viewer gets the best one its connection carries.
+// 360p and 720p camera stay VP8 for viewers on older Rocket versions.
 const VIDEO_ENCODE = [
-  { layer: LOW, width: 640, height: 360, bitrate: 400_000 },
-  { layer: HIGH, width: 1280, height: 720, bitrate: 1_200_000 },
+  { layer: LOW, width: 640, height: 360, bitrate: 400_000, vp8: true },
+  { layer: HIGH, width: 1280, height: 720, bitrate: 1_200_000, vp8: true },
+  { layer: FULL, width: 1920, height: 1080, bitrate: 2_500_000 },
+];
+const SHARE_ENCODE = [
+  { layer: SHARE_LOW, width: 640, height: 360, bitrate: 450_000 },
+  { layer: SHARE_HIGH, width: 1280, height: 720, bitrate: 1_500_000 },
+  { layer: SHARE_FULL, width: 1920, height: 1080, bitrate: 4_000_000 },
 ];
 const SPEAKER_ROLES = new Set(['host', 'cohost', 'speaker']);
 const WORKLET = new URL('./relay-audio-worklet.js', import.meta.url);
@@ -40,7 +68,7 @@ function report(events, error, code = 'media') {
 function mediaError(error, kind) {
   if (!globalThis.isSecureContext) return problem('insecure', 'Media capture requires a secure Rocket origin');
   const policy = document.permissionsPolicy ?? document.featurePolicy;
-  const feature = kind === 'mic' ? 'microphone' : 'camera';
+  const feature = { mic: 'microphone', camera: 'camera', sound: 'microphone', share: 'display-capture' }[kind] ?? 'camera';
   const allowed = policy?.allowsFeature(feature);
   if (globalThis.top !== globalThis && allowed === false) {
     return problem('frame_blocked', 'This frame does not allow access to the ' + feature);
@@ -56,18 +84,19 @@ function readFrame(data) {
   const header = new DataView(data, 0, HEADER);
   const stream = header.getUint8(1);
   const layer = header.getUint8(2);
-  if (header.getUint8(0) !== 1 || stream >= 16 || layer > HIGH) return null;
-  return { stream, layer, keyframe: Boolean(header.getUint8(3) & KEY), tsMs: header.getUint32(8, true),
+  const flags = header.getUint8(3);
+  if (header.getUint8(0) !== 1 || stream >= 16 || !LAYERS.includes(layer) || data.byteLength > frameLimit(layer) + 36) return null;
+  return { stream, layer, keyframe: Boolean(flags & KEY), avc: Boolean(flags & AVC), tsMs: header.getUint32(8, true),
     payload: new Uint8Array(data, HEADER) };
 }
 
-function writeChunk(stream, layer, seq, chunk, timestamp = chunk.timestamp) {
+function writeChunk(stream, layer, seq, chunk, timestamp = chunk.timestamp, avc = false) {
   const data = new ArrayBuffer(HEADER + chunk.byteLength);
   const header = new DataView(data);
   header.setUint8(0, 1);
   header.setUint8(1, stream);
   header.setUint8(2, layer);
-  header.setUint8(3, chunk.type === 'key' ? KEY : 0);
+  header.setUint8(3, (chunk.type === 'key' ? KEY : 0) | (avc ? AVC : 0));
   header.setUint32(4, seq, true);
   header.setUint32(8, Math.round(timestamp / 1000) >>> 0, true);
   chunk.copyTo(new Uint8Array(data, HEADER));
@@ -121,7 +150,7 @@ class Playback {
       this.ctx.resume().catch(error => report(this.events, error, 'autoplay'));
       this.starting = this.ctx.audioWorklet.addModule(WORKLET).then(() => {
         if (this.closed) return;
-        this.mix = new AudioWorkletNode(this.ctx, 'rocket-relay-mix', { numberOfInputs: 0, outputChannelCount: [1] });
+        this.mix = new AudioWorkletNode(this.ctx, 'rocket-relay-mix', { numberOfInputs: 0, outputChannelCount: [2] });
         this.mix.connect(this.ctx.destination);
         this.mix.port.onmessage = ({ data }) => {
           this.delay = data.delay;
@@ -158,11 +187,13 @@ class Playback {
   }
 
   resetKey(key) {
-    closeCodec(this.audio.get(key));
-    closeCodec(this.video.get(key)?.decoder);
-    this.audio.delete(key);
-    this.video.delete(key);
-    this.mix?.port.postMessage({ remove: key });
+    for (const id of [key, shareId(key)]) {
+      closeCodec(this.audio.get(id));
+      closeCodec(this.video.get(id)?.decoder);
+      this.audio.delete(id);
+      this.video.delete(id);
+      this.mix?.port.postMessage({ remove: id });
+    }
   }
 
   attachVideo(key, canvas) {
@@ -184,10 +215,14 @@ class Playback {
     if (!replay && age >= 0 && age < 3000) this.transit = this.transit * 0.85 + age * 0.15;
     frame.timestamp = Math.round((now - age) * 1000);
     if (frame.layer === AUDIO) this.receiveAudio(key, frame);
-    else if (this.canvases.has(key)) this.receiveVideo(key, frame);
+    else if (frame.layer === SHARE_AUDIO) this.receiveAudio(shareId(key), frame, true);
+    else {
+      const id = frame.layer & SHARE_VIDEO ? shareId(key) : key;
+      if (this.canvases.has(id)) this.receiveVideo(id, frame);
+    }
   }
 
-  receiveAudio(key, frame) {
+  receiveAudio(key, frame, stereo = false) {
     if (!this.mix || !globalThis.AudioDecoder) return;
     let decoder = this.audio.get(key);
     if (!decoder || decoder.state === 'closed') {
@@ -208,12 +243,16 @@ class Playback {
             const samples = new Float32Array(audio.numberOfFrames);
             audio.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
             this.writtenAudio++;
-            this.mix.port.postMessage({ key, samples, tsMs }, [samples.buffer]);
+            if (stereo && audio.numberOfChannels > 1) {
+              const right = new Float32Array(audio.numberOfFrames);
+              audio.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
+              this.mix.port.postMessage({ key, samples, right, tsMs }, [samples.buffer, right.buffer]);
+            } else this.mix.port.postMessage({ key, samples, tsMs }, [samples.buffer]);
           } finally { audio.close(); }
         },
       });
       decoder.sent = sent;
-      try { decoder.configure(AUDIO_DECODE); }
+      try { decoder.configure(stereo ? SHARE_AUDIO_CODEC : AUDIO_DECODE); }
       catch (error) {
         closeCodec(decoder);
         report(this.events, error, 'audio_decode');
@@ -230,8 +269,9 @@ class Playback {
   receiveVideo(key, frame) {
     if (!globalThis.VideoDecoder) return;
     let track = this.video.get(key);
-    if (track?.layer === HIGH && frame.layer === LOW && performance.now() - track.last < 350) return;
-    if (!track || track.layer !== frame.layer || track.waiting || track.decoder.state === 'closed') {
+    // The node passes the best size each link carries; while a larger size still arrives, ignore smaller ones.
+    if (track && tierOf(frame.layer) < tierOf(track.layer) && performance.now() - track.last < 350) return;
+    if (!track || track.layer !== frame.layer || track.avc !== frame.avc || track.waiting || track.decoder.state === 'closed') {
       if (!frame.keyframe) return;
       closeCodec(track?.decoder);
       const decoder = new VideoDecoder({
@@ -244,13 +284,13 @@ class Playback {
           } finally { video.close(); }
         },
       });
-      try { decoder.configure({ codec: 'vp8', optimizeForLatency: true }); }
+      try { decoder.configure({ codec: frame.avc ? AVC_CODEC : 'vp8', optimizeForLatency: true }); }
       catch (error) {
         closeCodec(decoder);
         report(this.events, error, 'video_decode');
         return;
       }
-      track = { layer: frame.layer, decoder };
+      track = { layer: frame.layer, avc: frame.avc, decoder };
       this.video.set(key, track);
     }
     if (track.decoder.decodeQueueSize >= 10) {
@@ -320,46 +360,155 @@ async function microphone(playback, stream, send, fail) {
   return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); } };
 }
 
-async function camera(stream, send, fail, preview) {
-  if (!globalThis.VideoEncoder || !globalThis.VideoFrame) throw problem('unsupported', 'This browser cannot encode VP8 video');
+/** Shared sound (a tab, the screen or a sound input): stereo Opus, 128 kbps, no voice processing. */
+async function sharedSound(playback, stream, send, fail) {
+  await playback.start();
+  if (!playback.ctx || !globalThis.AudioEncoder || !globalThis.AudioData) {
+    throw problem('unsupported', 'This browser cannot encode shared sound');
+  }
+  if (!await supports(globalThis.AudioEncoder, SHARE_AUDIO_ENCODE)) throw problem('unsupported', 'This browser cannot encode stereo Opus');
+  const captured = [];
+  const encoder = new AudioEncoder({ error: fail, output: chunk => {
+    const timestamp = captured.shift();
+    if (timestamp !== undefined) send(SHARE_AUDIO, chunk, timestamp);
+  } });
+  encoder.configure(SHARE_AUDIO_ENCODE);
+  const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture-stereo', { channelCount: 2, channelCountMode: 'explicit',
+    outputChannelCount: [1] });
+  const source = playback.ctx.createMediaStreamSource(stream);
+  const origin = clock() - playback.ctx.currentTime * 1000;
+  let paused = false;
+  capture.port.onmessage = ({ data: { samples, right, at } }) => {
+    capture.port.postMessage(null);
+    if (paused || encoder.state !== 'configured' || encoder.encodeQueueSize >= 6) return;
+    const planes = new Float32Array(samples.length * 2);
+    planes.set(samples);
+    planes.set(right, samples.length);
+    const data = new AudioData({ format: 'f32-planar', sampleRate: 48_000, numberOfChannels: 2,
+      numberOfFrames: samples.length, timestamp: Math.round((origin + at * 1000) * 1000), data: planes });
+    if (captured.length >= 64) captured.shift();
+    captured.push(data.timestamp);
+    try { encoder.encode(data); } finally { data.close(); }
+  };
+  source.connect(capture).connect(playback.ctx.destination);
+  return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); }, requestKey() {},
+    /** Muted: nothing is sent, the share keeps running. */
+    pause(on) { paused = !!on; } };
+}
+
+/** The size of a source scaled down (never up) to fit a box, in even pixels. */
+function fit(width, height, box) {
+  const scale = Math.min(1, box.width / width, box.height / height);
+  return { width: Math.max(2, Math.round(width * scale / 2) * 2), height: Math.max(2, Math.round(height * scale / 2) * 2) };
+}
+
+/** H.264 config for this size if the computer encodes it (in hardware first), else VP8. */
+async function videoConfig(size, plan) {
+  const base = { ...size, bitrate: plan.bitrate, framerate: 30, latencyMode: 'realtime' };
+  if (!plan.vp8) {
+    for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
+      const avc = { ...base, codec: AVC_CODEC, avc: { format: 'annexb' }, hardwareAcceleration };
+      if (await supports(globalThis.VideoEncoder, avc)) return avc;
+    }
+  }
+  const vp8 = { ...base, codec: 'vp8' };
+  if (await supports(globalThis.VideoEncoder, vp8)) return vp8;
+  throw problem('unsupported', 'This browser cannot encode video');
+}
+
+/**
+ * Camera or shared screen: one encoder per size (360p, 720p, 1080p), each fitted to the source's shape and never
+ * larger than the source. A size the computer cannot keep up with is dropped; the smaller ones keep going.
+ */
+/**
+ * compose(video): what to encode for this frame, the video itself or a canvas drawn from it (the host's camera in a
+ * corner of the shared screen). The preview shows the same picture.
+ */
+async function videoCapture(stream, send, fail, preview, plans, previewEvery = 1, compose = video => video) {
+  if (!globalThis.VideoEncoder || !globalThis.VideoFrame) throw problem('unsupported', 'This browser cannot encode video');
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
   video.srcObject = stream;
-  const encoders = [];
+  let encoders = [];
   let active = true;
   let callback;
   let interval;
   let lastKey = -Infinity;
   let forceKey = true;
+  let source = '';
+  let configuring = null;
+  let frames = 0;
+  let paused = false;
+  const dropped = new Set();
+  const closeEncoders = () => { for (const { encoder } of encoders) closeCodec(encoder); encoders = []; };
   const close = () => {
     active = false;
     if (callback !== undefined) video.cancelVideoFrameCallback?.(callback);
     clearInterval(interval);
     video.pause();
     video.srcObject = null;
-    for (const encoder of encoders) closeCodec(encoder);
+    closeEncoders();
   };
-  try {
-    for (const { layer, ...dimensions } of VIDEO_ENCODE) {
-      const config = { ...dimensions, codec: 'vp8', framerate: 30, latencyMode: 'realtime' };
-      if (!await supports(globalThis.VideoEncoder, config)) throw problem('unsupported', 'This browser cannot encode VP8 video');
-      const encoder = new VideoEncoder({ error: fail, output: chunk => send(layer, chunk) });
-      encoders.push(encoder);
-      encoder.configure(config);
+  // (Re)build the encoders for the source's current size: a shared window can change shape at any time.
+  async function configure(width, height) {
+    const sizes = [];
+    for (const plan of plans) {
+      if (dropped.has(plan.layer)) continue;
+      const size = fit(width, height, plan);
+      // A larger size that comes out the same as the one below it adds nothing.
+      if (sizes.length && size.width === sizes.at(-1).size.width && size.height === sizes.at(-1).size.height) continue;
+      sizes.push({ plan, size });
     }
+    const configs = await Promise.all(sizes.map(({ plan, size }) => videoConfig(size, plan)));
+    if (!active) return;
+    closeEncoders();
+    encoders = sizes.map(({ plan }, i) => {
+      const avc = configs[i].codec === AVC_CODEC;
+      const entry = { layer: plan.layer, skipped: 0, since: performance.now() };
+      entry.encoder = new VideoEncoder({ error: fail, output: chunk => send(plan.layer, chunk, chunk.timestamp, avc) });
+      entry.encoder.configure(configs[i]);
+      return entry;
+    });
+    forceKey = true;
+  }
+  try {
     await video.play();
+    source = video.videoWidth + 'x' + video.videoHeight;
+    await configure(video.videoWidth || 1280, video.videoHeight || 720);
   } catch (error) { close(); throw error; }
   function encode() {
-    if (!active || video.readyState < 2 || encoders.some(encoder => encoder.state !== 'configured')) return;
-    if (encoders.some(encoder => encoder.encodeQueueSize >= 4)) return;
-    preview(video);
+    if (!active || video.readyState < 2 || configuring) return;
+    const size = video.videoWidth + 'x' + video.videoHeight;
+    if (size !== source && video.videoWidth && video.videoHeight) {
+      source = size;
+      configuring = configure(video.videoWidth, video.videoHeight).catch(fail).finally(() => { configuring = null; });
+      return;
+    }
+    if (!encoders.length || encoders.some(({ encoder }) => encoder.state !== 'configured')) return;
+    const image = compose(video);
+    if (++frames % previewEvery === 0) preview(image);
+    if (paused) return;
     const now = clock();
     const keyFrame = forceKey || now - lastKey >= 2000;
     if (keyFrame) { lastKey = now; forceKey = false; }
-    const frame = new VideoFrame(video, { timestamp: Math.round(now * 1000) });
-    try { for (const encoder of encoders) encoder.encode(frame, { keyFrame }); }
-    finally { frame.close(); }
+    const frame = new VideoFrame(image, { timestamp: Math.round(now * 1000) });
+    try {
+      for (const entry of encoders) {
+        // A busy encoder skips this frame (a missed key frame is asked again); one that stays busy is dropped.
+        if (entry.encoder.encodeQueueSize >= 4) {
+          if (keyFrame) forceKey = true;
+          if (++entry.skipped > 45 && entry !== encoders[0] && performance.now() - entry.since < 5000) {
+            dropped.add(entry.layer);
+            closeCodec(entry.encoder);
+            encoders = encoders.filter(other => other !== entry);
+          }
+          continue;
+        }
+        if (performance.now() - entry.since >= 5000) { entry.since = performance.now(); entry.skipped = 0; }
+        entry.encoder.encode(frame, { keyFrame });
+      }
+    } finally { frame.close(); }
   }
   if (video.requestVideoFrameCallback) {
     const next = () => {
@@ -368,7 +517,61 @@ async function camera(stream, send, fail, preview) {
     };
     callback = video.requestVideoFrameCallback(next);
   } else interval = setInterval(encode, 1000 / 30);
-  return { close, requestKey() { forceKey = true; } };
+  return { close, requestKey() { forceKey = true; },
+    /** Muted: the preview goes on, nothing is encoded; the next frame after it is a key frame. */
+    pause(on) { if (paused && !on) forceKey = true; paused = !!on; } };
+}
+
+const PIP_SIZES = { s: 0.2, m: 0.28, l: 0.4 };
+
+/** Draws the shared screen with the host's camera in a corner (pip = { corner: 'tl'|'tr'|'bl'|'br', size: 's'|'m'|'l' }). */
+function pipComposer(camera, pip) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const face = document.createElement('video');
+  face.muted = true;
+  face.playsInline = true;
+  let current = null;
+  const compose = screen => {
+    const stream = camera();
+    if (!stream || !ctx) {
+      if (current) { face.srcObject = null; current = null; }
+      return screen;
+    }
+    if (current !== stream) {
+      current = stream;
+      face.srcObject = stream;
+      face.play().catch(() => {});
+    }
+    const w = screen.videoWidth;
+    const h = screen.videoHeight;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    ctx.drawImage(screen, 0, 0, w, h);
+    if (face.readyState >= 2 && face.videoWidth) {
+      const { corner, size } = pip();
+      const cw = Math.round(w * (PIP_SIZES[size] ?? PIP_SIZES.m));
+      const ch = Math.round(cw * face.videoHeight / face.videoWidth);
+      const margin = Math.round(Math.min(w, h) * 0.025);
+      const x = corner?.[1] === 'l' ? margin : w - cw - margin;
+      const y = corner?.[0] === 't' ? margin : h - ch - margin;
+      const r = Math.round(cw * 0.05);
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect?.(x, y, cw, ch, r) ?? ctx.rect(x, y, cw, ch);
+      ctx.clip();
+      ctx.drawImage(face, x, y, cw, ch);
+      ctx.restore();
+      ctx.lineWidth = Math.max(2, Math.round(w / 640));
+      ctx.strokeStyle = 'rgba(255,255,255,.55)';
+      ctx.beginPath();
+      ctx.roundRect?.(x, y, cw, ch, r) ?? ctx.rect(x, y, cw, ch);
+      ctx.stroke();
+    }
+    return canvas;
+  };
+  compose.close = () => { face.srcObject = null; };
+  return compose;
 }
 
 function parseText(data) {
@@ -378,10 +581,13 @@ function parseText(data) {
 
 export function createRelayEngine({ api }) {
   const events = emitter();
-  const state = { relayId: null, mic: false, camera: false, status: 'ended' };
+  // share: false | 'screen' | 'sound'. shareParts: what the share carries, true = on, false = muted, null = none.
+  // pip: the host's camera in a corner of the shared screen (one video for everyone); pipActive while it is drawn there.
+  const state = { relayId: null, mic: false, camera: false, share: false, shareParts: null,
+    pip: { on: true, corner: 'br', size: 'm' }, pipActive: false, status: 'ended' };
   const tracks = {};
   const device = {};
-  const captureRevision = { mic: 0, camera: 0 };
+  const captureRevision = { mic: 0, camera: 0, share: 0 };
   const previewCanvases = new Map();
   let membership = Promise.resolve();
   let joined;
@@ -416,10 +622,48 @@ export function createRelayEngine({ api }) {
     for (const mediaTrack of track?.stream.getTracks() ?? []) mediaTrack.stop();
     state[kind] = false;
     if (kind === 'mic' && playback) playback.localLevel = null;
-    if (kind === 'camera' && playback) {
-      const canvas = playback.canvases.get(playback.slots[playback.localSlot]);
+    if (kind !== 'mic' && playback) {
+      const key = playback.slots[playback.localSlot];
+      const canvas = playback.canvases.get(kind === 'share' ? shareId(key) : key);
       canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     }
+    if (kind === 'share') state.shareParts = null;
+    if (kind !== 'mic') syncPip();
+    if (kind === 'share' && track) events.emit('share', false);
+  }
+
+  const pipActive = () => state.pip.on && !!tracks.camera && state.shareParts?.picture === true;
+
+  /** The camera goes into the shared screen's corner: its own stream pauses (no second copy of the same face). */
+  function syncPip() {
+    const active = pipActive();
+    tracks.camera?.encoder.pause?.(active);
+    if (active === state.pipActive) return;
+    state.pipActive = active;
+    events.emit('share', state.share);
+  }
+
+  /** Host: turn the shared picture or sound off and on without stopping the share. */
+  function setShareParts(next = {}) {
+    if (!state.shareParts) return;
+    for (const part of ['picture', 'sound']) {
+      if (typeof next[part] !== 'boolean' || state.shareParts[part] === null) continue;
+      state.shareParts = { ...state.shareParts, [part]: next[part] };
+      tracks.share?.encoder.parts?.[part === 'picture' ? 'video' : 'sound']?.pause(!next[part]);
+    }
+    syncPip();
+    events.emit('share', state.share);
+  }
+
+  /** Host: where the camera sits in the shared screen. on: false sends it as its own video instead. */
+  function setPip(next = {}) {
+    const pip = { ...state.pip };
+    if (typeof next.on === 'boolean') pip.on = next.on;
+    if (['tl', 'tr', 'bl', 'br'].includes(next.corner)) pip.corner = next.corner;
+    if (Object.hasOwn(PIP_SIZES, next.size)) pip.size = next.size;
+    state.pip = pip;
+    syncPip();
+    events.emit('share', state.share);
   }
 
   function leave() {
@@ -429,6 +673,7 @@ export function createRelayEngine({ api }) {
     clearInterval(statusTimer);
     stopCapture('mic');
     stopCapture('camera');
+    stopCapture('share');
     socket?.close();
     socket = null;
     playback?.close();
@@ -446,6 +691,7 @@ export function createRelayEngine({ api }) {
     playback.target(joined.me.role);
     if (!SPEAKER_ROLES.has(joined.me.role) || joined.me.muted) stopCapture('mic');
     if (!SPEAKER_ROLES.has(joined.me.role)) stopCapture('camera');
+    if (joined.me.role !== 'host') stopCapture('share');
   }
 
   async function refreshRole(id, serial) {
@@ -459,8 +705,9 @@ export function createRelayEngine({ api }) {
     if (serial !== generation) return;
     joined = result.relay;
     playback.target(joined.me?.role);
-    const [audio, video] = await Promise.all([
+    const [audio, video, avc] = await Promise.all([
       supports(globalThis.AudioDecoder, AUDIO_DECODE), supports(globalThis.VideoDecoder, { codec: 'vp8' }),
+      supports(globalThis.VideoDecoder, { codec: AVC_CODEC }),
     ]);
     if (serial !== generation) return;
     if (!audio && !attempt) report(events, problem('unsupported', 'This browser cannot decode Opus Relay audio'));
@@ -479,10 +726,12 @@ export function createRelayEngine({ api }) {
         clearTimeout(expire);
         if (serial !== generation) { ws.close(); return resolve(); }
         opened = true;
-        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, codecs: [
-          ...(audio ? ['opus'] : []), ...(video ? ['vp8'] : []),
+        // share: this page plays shared screens and sound, and 1080p (the node then asks for the newer layers).
+        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, share: true, codecs: [
+          ...(audio ? ['opus'] : []), ...(video ? ['vp8'] : []), ...(avc ? ['h264'] : []),
         ] } }));
         tracks.camera?.encoder.requestKey();
+        tracks.share?.encoder.requestKey();
         resolve();
       };
       ws.onmessage = ({ data }) => {
@@ -492,7 +741,7 @@ export function createRelayEngine({ api }) {
         if (!event) return;
         if (event.type === 'level') {
           if (event.status) updateStatus(event.status);
-          if (event.keyreq) tracks.camera?.encoder.requestKey();
+          if (event.keyreq) { tracks.camera?.encoder.requestKey(); tracks.share?.encoder.requestKey(); }
           return;
         }
         if (event.relay !== id) return;
@@ -554,64 +803,135 @@ export function createRelayEngine({ api }) {
     }
   }
 
-  async function capture(kind, on) {
+  /** The stream to share: the screen, a window or a tab (with its sound), only a tab's sound, or a sound input. */
+  async function shareStream(source) {
+    const support = navigator.mediaDevices;
+    if (source?.device) {
+      if (!support?.getUserMedia) throw mediaError(undefined, 'sound');
+      try {
+        return await support.getUserMedia({ audio: { deviceId: { exact: source.device }, channelCount: { ideal: 2 },
+          echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      } catch (error) { throw mediaError(error, 'sound'); }
+    }
+    if (!support?.getDisplayMedia) throw problem('unsupported', 'This browser cannot share a screen');
+    const sound = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false };
+    let stream;
+    try {
+      stream = await support.getDisplayMedia({
+        video: source === 'sound' ? true : { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 30 } },
+        audio: sound, systemAudio: 'include', selfBrowserSurface: 'exclude', surfaceSwitching: 'include',
+        ...(source === 'sound' && { preferCurrentTab: false }),
+      });
+    } catch (error) {
+      if (error?.name === 'NotAllowedError' && globalThis.isSecureContext &&
+          (document.permissionsPolicy ?? document.featurePolicy)?.allowsFeature('display-capture') !== false) {
+        throw problem('cancelled', 'Sharing was cancelled');
+      }
+      throw mediaError(error, 'share');
+    }
+    if (source === 'sound') {
+      for (const track of stream.getVideoTracks()) { track.stop(); stream.removeTrack(track); }
+      if (!stream.getAudioTracks().length) throw problem('nosound', 'The shared tab or screen has no sound');
+    }
+    return stream;
+  }
+
+  async function capture(kind, on, source) {
     if (!on) return stopCapture(kind);
-    if (state[kind]) return;
+    if (state[kind] && kind !== 'share') return;
     const serial = generation;
     if (joined && !SPEAKER_ROLES.has(joined.me?.role)) {
       await refreshRole(state.relayId, serial).catch(() => {});
     }
     if (serial !== generation) return;
-    if (!SPEAKER_ROLES.has(joined?.me?.role) || kind === 'camera' && joined?.kind !== 'video') {
-      throw problem('forbidden', 'Speaker role is required');
+    if (kind === 'share' ? joined?.me?.role !== 'host' || source === 'screen' && joined?.kind !== 'video'
+      : !SPEAKER_ROLES.has(joined?.me?.role) || kind === 'camera' && joined?.kind !== 'video') {
+      throw problem('forbidden', kind === 'share' ? 'Only the host can share' : 'Speaker role is required');
     }
-    const revision = ++captureRevision[kind];
+    let revision;
     const currentPlayback = playback;
-    const support = navigator.mediaDevices;
-    if (!support?.getUserMedia) throw mediaError(undefined, kind);
-    const chosen = device[kind] ?? prefs[kind];
-    const deviceId = chosen ? { exact: chosen } : undefined;
-    const options = kind === 'mic' ? { audio: { deviceId, channelCount: 1,
-      echoCancellation: prefs.echoCancellation ?? true, noiseSuppression: prefs.noiseSuppression ?? true,
-      autoGainControl: prefs.autoGainControl ?? true } } : { video: { deviceId, width: { ideal: 1280, max: 1280 },
-      height: { ideal: 720, max: 720 }, frameRate: { ideal: 30, max: 30 }, resizeMode: 'crop-and-scale' } };
     let stream;
-    try { stream = await support.getUserMedia(options); }
-    catch (error) {
-      // A camera that cannot be scaled to 720p: take its nearest mode and let the encoder scale.
-      if (kind !== 'camera' || error?.name !== 'OverconstrainedError') throw mediaError(error, kind);
-      try { stream = await support.getUserMedia({ video: { deviceId, width: { ideal: 1280 }, height: { ideal: 720 },
-        frameRate: { ideal: 30 } } }); }
-      catch (retryError) { throw mediaError(retryError, kind); }
+    if (kind === 'share') {
+      // The current share keeps going while the picker is open; a new one replaces it.
+      const before = captureRevision.share;
+      stream = await shareStream(source);
+      if (before !== captureRevision.share || serial !== generation || currentPlayback !== playback) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      if (state.share) stopCapture('share');
+      revision = ++captureRevision.share;
+    } else {
+      revision = ++captureRevision[kind];
+      const support = navigator.mediaDevices;
+      if (!support?.getUserMedia) throw mediaError(undefined, kind);
+      const chosen = device[kind] ?? prefs[kind];
+      const deviceId = chosen ? { exact: chosen } : undefined;
+      const options = kind === 'mic' ? { audio: { deviceId, channelCount: 1,
+        echoCancellation: prefs.echoCancellation ?? true, noiseSuppression: prefs.noiseSuppression ?? true,
+        autoGainControl: prefs.autoGainControl ?? true } } : { video: { deviceId, width: { ideal: 1920, max: 1920 },
+        height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 30, max: 30 }, resizeMode: 'crop-and-scale' } };
+      try { stream = await support.getUserMedia(options); }
+      catch (error) {
+        // A camera that cannot be scaled to its best size: take its nearest mode and let the encoder scale.
+        if (kind !== 'camera' || error?.name !== 'OverconstrainedError') throw mediaError(error, kind);
+        try { stream = await support.getUserMedia({ video: { deviceId, width: { ideal: 1920 }, height: { ideal: 1080 },
+          frameRate: { ideal: 30 } } }); }
+        catch (retryError) { throw mediaError(retryError, kind); }
+      }
     }
     let encoder;
     try {
-      const send = (layer, chunk, timestamp) => {
+      const send = (layer, chunk, timestamp, avc = false) => {
         if (currentPlayback !== playback || revision !== captureRevision[kind] || currentPlayback.localSlot < 0 ||
-            !socketOpen(socket) || chunk.byteLength + HEADER > MAX_FRAME) return;
+            !socketOpen(socket) || chunk.byteLength + HEADER > frameLimit(layer)) return;
         if (socket.bufferedAmount + chunk.byteLength + HEADER > MAX_SOCKET_BUFFER) {
-          if (layer) tracks.camera?.encoder.requestKey();
+          if (layer !== AUDIO && layer !== SHARE_AUDIO) tracks[kind]?.encoder.requestKey();
           return;
         }
-        socket.send(writeChunk(currentPlayback.localSlot, layer, sequence++, chunk, timestamp));
+        socket.send(writeChunk(currentPlayback.localSlot, layer, sequence++, chunk, timestamp, avc));
       };
       const fail = error => {
         if (revision !== captureRevision[kind]) return;
         stopCapture(kind);
-        report(events, error, kind === 'mic' ? 'audio_encode' : 'video_encode');
+        report(events, error, kind === 'mic' ? 'audio_encode' : kind === 'share' ? 'share_encode' : 'video_encode');
       };
       if (revision !== captureRevision[kind]) return;
-      const preview = video => {
-        const { canvases, slots, localSlot } = currentPlayback;
-        drawVideo(canvases.get(slots[localSlot]), video, video.videoWidth, video.videoHeight);
+      const preview = id => image => {
+        drawVideo(currentPlayback.canvases.get(id()), image, image.videoWidth || image.width, image.videoHeight || image.height);
       };
-      encoder = kind === 'mic' ? await microphone(currentPlayback, stream, send, fail) : await camera(stream, send, fail, preview);
+      const ownKey = () => currentPlayback.slots[currentPlayback.localSlot];
+      if (kind === 'mic') encoder = await microphone(currentPlayback, stream, send, fail);
+      else if (kind === 'camera') encoder = await videoCapture(stream, send, fail, preview(ownKey), VIDEO_ENCODE);
+      else {
+        const parts = {};
+        const compose = pipComposer(() => (pipActive() ? tracks.camera?.stream : null), () => state.pip);
+        encoder = {
+          parts,
+          close() { parts.sound?.close(); parts.video?.close(); compose.close(); },
+          requestKey() { parts.sound?.requestKey(); parts.video?.requestKey(); },
+        };
+        try {
+          if (stream.getAudioTracks().length) parts.sound = await sharedSound(currentPlayback, new MediaStream(stream.getAudioTracks()), send, fail);
+          if (stream.getVideoTracks().length) {
+            parts.video = await videoCapture(new MediaStream(stream.getVideoTracks()), send, fail,
+              preview(() => shareId(ownKey())), SHARE_ENCODE, 2, compose);
+          }
+        } catch (error) { encoder.close(); encoder = null; throw error; }
+      }
       if (revision !== captureRevision[kind]) return;
       tracks[kind] = { stream, encoder };
-      for (const track of stream.getTracks()) track.addEventListener('ended', () => {
+      // A share ends with its video (Chrome's "Stop sharing"); sound-only shares end with their sound.
+      const ending = kind === 'share' && stream.getVideoTracks().length ? stream.getVideoTracks() : stream.getTracks();
+      for (const track of ending) track.addEventListener('ended', () => {
         if (revision === captureRevision[kind]) stopCapture(kind);
       });
-      state[kind] = true;
+      state[kind] = kind === 'share' ? (stream.getVideoTracks().length ? 'screen' : 'sound') : true;
+      if (kind === 'share') {
+        state.shareParts = { picture: stream.getVideoTracks().length ? true : null, sound: stream.getAudioTracks().length ? true : null };
+      }
+      syncPip();
+      if (kind !== 'mic') events.emit('share', state.share);
     } finally {
       if (!state[kind] || tracks[kind]?.stream !== stream) {
         encoder?.close();
@@ -619,6 +939,7 @@ export function createRelayEngine({ api }) {
       }
     }
   }
+
 
   async function devices() {
     const list = await globalThis.navigator?.mediaDevices?.enumerateDevices() ?? [];
@@ -651,10 +972,17 @@ export function createRelayEngine({ api }) {
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
   const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames },
-    delayMs: Math.round(playback?.delay ?? 0) });
+    audioStreams: [...(playback?.audio.keys() ?? [])], delayMs: Math.round(playback?.delay ?? 0) });
 
-  return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on), devices, useDevice,
-    attachVideo, on: events.on, state, replay, stats };
+  return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
+    /** Host only. source: 'screen' (screen, window or tab, with its sound), 'sound' (only a tab's or the screen's
+     * sound) or { device } (a sound input such as a loopback device). setShare(false) stops sharing. */
+    setShare: (on, source = 'screen') => capture('share', on, source),
+    setShareParts, setPip,
+    devices, useDevice, attachVideo,
+    /** Draw a person's shared screen; detach with attachShare(key, null). */
+    attachShare: (key, canvas) => attachVideo(shareId(key), canvas),
+    on: events.on, state, replay, stats };
 }
 
 function createPlayer(api, id, leaveLive) {
@@ -745,12 +1073,19 @@ function createPlayer(api, id, leaveLive) {
     /** People whose video drew a frame in the last 2.5 s (a recording has no camera presence). */
     videoActive() {
       const now = performance.now();
-      return Object.entries(playback?.videoAt ?? {}).filter(([, at]) => now - at < 2500).map(([key]) => key);
+      return Object.entries(playback?.videoAt ?? {}).filter(([key, at]) => !key.endsWith('#share') && now - at < 2500).map(([key]) => key);
     },
     attachVideo(key, canvas) {
       if (canvas) canvases.set(key, canvas);
       else canvases.delete(key);
       playback?.attachVideo(key, canvas);
+    },
+    attachShare(key, canvas) { this.attachVideo(shareId(key), canvas); },
+    /** The person whose shared screen drew a frame in the last 2.5 s, or null. */
+    shareActive() {
+      const now = performance.now();
+      const id = Object.entries(playback?.videoAt ?? {}).find(([id, at]) => id.endsWith('#share') && now - at < 2500)?.[0];
+      return id ? id.slice(0, -'#share'.length) : null;
     },
   };
 }

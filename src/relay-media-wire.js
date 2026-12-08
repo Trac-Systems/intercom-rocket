@@ -4,12 +4,40 @@ import sodium from 'sodium-native';
 
 export const PROTOCOL = 'rocket-relay-media/1';
 export const HEADER_BYTES = 12;
-export const MAX_FRAME_BYTES = 192 * 1024;
+// Frames of the first layers (voice, 360p and 720p camera) stay within the size every Rocket version accepts.
+// The newer layers (1080p camera, shared screen and sound) may be larger: older nodes drop them unread.
+export const LEGACY_FRAME_BYTES = 192 * 1024;
+export const MAX_FRAME_BYTES = 512 * 1024;
 export const AUDIO = 0;
 export const LOW = 1;
 export const HIGH = 2;
+export const FULL = 4;
+export const SHARE_AUDIO = 8;
+export const SHARE_LOW = 16;
+export const SHARE_HIGH = 32;
+export const SHARE_FULL = 64;
+export const LAYERS = [AUDIO, LOW, HIGH, FULL, SHARE_AUDIO, SHARE_LOW, SHARE_HIGH, SHARE_FULL];
+export const LEGACY_LAYERS = LOW | HIGH;
+export const CAMERA_LAYERS = LOW | HIGH | FULL;
+export const SHARE_VIDEO_LAYERS = SHARE_LOW | SHARE_HIGH | SHARE_FULL;
+export const SHARE_LAYERS = SHARE_AUDIO | SHARE_VIDEO_LAYERS;
+export const ALL_LAYERS = CAMERA_LAYERS | SHARE_LAYERS;
 export const STREAM_MAP = 255;
 export const KEY = 1;
+// The chunk is H.264 (Annex B); without it, video is VP8. Only the newer video layers may carry it.
+export const AVC = 2;
+export const isAudio = layer => layer === AUDIO || layer === SHARE_AUDIO;
+export const isVideo = layer => layer !== AUDIO && (layer & (CAMERA_LAYERS | SHARE_VIDEO_LAYERS)) === layer;
+export const isShare = layer => (layer & SHARE_LAYERS) !== 0;
+export const isLegacy = layer => layer <= HIGH;
+/** 1 = 360p, 2 = 720p, 3 = 1080p; 0 for sound. */
+export const tierOf = layer => layer & (LOW | SHARE_LOW) ? 1 : layer & (HIGH | SHARE_HIGH) ? 2 : layer & (FULL | SHARE_FULL) ? 3 : 0;
+/** The video layer of the same family (camera or shared screen) at a tier. */
+export const layerAt = (layer, tier) => (layer & SHARE_VIDEO_LAYERS ? SHARE_LOW : LOW) << (tier - 1);
+/** A subscription for a node that only knows the first layers: a 1080p wish becomes 720p, shares are dropped. */
+export const legacyLayers = layer => (layer & LEGACY_LAYERS) | (layer & FULL ? HIGH : 0);
+/** One number per (stream, layer), for maps of tracks. */
+export const trackOf = frame => frame.stream * 128 + frame.layer;
 export const MAX_STREAMS = 16;
 export const MAX_BATCH = 32;
 const PREFIX_BYTES = 16;
@@ -33,16 +61,18 @@ const header = {
   },
 };
 
-function valid(frame) {
-  return frame.version === 1 && (frame.stream < MAX_STREAMS && frame.layer <= HIGH ||
-    frame.stream === STREAM_MAP && frame.layer === STREAM_MAP) && (frame.flags & ~KEY) === 0;
+function valid(frame, bytes) {
+  if (frame.version !== 1) return false;
+  if (frame.stream === STREAM_MAP) return frame.layer === STREAM_MAP && (frame.flags & ~KEY) === 0 && bytes <= LEGACY_FRAME_BYTES;
+  if (frame.stream >= MAX_STREAMS || !LAYERS.includes(frame.layer)) return false;
+  if (isLegacy(frame.layer)) return (frame.flags & ~KEY) === 0 && bytes <= LEGACY_FRAME_BYTES;
+  return (frame.flags & ~(KEY | (isVideo(frame.layer) ? AVC : 0))) === 0 && bytes <= MAX_FRAME_BYTES;
 }
 
 export function encodeFrame({ stream, layer, seq, tsMs, flags = 0, payload }) {
   const values = { version: 1, stream, layer, seq, tsMs, flags };
   if (![stream, layer, seq, tsMs, flags].every(n => Number.isInteger(n) && n >= 0) ||
-      !valid(values) || seq > 0xffffffff || tsMs > 0xffffffff ||
-      !payload?.byteLength || payload.byteLength + HEADER_BYTES > MAX_FRAME_BYTES) {
+      !payload?.byteLength || !valid(values, payload.byteLength + HEADER_BYTES) || seq > 0xffffffff || tsMs > 0xffffffff) {
     throw new RangeError('Invalid Relay frame');
   }
   return Buffer.concat([c.encode(header, values), payload]);
@@ -51,7 +81,7 @@ export function encodeFrame({ stream, layer, seq, tsMs, flags = 0, payload }) {
 export function decodeFrame(wire) {
   if (wire?.length <= HEADER_BYTES || wire?.length > MAX_FRAME_BYTES || !Buffer.isBuffer(wire)) return null;
   const frame = c.decode(header, wire.subarray(0, HEADER_BYTES));
-  if (!valid(frame)) return null;
+  if (!valid(frame, wire.length)) return null;
   return { ...frame, payload: wire.subarray(HEADER_BYTES) };
 }
 
