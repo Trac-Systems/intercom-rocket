@@ -122,6 +122,14 @@ const SURFACES = [
     await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage');
     await pg.getByRole('button', { name: 'Add sound' }).click(); await pg.getByRole('menuitemradio', { name: 'USB Podcast Mic' }).click();
     await pg.getByRole('button', { name: 'Choose the sound' }).click(); await pg.waitForSelector('.pop .menu'); await pg.waitForTimeout(300); }],
+  ['room-host-share-sound-help', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video');
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage');
+    await pg.getByRole('button', { name: 'Add sound' }).click(); await pg.getByRole('menuitem', { name: 'How to add a game’s sound' }).click();
+    await pg.waitForSelector('.snd-help'); await pg.waitForTimeout(300); }],
+  ['room-host-share-sound-help-win', async (pg, env) => { await startOwn(pg, env, 'Speedrun night: level 3', 'video');
+    await pg.locator('.room-bar .rb.share').click(); await pg.getByRole('menuitem', { name: 'Screen, window or tab' }).click(); await pg.waitForSelector('.share-stage');
+    await pg.getByRole('button', { name: 'Add sound' }).click(); await pg.getByRole('menuitem', { name: 'How to add a game’s sound' }).click();
+    await pg.getByRole('tab', { name: 'Windows' }).click(); await pg.waitForTimeout(300); }],
   ['room-host-sharing-sound', async (pg, env) => { await startOwn(pg, env, 'Listening party: new album'); await pg.locator('.room-bar .rb.share').click();
     await pg.getByRole('menuitem', { name: 'Only a tab’s sound' }).click(); await pg.waitForSelector('.share-note'); }],
   ['room-video-shared-screen', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage'); await pg.waitForTimeout(700); }],

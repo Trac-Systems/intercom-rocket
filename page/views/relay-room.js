@@ -191,13 +191,47 @@ function useInputs() {
 /** Host, during a screen share: take the sound from a sound input (a game through a loopback device). */
 function SoundFrom({ s, none }) {
   const [inputs, load] = useInputs();
+  const [help, setHelp] = useState(null);
   const btn = none ? html`<${Icon} n="plus"/><span>Add sound</span>` : html`<${Icon} n="down"/>`;
-  return html`<${Pop} label=${none ? 'Add sound' : 'Choose the sound'} tip=${none ? null : 'Choose the sound'} cls="share-tg" start onOpen=${load} btn=${btn}>${(close) => html`<div class="menu" role="menu">
+  return html`<${Pop} label=${none ? 'Add sound' : 'Choose the sound'} tip=${none ? null : 'Choose the sound'} cls="share-tg" start pcls="snd-pop"
+      onOpen=${() => { setHelp(null); load(); }} btn=${btn}>${(close) => help ? html`<${SoundHelp} os=${help} setOs=${setHelp}/>` : html`<div class="menu" role="menu">
     <div class="menu-h">Sound from</div>
     ${inputs.map((m, i) => html`<button role="menuitemradio" aria-checked=${s.shareSound === m.id} key=${m.id} onClick=${() => { close(false); setShareSound(m.id); }}>
       <${Icon} n=${s.shareSound === m.id ? 'check' : 'sound'}/><span class="clamp">${m.label || 'Sound input ' + (i + 1)}</span></button>`)}
     ${inputs.length === 0 && html`<button role="menuitem" disabled>No sound inputs</button>`}
+    <button role="menuitem" class="snd-how" onClick=${() => setHelp(ownOs())}><${Icon} n="info"/>How to add a game’s sound</button>
   </div>`}<//>`;
+}
+
+/** The streamer's system, to open the matching steps first. */
+function ownOs() {
+  const p = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '').toLowerCase();
+  return p.includes('win') ? 'win' : p.includes('mac') ? 'mac' : p.includes('linux') || p.includes('cros') ? 'linux' : 'mac';
+}
+
+const ext = (href, text) => html`<a href=${href} target="_blank" rel="noopener noreferrer">${text}</a>`;
+const SOUND_HELP = {
+  mac: ['Mac', () => html`<ol>
+    <li>Install ${ext('https://existential.audio/blackhole/', 'BlackHole 2ch')} (free).</li>
+    <li>Set the game’s sound output to BlackHole 2ch, in the game or in System Settings › Sound › Output.</li>
+    <li>Pick BlackHole 2ch under Add sound.</li></ol>
+    <p>To hear the game yourself too: in Audio MIDI Setup, make a Multi-Output Device with your speakers and BlackHole 2ch, and use it as the output.</p>`],
+  win: ['Windows', () => html`<p>Easiest: share the Entire screen and turn on “Also share system audio”.</p>
+    <p>Only one window:</p><ol>
+    <li>Install ${ext('https://vb-audio.com/Cable/', 'VB-CABLE')} (free).</li>
+    <li>Set the game’s sound output to CABLE Input.</li>
+    <li>Pick CABLE Output under Add sound.</li></ol>`],
+  linux: ['Linux', () => html`<p>Nothing to install: pick “Monitor of …” under Add sound. It is what your speakers play.</p>`],
+};
+
+/** Steps per system for getting a game's sound into a sound input. Only the streamer needs them. */
+function SoundHelp({ os, setOs }) {
+  return html`<div class="snd-help">
+    <div class="seg" role="tablist" aria-label="System">${Object.entries(SOUND_HELP).map(([k, [label]]) => html`<button key=${k} role="tab"
+      aria-selected=${os === k} class=${os === k ? 'on' : ''} onClick=${() => setOs(k)}>${label}</button>`)}</div>
+    <div class="snd-steps" role="tabpanel">${SOUND_HELP[os][1]()}</div>
+    <p class="snd-note">Only you need this. Viewers hear the sound without installing anything.</p>
+  </div>`;
 }
 
 const CORNERS = [['tl', 'Top left'], ['tr', 'Top right'], ['bl', 'Bottom left'], ['br', 'Bottom right']];
