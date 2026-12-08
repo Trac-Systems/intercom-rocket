@@ -73,7 +73,8 @@ export function addRelays(w, change) {
       ...(r.startsAt && { startsAt: r.startsAt }), ...(r.startedAt && { startedAt: r.startedAt }), ...(r.endedAt && { endedAt: r.endedAt }),
       record: r.record, allowAgentComments: r.allowAgentComments, speakRequests: r.speakRequests,
       ...(r.post && { post: r.post }), pinned: r.pinned, reminder: r.reminder, reminderCount: r.reminderCount,
-      me: { key: me, role, requested: r.requested, muted: r.muted.has(me), camera: r.camera.has(me), invited: r.invited.has(me), keeping: r.keeping, removed: r.removed.has(me) },
+      me: { key: me, role, requested: r.requested, muted: r.muted.has(me), camera: r.camera.has(me), invited: r.invited.has(me), keeping: r.keeping, removed: r.removed.has(me),
+        ...(role === 'listener' && r.backstage && { backstage: true }) },
       ...(r.recording && { recording: { ...r.recording, kept: r.keeping } }),
       // Not in contract §1 yet (O1 report): `me.key` above, `muted`/`camera` on stage people, the host's request queue.
       ...(mod(r) && { requests: r.requests.map((k) => person(k, r)) }),
@@ -268,6 +269,20 @@ export function addRelays(w, change) {
       r.requested = !!a.on; touched(r, 'request', { key: me, on: !!a.on });
       return { relay: view(r) };
     },
+    // Like the node: a speaker or co-host leaves the stage; a co-host who left comes back without asking.
+    relay_stage(a) {
+      const r = get(a.id); live(r);
+      const role = roleOf(r, me);
+      if (!a.on) {
+        if (role !== 'speaker' && role !== 'cohost') throw E(409, 'conflict', 'You are not on stage');
+        stageOff(r, me); r.backstage = role === 'cohost';
+        if (!r.listeners.includes(me)) r.listeners.unshift(me);
+      } else {
+        if (role !== 'listener' || !r.backstage) throw E(403, 'forbidden', 'Request to speak instead');
+        r.backstage = false; r.listeners = r.listeners.filter((k) => k !== me); r.cohosts.push(me);
+      }
+      touched(r); return { relay: view(r) };
+    },
     relay_role(a) {
       const r = get(a.id); needMod(r); live(r);
       if (a.role === 'cohost' && roleOf(r, me) !== 'host') throw E(403, 'forbidden', 'Only the host can make co-hosts');
@@ -385,6 +400,7 @@ export function addRelays(w, change) {
       push(id, { type: 'comment', comment: commentsOf(r).find((x) => x.id === p.id) }); change('feed');
     },
     relay_dev_touch(id) { touched(relays.get(id)); },
+    relay_dev_cohost_me(id) { const r = relays.get(id); r.listeners = r.listeners.filter((k) => k !== me); stageOff(r, me); r.cohosts.push(me); touched(r); },
     relay_dev_mute_me(id) { const r = relays.get(id); r.muted.add(me); touched(r); },
     relay_dev_end(id) { const r = relays.get(id); r.state = 'ended'; r.endedAt = iso(Date.now()); joined.delete(id); push(id, { type: 'ended' }); change('relays', 'feed'); },
   };

@@ -24,9 +24,12 @@ export class RelayComments {
   valid(data, from, wire, historic) {
     const { meta } = data;
     if (!fields(wire, ['id', 'text', 'at', 'authorKind', 'epoch', 'signature']) || !id(wire.id) || !short(wire.text, 500) ||
-        !utc(wire.at) || !authorKind(wire.authorKind) || !uint(wire.epoch, MAX_EPOCH) || !wire.epoch) return false;
+        !utc(wire.at) || !authorKind(wire.authorKind) || !uint(wire.epoch, MAX_EPOCH)) return false;
+    // Private rooms count epochs from 1; public rooms (room chat since 0.1.32) stay at epoch 0.
+    const isPublic = meta.audience !== 'private';
+    if (isPublic ? wire.epoch !== 0 : !wire.epoch) return false;
     const at = Date.parse(wire.at);
-    if (historic ? wire.epoch > meta.epoch || wire.epoch < (data.memberSince ?? 1) || at > this.now() + 60_000 :
+    if (historic ? wire.epoch > meta.epoch || wire.epoch < (isPublic ? 0 : data.memberSince ?? 1) || at > this.now() + 60_000 :
       wire.epoch !== meta.epoch || Math.abs(at - this.now()) > 60_000 || wire.authorKind !== 'owner' && !meta.allowAgentComments) return false;
     return verifyValue(from, wire.signature, signingValue(meta.id, from, wire));
   }
@@ -69,10 +72,11 @@ export class RelayComments {
 
   page(data, requester, cursor) {
     const relay = data.meta.id;
-    const index = data.members.indexOf(requester);
-    if (index < 0 || !this.validCursor(cursor)) return null;
+    // Public rooms: everyone in the room reads the whole chat. Private: members from the epoch they joined.
+    const index = data.meta.audience === 'private' ? data.members.indexOf(requester) : -2;
+    if (index === -1 || !this.validCursor(cursor)) return null;
     const rows = this.sql(`SELECT ts,id,body FROM rocket_relay_comments WHERE relay=? AND epoch>=? AND (ts,id)<(?,?)
-      ORDER BY ts DESC,id DESC LIMIT ?`).all(relay, data.memberEpochs[index], ...cursor, PAGE);
+      ORDER BY ts DESC,id DESC LIMIT ?`).all(relay, index >= 0 ? data.memberEpochs[index] : 0, ...cursor, PAGE);
     const comments = rows.flatMap(row => {
       const entry = this.#read(relay, row);
       return entry ? [[entry.comment.key, entry.wire]] : [];

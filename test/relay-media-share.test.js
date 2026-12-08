@@ -253,3 +253,34 @@ test('a viewer who joins while the host already shares a screen gets connected (
   assert.ok(seen.has(SHARE_AUDIO) && seen.has(AUDIO), 'sound arrives');
   assert.ok(seen.has(SHARE_LOW) || seen.has(SHARE_HIGH) || seen.has(SHARE_FULL), 'the shared screen arrives');
 });
+
+test('a viewer whose computer falls behind asks for 720p, then 360p, and gets 1080p back later', { timeout: 30_000 }, async t => {
+  const bus = new FakeRelayBus({ kind: 'video' });
+  const net = relayMemory(t, { kbps: 0 });
+  const host = enter(net.add(bus, 'host'));
+  const viewer = enter(net.add(bus, 'listener'));
+  await waitFor(() => host.plane.slot >= 0 && viewer.plane.parent);
+  viewer.plane.hello({ audio: true, video: true, share: true, codecs: [] }, 'page');
+  let seen = new Set();
+  viewer.plane.on('frame', bytes => seen.add(decodeFrame(bytes).layer));
+  let seq = 0;
+  let n = 0;
+  const send = (layer, flags) => host.plane.publish(frame(layer, { flags, stream: host.plane.slot, seq: seq++, bytes: 600 }));
+  const video = setInterval(() => {
+    const key = n++ % 15 === 0;
+    for (const layer of [SHARE_LOW, SHARE_HIGH, SHARE_FULL]) send(layer, key ? KEY | AVC : AVC);
+  }, 33);
+  t.after(() => clearInterval(video));
+  const sizes = async () => { seen = new Set(); await new Promise(resolve => setTimeout(resolve, 1500)); return [...seen].sort((a, b) => a - b); };
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.deepEqual(await sizes(), [SHARE_FULL], 'everything fits: 1080p');
+  viewer.plane.viewerSize('page', 2);
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.deepEqual(await sizes(), [SHARE_HIGH], 'the page asked for 720p');
+  viewer.plane.viewerSize('page', 1);
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.deepEqual(await sizes(), [SHARE_LOW], 'the page asked for 360p');
+  viewer.plane.viewerSize('page', 3);
+  await waitFor(() => seen.has(SHARE_FULL), 8000);
+  clearInterval(video);
+});

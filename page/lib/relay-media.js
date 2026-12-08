@@ -139,6 +139,8 @@ class Playback {
   videoFrames = {};
   audioFrames = {};
   videoAt = {};
+  // When this computer could not decode pictures fast enough (a full decoder queue): the engine asks for smaller ones.
+  overloads = [];
 
   constructor(events) { this.events = events; }
 
@@ -305,6 +307,10 @@ class Playback {
       this.video.set(key, track);
     }
     if (track.decoder.decodeQueueSize >= 10) {
+      if (!track.waiting) {
+        this.overloads.push(performance.now());
+        if (this.overloads.length > 32) this.overloads.shift();
+      }
       track.waiting = true;
       return;
     }
@@ -643,6 +649,32 @@ export function createRelayEngine({ api }) {
   let statusTimer;
   let activeReplay;
   let peerStatus = {};
+  // The largest picture size this computer keeps up with: steps down after its decoder falls behind twice within
+  // 10 s, climbs back one size after a calm stretch that doubles each time a climb fails (30 s up to 4 min).
+  const SIZES = ['low', 'high', 'full'];
+  const view = { size: 'full', changedAt: 0, calmMs: 30_000, climbedAt: -Infinity };
+
+  function checkSize() {
+    if (!playback || !socketOpen(socket)) return;
+    const now = performance.now();
+    const recent = playback.overloads.filter(at => now - at < 10_000);
+    const index = SIZES.indexOf(view.size);
+    let next = index;
+    if (recent.length >= 2 && index > 0) {
+      next = index - 1;
+      if (now - view.climbedAt < 60_000) view.calmMs = Math.min(view.calmMs * 2, 240_000);
+    } else if (index < SIZES.length - 1 && now - view.changedAt >= view.calmMs &&
+        !playback.overloads.some(at => now - at < view.calmMs)) {
+      next = index + 1;
+      view.climbedAt = now;
+    }
+    if (next === index) return;
+    view.size = SIZES[next];
+    view.changedAt = now;
+    playback.overloads = [];
+    socket.send(JSON.stringify({ type: 'size', max: view.size }));
+  }
+
 
   const tool = (name, args) => {
     const next = membership.then(() => api.tool(name, args));
@@ -832,7 +864,7 @@ export function createRelayEngine({ api }) {
         if (serial !== generation) { ws.close(); return resolve(); }
         opened = true;
         // share: this page plays shared screens and sound, and 1080p (the node then asks for the newer layers).
-        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, share: true, codecs: [
+        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, share: true, max: view.size, codecs: [
           ...(audio ? ['opus'] : []), ...(video ? ['vp8'] : []), ...(avc ? ['h264'] : []),
         ] } }));
         tracks.camera?.encoder.requestKey();
@@ -900,7 +932,7 @@ export function createRelayEngine({ api }) {
     for (const [key, canvas] of previewCanvases) playback.attachVideo(key, canvas);
     playback.start(); // Call resume in the Join gesture, before doing anything asynchronous.
     updateStatus({ state: 'connecting', peers: 0 });
-    statusTimer = setInterval(() => updateStatus(), 500);
+    statusTimer = setInterval(() => { updateStatus(); checkSize(); }, 500);
     api.tool('relay_settings').then(settings => { if (serial === generation) prefs = settings; }).catch(() => {});
     try { await connect(id, 0, serial); }
     catch (error) {
@@ -1079,7 +1111,7 @@ export function createRelayEngine({ api }) {
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
   const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames }, audioFrames: { ...playback?.audioFrames },
-    audioStreams: [...(playback?.audio.keys() ?? [])], loudness: { ...playback?.loudness }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
+    audioStreams: [...(playback?.audio.keys() ?? [])], size: view.size, loudness: { ...playback?.loudness }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
 
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
     /** Host only. source: 'screen' (screen, window or tab, with its sound), 'sound' (only a tab's or the screen's

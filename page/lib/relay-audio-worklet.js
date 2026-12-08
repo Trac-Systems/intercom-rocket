@@ -99,14 +99,18 @@ class RelayMix extends AudioWorkletProcessor {
   ms(frames) { return frames * 1000 / sampleRate; }
   frames(ms) { return Math.round(ms * sampleRate / 1000); }
 
+  // Shared sound (a game, a video) needs no talk-back speed: it keeps the listeners' longer floor on stage too, so a
+  // speaker's busy computer does not break it up.
+  floor(stream) { return stream.share ? Math.max(this.target, 250) : this.target; }
+
   desired(stream) {
-    if (stream.transit.length < 8) return Math.max(this.target, 120);
+    if (stream.transit.length < 8) return Math.max(this.floor(stream), 120);
     if (stream.packets % 10 === 0 || stream.need === undefined) {
       const sorted = Float64Array.from(stream.transit).sort();
       const fastest = sorted[0];
       const p98 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98))];
       stream.fastest = fastest;
-      stream.need = Math.min(1500, Math.max(this.target, p98 - fastest + 20));
+      stream.need = Math.min(1500, Math.max(this.floor(stream), p98 - fastest + 20));
     }
     return stream.need;
   }
@@ -123,7 +127,7 @@ class RelayMix extends AudioWorkletProcessor {
     if (!stream) {
       if (this.streams.size >= MAX_STREAMS) return;
       stream = { refTs: tsMs, transit: [], packets: 0, queue: [], power: 0, at: currentFrame, nextStart: undefined,
-        slackMin: Infinity, windowAt: currentFrame, shrink: 0 };
+        slackMin: Infinity, windowAt: currentFrame, shrink: 0, share: key.endsWith('#share') };
       this.streams.set(key, stream);
     }
     stream.at = currentFrame;

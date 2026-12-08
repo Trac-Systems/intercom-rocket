@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
-import { RelayMedia, readStreamMap, relayPattern } from './relay-media.js';
-import { KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, isAudio, isLegacy, openFrame, trackOf } from './relay-media-wire.js';
+import { RelayMedia, VIEW_TIERS, readStreamMap, relayPattern } from './relay-media.js';
+import { KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, isAudio, isLegacy, openFrame, tierOf, trackOf } from './relay-media-wire.js';
 
 const PATH = '/api/v1/relay/ws';
 // The page is on this machine. Room for a 1080p key frame of the shared screen next to the cameras.
@@ -21,10 +21,15 @@ function liveSocket(ws, plane) {
   const waiting = new Set();
   // Shared screens, shared sound and 1080p only for a page that said it plays them.
   let newer = false;
+  // The largest picture size this page's computer keeps up with (3 = 1080p); the page lowers it when it falls behind.
+  let tier = 3;
+  let sized = 0;
   const frame = wire => {
     if (ws.readyState !== WebSocket.OPEN) return;
     const frame = decodeFrame(wire);
     if (!newer && !isLegacy(frame.layer)) return;
+    // Another page or a downstream node may still want the larger sizes: this page gets only what it asked for.
+    if (tierOf(frame.layer) > tier) return;
     const track = trackOf(frame);
     if (ws.bufferedAmount + wire.length > PAGE_BUFFER) {
       if (!isAudio(frame.layer)) {
@@ -62,13 +67,27 @@ function liveSocket(ws, plane) {
       }
       return;
     }
-    if (greeted || wire.length > 1024) return ws.close(1008, 'Invalid media hello');
+    if (greeted) {
+      // Since 0.1.32: { type: 'size', max: 'full' | 'high' | 'low' } when the page's decoder falls behind or recovers.
+      let size;
+      try { size = wire.length <= 128 ? JSON.parse(wire.toString()) : null; } catch { /* invalid */ }
+      if (size?.type !== 'size' || !Object.hasOwn(VIEW_TIERS, size.max)) return ws.close(1008, 'Invalid media message');
+      const now = Date.now();
+      if (now - sized < 500) return;
+      sized = now;
+      tier = VIEW_TIERS[size.max];
+      plane.viewerSize(ws, tier);
+      plane.requestKey();
+      return;
+    }
+    if (wire.length > 1024) return ws.close(1008, 'Invalid media hello');
     let body;
     try { body = JSON.parse(wire.toString()); } catch { /* invalid hello */ }
     if (body?.type !== 'hello' || body.relay !== plane.room.id || typeof body.caps?.audio !== 'boolean' ||
         typeof body.caps?.video !== 'boolean' || !Array.isArray(body.caps?.codecs)) return ws.close(1008, 'Invalid media hello');
     greeted = true;
     newer = body.caps.share === true;
+    tier = VIEW_TIERS[body.caps.max] ?? 3;
     plane.hello(body.caps, ws);
   });
   event(plane.streamEvent());

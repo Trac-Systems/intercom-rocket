@@ -140,6 +140,11 @@ const SURFACES = [
     await pg.getByRole('slider', { name: 'Your shared sound volume' }).fill('40'); await pg.waitForTimeout(300); }],
   ['room-viewer-volume', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage');
     await pg.locator('.share-stage').getByRole('button', { name: 'Volume' }).click(); await pg.waitForSelector('.vol-pop'); await pg.waitForTimeout(300); }],
+  ['room-cohost-leave-menu', async (pg, env) => { await join(pg, env.ids.voice); env.server.relayDev.cohost_me(env.ids.voice); await pg.waitForSelector('.rb.mic');
+    await pg.locator('.rb-leave').click(); await pg.waitForSelector('.pop .menu'); await pg.waitForTimeout(300); }],
+  ['room-cohost-backstage', async (pg, env) => { await join(pg, env.ids.voice); env.server.relayDev.cohost_me(env.ids.voice); await pg.waitForSelector('.rb.mic');
+    await pg.locator('.rb-leave').click(); await pg.getByRole('menuitem', { name: 'Leave the stage' }).click();
+    await pg.getByRole('button', { name: 'Back on stage' }).waitFor(); await pg.waitForTimeout(500); }],
   ['room-shared-person-menu', async (pg, env) => { env.server.relayDev.share(env.ids.video, 'screen'); await join(pg, env.ids.video); await pg.waitForSelector('.share-stage');
     await pg.locator('.vt.off .t-av').last().click(); await pg.waitForSelector('.pop .menu'); await pg.waitForTimeout(300); }],
   ['room-voice-shared-sound', async (pg, env) => { env.server.relayDev.share(env.ids.voice, 'sound'); await join(pg, env.ids.voice); await pg.waitForSelector('.share-note'); }],

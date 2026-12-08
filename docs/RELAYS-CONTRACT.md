@@ -102,6 +102,10 @@ engine.setVolume({ mic?, sound? });                   // 0.1.31, a speaker: how 
 engine.setListenVolume({ voices?, sound? });          // 0.1.31, anyone: how loud others' voices and shared sound are for
                                                       // this listener only, 0..2 (state.listen; the mix worklet's gain)
 engine.setPip({ on?, corner?, size? });
+// 0.1.32: a page whose decoder falls behind (queue full twice in 10 s) sends { type: 'size', max: 'high' | 'low' }
+// on its media socket and climbs back one size after a calm stretch (30 s, doubling to 4 min after a failed climb);
+// hello caps.max carries the size across reconnects. stats().size shows it. Shared sound keeps a 250 ms buffer floor
+// on stage too (voices 80 ms).
 engine.attachShare(key, canvas);                      // draw a person's shared screen (replay players have it too)
 engine.attachVideo(key, canvasElement);               // draw that speaker's video; detach with attachVideo(key, null)
 engine.on('levels', ({ [key]: 0..1 }) => {});         // ~10/s, for speaking rings

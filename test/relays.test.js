@@ -432,3 +432,55 @@ test('replay finishes at a kept signed checkpoint when the host disconnects mid-
   assert.equal(frames.length, 1);
   assert.ok(frames[0].equals(packet));
 });
+
+test('people leave the stage themselves, a co-host comes back without asking, and room chat is not post-limited', { timeout: 45000 }, async t => {
+  const env = await setup(t, { dhtPort: 7633 });
+  const options = { relayTiming: { ...memory, missed: 3500 }, batchMs: 25 };
+  const a = await env.node('a', options);
+  const b = await env.node('b', options);
+  const c = await env.node('c', options);
+  await until(() => a.transport.peerCount() >= 2);
+  const { relay: { id } } = await create(a);
+  await until(() => b.extension.relays.row(id) && c.extension.relays.row(id));
+  const { room: rb } = await joinRoom(b, id);
+  const { room: rc } = await joinRoom(c, id);
+  const ra = a.extension.relays.roomFor(id);
+  await until(() => ra.presence.has(b.publicKey) && ra.presence.has(c.publicKey));
+  // A speaker steps down; coming back needs a new request.
+  await tool(c, 'relay_request', { id, on: true });
+  await until(() => ra.data.requests.includes(c.publicKey));
+  await tool(a, 'relay_answer', { id, key: c.publicKey, accept: true });
+  await until(() => rc.role(c.publicKey) === 'speaker');
+  await tool(c, 'relay_stage', { id, on: false });
+  await until(() => rc.role(c.publicKey) === 'listener' && rb.role(c.publicKey) === 'listener');
+  await error(c, 'relay_stage', { id, on: true }, 'forbidden');
+  await error(c, 'relay_stage', { id, on: false }, 'conflict');
+  // A co-host steps down and back up without the host.
+  await tool(a, 'relay_role', { id, key: b.publicKey, role: 'cohost' });
+  await until(() => rb.role(b.publicKey) === 'cohost');
+  await tool(b, 'relay_stage', { id, on: false });
+  await until(() => rb.role(b.publicKey) === 'listener' && rc.role(b.publicKey) === 'listener');
+  await tool(b, 'relay_stage', { id, on: true });
+  await until(() => rb.role(b.publicKey) === 'cohost' && rc.role(b.publicKey) === 'cohost');
+  // Room chat: 25 lines in a row go through (network replies allow about 10 per ten minutes).
+  const lines = Array.from({ length: 25 }, (_, i) => 'chat line ' + i);
+  for (const text of lines) {
+    await tool(c, 'relay_comment', { id, text });
+    await delay(150); // people type; the room channel takes up to 24 messages a second from one person
+  }
+  for (const node of [a, b, c]) {
+    await until(async () => {
+      const { comments } = await tool(node, 'relay_comments', { id, limit: 50 });
+      return lines.every(line => comments.filter(row => row.text === line).length === 1);
+    });
+  }
+  // Someone who joins later gets the chat from the host.
+  const d = await env.node('d', options);
+  await until(() => d.extension.relays.row(id));
+  await joinRoom(d, id);
+  await until(async () => {
+    const { comments } = await tool(d, 'relay_comments', { id, limit: 50 });
+    return lines.every(line => comments.some(row => row.text === line));
+  });
+  await tool(a, 'relay_end', { id });
+});

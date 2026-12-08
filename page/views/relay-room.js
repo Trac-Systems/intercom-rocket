@@ -489,13 +489,17 @@ function Bar({ r, onEnd }) {
   const pending = canModerate(r) ? (r.requests || []).length : 0;
   const share = relayShare(r);
   const req = (on) => act(() => api.tool('relay_request', { id: r.id, on }), on ? 'Request sent' : 'Request cancelled').then(refresh);
+  // Speakers and co-hosts leave the stage themselves; a co-host who left comes back without asking.
+  const stage = (on) => act(() => api.tool('relay_stage', { id: r.id, on }), on ? 'You’re back on stage' : 'You left the stage').then(refresh);
   return html`<footer class="room-bar">
     ${speaker && html`<button class=${'rb mic' + (s.mic ? ' on' : '')} aria-pressed=${s.mic} onClick=${() => setMic(!s.mic)} aria-label=${s.mic ? 'Turn microphone off' : 'Turn microphone on'}>
       <${Icon} n=${s.mic ? 'mic' : 'micoff'}/><span class="rb-l">${s.mic ? 'Mic on' : 'Mic off'}</span></button>`}
     <${VolumePop} r=${r} s=${s} cls="rb icon"/>
     ${speaker && r.kind === 'video' && html`<button class=${'rb' + (s.camera ? ' on' : '')} aria-pressed=${s.camera} onClick=${() => setCamera(!s.camera)} aria-label=${s.camera ? 'Turn camera off' : 'Turn camera on'}>
       <${Icon} n=${s.camera ? 'video' : 'videooff'}/><span class="rb-l">Camera</span></button>`}
-    ${role === 'listener' && html`<button class=${'rb req' + (r.me.requested ? ' on' : '')} aria-pressed=${!!r.me.requested} onClick=${() => req(!r.me.requested)}>
+    ${role === 'listener' && r.me.backstage && html`<button class="rb req" onClick=${() => stage(true)}>
+      <${Icon} n="up"/><span class="rb-l">Back on stage</span></button>`}
+    ${role === 'listener' && !r.me.backstage && html`<button class=${'rb req' + (r.me.requested ? ' on' : '')} aria-pressed=${!!r.me.requested} onClick=${() => req(!r.me.requested)}>
       <${Icon} n="hand"/><span class="rb-l">${r.me.requested ? 'Cancel request' : 'Request to speak'}</span></button>`}
     <span class="grow"></span>
     ${role === 'host' && html`<${ShareControl} r=${r}/>`}
@@ -507,6 +511,10 @@ function Bar({ r, onEnd }) {
       onClick=${() => patch({ panel: s.panel === 'comments' ? null : 'comments' })}><${Icon} n="reply"/></button>
     ${share && html`<${ShareButton} kind="post" item=${share} cls="rb icon"/>`}
     ${role === 'host' ? html`<button class="btn danger sm rb-end" onClick=${onEnd}>End</button>`
+      : speaker ? html`<${Pop} label="Leave" cls="btn ghost sm rb-leave" btn="Leave">${(close) => html`<div class="menu" role="menu">
+          <button role="menuitem" onClick=${() => { close(false); stage(false); }}><${Icon} n="down"/>Leave the stage</button>
+          <button role="menuitem" onClick=${() => { close(false); leaveRelay(); }}><${Icon} n="x"/>Leave the Relay</button>
+        </div>`}<//>`
       : html`<button class="btn ghost sm rb-leave" onClick=${leaveRelay}>Leave</button>`}
   </footer>`;
 }

@@ -216,6 +216,7 @@ for `atMs`.
 | `relay_join` | `{id}` | `{relay,media:{ws:'relay/ws',token}}` | Owner |
 | `relay_leave` | `{id}` | `{}` | Owner |
 | `relay_request` | `{id,on}` | `{relay}` | Owner listener |
+| `relay_stage` | `{id,on}` | `{relay}` | Owner speaker or co-host leaves the stage (`on:false`); a co-host who left comes back (`on:true`, view shows `me.backstage`) |
 | `relay_role` | `{id,key,role:cohost\|speaker\|listener}` | `{relay}` | Owner host or co-host |
 | `relay_answer` | `{id,key,accept}` | `{relay}` | Owner host or co-host |
 | `relay_mute` | `{id,key?}` | `{relay}` | Owner speaker for self, host or co-host for managed speakers |

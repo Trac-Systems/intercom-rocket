@@ -345,3 +345,52 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
     assert.deepEqual(await client.page.evaluate(() => window.relay.errors), []);
   }
 });
+
+test('a viewer whose computer cannot keep up with 1080p steps down to 720p and 360p by itself', { timeout: 90_000 }, async t => {
+  const net = await relayTestnet(t, 7703);
+  const bus = new FakeRelayBus({ kind: 'video' });
+  const host = net.add(bus, 'host');
+  const listener = net.add(bus, 'listener');
+  await net.start();
+  const hostHttp = await relayHttpFixture(t, host, 7710);
+  const listenerHttp = await relayHttpFixture(t, listener, 7711);
+  let browser;
+  const dataDir = await scratchDir(t, () => browser?.close());
+  browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: dataDir },
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required',
+      '--auto-select-desktop-capture-source=Entire screen'] });
+  const [send, receive] = await Promise.all([
+    openPage(t, browser, hostHttp, host.room, 'host'),
+    openPage(t, browser, listenerHttp, listener.room, 'listener'),
+  ]);
+  await receive.page.evaluate(key => {
+    const screen = document.createElement('canvas');
+    screen.id = 'screen';
+    screen.width = screen.height = 1;
+    document.body.append(screen);
+    window.relay.engine.attachShare(key, screen);
+  }, host.room.me);
+  await waitFor(() => host.plane.links.get(listener.room.me)?.active && host.plane.slot >= 0);
+  await send.page.evaluate(() => window.relay.engine.setShare(true, 'screen'));
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 1920, null, { timeout: 20_000 });
+  // A slow computer: its decoder queue stays full.
+  await receive.page.evaluate(() => {
+    window.realQueue ??= Object.getOwnPropertyDescriptor(VideoDecoder.prototype, 'decodeQueueSize');
+    Object.defineProperty(VideoDecoder.prototype, 'decodeQueueSize', { configurable: true, get: () => 12 });
+  });
+  await receive.page.waitForFunction(() => window.relay.engine.stats().size === 'high', null, { timeout: 20_000 });
+  await receive.page.evaluate(() => Object.defineProperty(VideoDecoder.prototype, 'decodeQueueSize', window.realQueue));
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 1280, null, { timeout: 20_000 });
+  t.diagnostic('stepped down to 720p');
+  await receive.page.evaluate(() => {
+    window.realQueue ??= Object.getOwnPropertyDescriptor(VideoDecoder.prototype, 'decodeQueueSize');
+    Object.defineProperty(VideoDecoder.prototype, 'decodeQueueSize', { configurable: true, get: () => 12 });
+  });
+  await receive.page.waitForFunction(() => window.relay.engine.stats().size === 'low', null, { timeout: 20_000 });
+  await receive.page.evaluate(() => Object.defineProperty(VideoDecoder.prototype, 'decodeQueueSize', window.realQueue));
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 640, null, { timeout: 20_000 });
+  t.diagnostic('stepped down to 360p');
+  assert.equal(await receive.page.evaluate(() => window.relay.engine.stats().size), 'low');
+  await send.page.evaluate(() => window.relay.engine.setShare(false));
+  for (const client of [send, receive]) assert.deepEqual(await client.page.evaluate(() => window.relay.errors), []);
+});

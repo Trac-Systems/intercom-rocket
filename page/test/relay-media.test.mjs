@@ -196,11 +196,17 @@ test('shared sound keeps its stereo, voices play on both sides, and only voices 
   assert.ok(packet.samples.every(sample => sample === 0.5) && packet.right.every(sample => sample === -0.25));
 
   const mix = test.create('mix');
-  mix.port.onmessage({ data: { target: 120 } });
+  // A listener: voices and shared sound share the 250 ms floor, so both play together here.
+  mix.port.onmessage({ data: { target: 250 } });
   mix.port.onmessage({ data: { key: 'host', tsMs: 1000, samples: new Float32Array(960).fill(0.2) } });
   mix.port.onmessage({ data: { key: 'host#share', tsMs: 1000, samples: new Float32Array(960).fill(0.3),
     right: new Float32Array(960).fill(-0.1) } });
-  test.advance(5760);
+  // On stage the floor for voices is 80 ms, shared sound (a game) keeps 250 ms.
+  mix.target = 80;
+  assert.equal(mix.desired(mix.streams.get('host')), 120);
+  assert.equal(mix.desired(mix.streams.get('host#share')), 250);
+  mix.target = 250;
+  test.advance(12_000);
   const left = new Float32Array(128);
   const right = new Float32Array(128);
   mix.process([], [[left, right]]);

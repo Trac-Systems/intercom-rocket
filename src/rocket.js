@@ -922,6 +922,7 @@ class RocketService extends EventEmitter {
       relay_join: (args) => this.relays.join(args),
       relay_leave: (args) => this.relays.leave(args),
       relay_request: (args) => this.relays.request(args),
+      relay_stage: (args) => this.relays.stage(args),
       relay_role: (args) => this.relays.role(args),
       relay_answer: (args) => this.relays.answer(args),
       relay_mute: (args) => this.relays.mute(args),

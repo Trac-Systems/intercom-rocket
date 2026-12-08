@@ -4,11 +4,13 @@ import { RelayLink, LINK_TIMEOUT, OPEN_TIMEOUT } from './relay-media-link.js';
 import { assignTree, maxFanout, startFanout } from './relay-media-tree.js';
 import {
   ALL_LAYERS, AUDIO, CAMERA_LAYERS, FULL, HIGH, LAYERS, LEGACY_FRAME_BYTES, LEGACY_LAYERS, LOW, KEY, MAX_FRAME_BYTES,
-  MAX_STREAMS, MAX_BATCH, PROTOCOL, SHARE_AUDIO, SHARE_FULL, SHARE_HIGH, SHARE_VIDEO_LAYERS, STREAM_MAP,
+  MAX_STREAMS, MAX_BATCH, PROTOCOL, SHARE_AUDIO, SHARE_FULL, SHARE_HIGH, SHARE_LOW, SHARE_VIDEO_LAYERS, STREAM_MAP,
   isLegacy, isShare, isVideo, legacyLayers, trackOf, batchContains, channelId, channelProof, checkProof, decodeFrame, encodeFrame, newNoncePrefix, openFrame,
   sealFrame, signBatch, verifyBatch,
 } from './relay-media-wire.js';
 
+/** Picture sizes a page can ask for: the largest size its computer keeps up with. */
+export const VIEW_TIERS = { full: 3, high: 2, low: 1 };
 const keyPattern = /^[a-f0-9]{64}$/u;
 const instancePattern = /^[a-f0-9]{32}$/u;
 const relayPattern = /^r_[a-zA-Z0-9_-]{32}$/u;
@@ -71,6 +73,7 @@ class MediaRoom extends EventEmitter {
   mapSeq = 0;
   localVideo = 0;
   viewers = new Map();
+  viewerCaps = new Map();
   cameras = new Map();
   batch = [];
   checkpoint = [];
@@ -122,16 +125,35 @@ class MediaRoom extends EventEmitter {
   }
 
   hello(caps, viewer) {
-    const video = this.room.kind === 'video' && caps?.video === true;
-    // A page that knows shared screens wants up to 1080p of everything (the best size each sender has, one size per
-    // camera and screen); its node steps down when the link lags.
-    this.viewers.set(viewer, caps?.share === true ? (video ? FULL | SHARE_FULL : 0) | SHARE_AUDIO : video ? HIGH : 0);
+    this.viewerCaps.set(viewer, caps);
+    this.viewers.set(viewer, this.wanted(caps, VIEW_TIERS[caps?.max] ?? 3));
     this.updateViewers();
     this.emitStatus();
   }
 
+  /**
+   * A page that knows shared screens wants up to 1080p of everything (the best size each sender has, one size per
+   * camera and screen); its node steps down when the link lags. tier: the largest size the page's computer keeps up
+   * with (3 = 1080p, 2 = 720p, 1 = 360p); the page lowers it when its decoder falls behind.
+   */
+  wanted(caps, tier) {
+    const video = this.room.kind === 'video' && caps?.video === true;
+    if (caps?.share !== true) return video ? (tier >= 2 ? HIGH : LOW) : 0;
+    const sizes = tier >= 3 ? FULL | SHARE_FULL : tier === 2 ? HIGH | SHARE_HIGH : LOW | SHARE_LOW;
+    return (video ? sizes : 0) | SHARE_AUDIO;
+  }
+
+  /** The page asks for smaller pictures (its computer cannot keep up) or larger ones again. */
+  viewerSize(viewer, tier) {
+    const caps = this.viewerCaps.get(viewer);
+    if (!caps || !this.viewers.has(viewer)) return;
+    this.viewers.set(viewer, this.wanted(caps, tier));
+    this.updateViewers();
+  }
+
   detachViewer(viewer) {
     this.viewers.delete(viewer);
+    this.viewerCaps.delete(viewer);
     this.updateViewers();
   }
 

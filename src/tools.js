@@ -201,6 +201,7 @@ export const definitions = {
   relay_join: ['Join a Relay and request a short-lived media socket grant.', relayRef],
   relay_leave: ['Leave a Relay.', relayRef],
   relay_request: ['Request to speak or withdraw a request.', relayOp({ on: bool }, ['on'])],
+  relay_stage: ['Leave the stage yourself (speaker or co-host), or come back as a co-host who left.', relayOp({ on: bool }, ['on'])],
   relay_role: ['Set a participant’s role.', relayOp({ key, role: oneOf('cohost', 'speaker', 'listener') }, ['key', 'role'])],
   relay_answer: ['Accept or decline a speak request.', relayOp({ key, accept: bool }, ['key', 'accept'])],
   relay_mute: ['Toggle your mute or mute another speaker you manage.', relayOp({ key })],
