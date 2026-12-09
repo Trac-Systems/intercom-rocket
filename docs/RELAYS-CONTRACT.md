@@ -106,6 +106,15 @@ engine.setPip({ on?, corner?, size? });
 // on its media socket and climbs back one size after a calm stretch (30 s, doubling to 4 min after a failed climb);
 // hello caps.max carries the size across reconnects. stats().size shows it. Shared sound keeps a 250 ms buffer floor
 // on stage too (voices 80 ms).
+// 0.1.34: slow computers and shaky links. A node whose own 50 ms timer ran more than 300 ms late (busy or asleep) gives
+// every link a fresh timeout instead of dropping its parent; a parent without a ready standby gets 4 s (1.5 s with
+// one). The tree gives a child the parent it lost again when nothing else has room (not after forged frames), and a
+// root takes slots away only when most of its children lag (one slow child is that child's problem). The mix
+// worklet never drops the next packet in line for being far ahead; sound that never goes quiet sheds spare delay by
+// skipping one 20 ms packet with fades at most every 10 packets. Pages ask for no larger pictures than their tiles
+// show (size message; stats().asked) and report "connecting" until the first path is up.
+// A frame newer than every kept proof is forged only if this node skipped no proof on that link in the last 10 s
+// (a proof is skipped while the sender's instance is unknown); otherwise it is left out like any unproven frame.
 // 0.1.33: lip sync. The mix worklet reports, per sound stream, which sender time plays at which audio-clock moment;
 // the page holds encoded pictures until the sound with the same sender time plays (camera <- voice, share <- share
 // sound; at most 1.5 s; pictures without sound show at once). stats().videoHold shows the wait per picture.

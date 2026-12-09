@@ -41,6 +41,7 @@ async function openPage(t, browser, http, room, role) {
     const join = document.createElement('button');
     join.textContent = 'Join';
     const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'width:1920px;height:1080px'; // shown full screen: the engine asks for what tiles show
     canvas.width = canvas.height = 1;
     document.body.replaceChildren(join, canvas);
     join.onclick = () => { window.relay.joined = engine.join(id); };
@@ -160,6 +161,7 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   ]);
   await receive.page.evaluate(key => {
     const screen = document.createElement('canvas');
+    screen.style.cssText = 'width:1920px;height:1080px'; // shown full screen: the engine asks for what tiles show
     screen.id = 'screen';
     screen.width = screen.height = 1;
     document.body.append(screen);
@@ -181,6 +183,7 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   // Camera on: it goes into the shared screen's corner (one video) and its own stream pauses.
   await receive.page.evaluate(key => {
     const face = document.createElement('canvas');
+    face.style.cssText = 'width:1920px;height:1080px'; // shown full screen: the engine asks for what tiles show
     face.id = 'face';
     document.body.append(face);
     window.relay.engine.attachVideo(key, face);
@@ -294,6 +297,7 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   // for viewers and in the host's own preview.
   await send.page.evaluate(key => {
     const still = document.createElement('canvas');
+    still.style.cssText = 'width:1920px;height:1080px'; // shown full screen: the engine asks for what tiles show
     still.width = 1280; still.height = 720;
     const g = still.getContext('2d');
     g.fillStyle = '#0000ff'; g.fillRect(0, 0, 1280, 720);
@@ -370,6 +374,7 @@ test('a viewer whose computer cannot keep up with 1080p steps down to 720p and 3
   ]);
   await receive.page.evaluate(key => {
     const screen = document.createElement('canvas');
+    screen.style.cssText = 'width:1920px;height:1080px'; // shown full screen: the engine asks for what tiles show
     screen.id = 'screen';
     screen.width = screen.height = 1;
     document.body.append(screen);
@@ -398,4 +403,41 @@ test('a viewer whose computer cannot keep up with 1080p steps down to 720p and 3
   assert.equal(await receive.page.evaluate(() => window.relay.engine.stats().size), 'low');
   await send.page.evaluate(() => window.relay.engine.setShare(false));
   for (const client of [send, receive]) assert.deepEqual(await client.page.evaluate(() => window.relay.errors), []);
+});
+
+test('a viewer receives no larger pictures than its tiles show, and full size again in full screen', { timeout: 90_000 }, async t => {
+  const net = await relayTestnet(t, 7723);
+  const bus = new FakeRelayBus({ kind: 'video' });
+  const host = net.add(bus, 'host');
+  const listener = net.add(bus, 'listener');
+  await net.start();
+  const hostHttp = await relayHttpFixture(t, host, 7730);
+  const listenerHttp = await relayHttpFixture(t, listener, 7731);
+  let browser;
+  const dataDir = await scratchDir(t, () => browser?.close());
+  browser = await chromium.launch({ executablePath: SHELL, env: { ...process.env, TMPDIR: dataDir },
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required',
+      '--auto-select-desktop-capture-source=Entire screen'] });
+  const [send, receive] = await Promise.all([
+    openPage(t, browser, hostHttp, host.room, 'host'),
+    openPage(t, browser, listenerHttp, listener.room, 'listener'),
+  ]);
+  await receive.page.evaluate(key => {
+    const screen = document.createElement('canvas');
+    // A small tile, 400 x 225 px on a 1x screen: 360p is all it can show.
+    screen.style.cssText = 'width:400px;height:225px';
+    screen.id = 'screen';
+    screen.width = screen.height = 1;
+    document.body.append(screen);
+    window.relay.engine.attachShare(key, screen);
+  }, host.room.me);
+  await waitFor(() => host.plane.links.get(listener.room.me)?.active && host.plane.slot >= 0);
+  await send.page.evaluate(() => window.relay.engine.setShare(true, 'screen'));
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 640, null, { timeout: 20_000 });
+  assert.equal(await receive.page.evaluate(() => window.relay.engine.stats().asked), 'low');
+  // Full screen: 1080p again, at once.
+  await receive.page.evaluate(() => { document.getElementById('screen').style.cssText = 'width:1920px;height:1080px'; });
+  await receive.page.waitForFunction(() => document.getElementById('screen').width === 1920, null, { timeout: 20_000 });
+  assert.equal(await receive.page.evaluate(() => window.relay.engine.stats().asked), 'full');
+  await send.page.evaluate(() => window.relay.engine.setShare(false));
 });

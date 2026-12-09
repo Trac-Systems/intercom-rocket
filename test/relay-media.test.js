@@ -405,3 +405,88 @@ for (const outage of ['delayed', 'broken']) {
     assert.ok(frames.length > 0, 'media flows again after the outage');
   });
 }
+
+test('a listener that lost the host keeps the host as parent when there is no one else (not after forged frames)', () => {
+  const members = new Map([['root', { fanout: 4 }], ['a', { fanout: 4 }]]);
+  const failed = new Map([['a', 'root']]);
+  assert.equal(assignTree({ root: 'root', members, failed, kind: 'voice', streamKbps: 160 }).get('a').parent, 'root');
+  // A second forwarder with room: the lost parent is avoided while another one exists.
+  members.set('b', { fanout: 4 });
+  const edges = assignTree({ root: 'root', members, failed, kind: 'voice', streamKbps: 160 });
+  assert.equal(edges.get('a').parent, 'b');
+  // Forged frames: never the same parent again within the ban.
+  const alone = new Map([['root', { fanout: 4 }], ['a', { fanout: 4 }]]);
+  assert.equal(assignTree({ root: 'root', members: alone, failed, refused: new Set(['a']), kind: 'voice', streamKbps: 160 }).get('a'), undefined);
+});
+
+test('a listener whose own computer paused keeps its parent, and a sole parent gets 4 s before it is given up', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const root = enter(net.add(bus, 'host'));
+  const listener = enter(net.add(bus, 'listener'));
+  await waitFor(() => listener.plane.parent === root.room.me);
+  // This computer was asleep for 2.5 s: timers run before the network is read, so the parent looks silent.
+  const link = listener.plane.links.get(root.room.me);
+  const now = Date.now();
+  listener.plane.lastTick = now - 2500;
+  link.lastHeard = now - 2500;
+  listener.plane.tick(now);
+  assert.equal(listener.plane.parent, root.room.me, 'kept the parent after its own pause');
+  // The host goes quiet for 2 s (a busy moment): with no standby to switch to, the link is kept.
+  const lost = [];
+  const loseParent = listener.plane.loseParent.bind(listener.plane);
+  listener.plane.loseParent = (...args) => { lost.push(Date.now()); return loseParent(...args); };
+  const start = Date.now();
+  net.stall(listener, root);
+  await delay(2000);
+  assert.equal(lost.length, 0, 'not given up after 2 s');
+  await waitFor(() => lost.length > 0, 4000);
+  t.diagnostic('sole parent given up after ' + (lost[0] - start) + ' ms');
+  assert.ok(lost[0] - start >= 3900);
+  net.unstall(listener, root);
+});
+
+test('one slow listener does not take a slot from the host for everyone else', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const root = enter(net.add(bus, 'host'));
+  const listeners = Array.from({ length: 3 }, () => enter(net.add(bus, 'listener')));
+  await waitFor(() => listeners.every(node => node.plane.parent === root.room.me));
+  const before = root.plane.fanout;
+  const children = [...root.plane.links.values()].filter(link => link.active);
+  assert.equal(children.length, 3);
+  children[0].queue.lagged = true;
+  root.plane.probe(Date.now() + 6000);
+  assert.equal(root.plane.fanout, before, 'one lagging child: same fan-out');
+  children[1].queue.lagged = true;
+  root.plane.probe(Date.now() + 12_000);
+  assert.equal(root.plane.fanout, before - 1, 'most children lagging: the upload is full');
+});
+
+test('frames whose proof this node had to skip are left out, but the parent is not banned for them', async t => {
+  const net = relayMemory(t);
+  const bus = new FakeRelayBus();
+  const root = enter(net.add(bus, 'host'));
+  const listener = enter(net.add(bus, 'listener'));
+  await waitFor(() => listener.plane.parent === root.room.me && root.plane.links.get(listener.room.me)?.active);
+  const frames = [];
+  listener.plane.on('frame', bytes => frames.push(decodeFrame(bytes)));
+  root.plane.publish(wire(1));
+  await waitFor(() => frames.length === 1);
+  // The listener lost track of the host's instance for a moment (its presence came late): proofs are skipped.
+  const member = listener.plane.members.get(root.room.me);
+  const instance = member.instance;
+  delete member.instance;
+  const lost = [];
+  const loseParent = listener.plane.loseParent.bind(listener.plane);
+  listener.plane.loseParent = (...args) => { lost.push(args); return loseParent(...args); };
+  root.plane.publish(wire(2));
+  root.plane.flushBatch();
+  await delay(300);
+  assert.equal(frames.length, 1, 'unproven frame not played');
+  assert.equal(lost.length, 0, 'parent kept');
+  member.instance = instance;
+  root.plane.publish(wire(3));
+  await waitFor(() => frames.length === 2);
+  assert.equal(listener.plane.parent, root.room.me);
+});

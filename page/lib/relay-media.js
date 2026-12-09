@@ -713,10 +713,40 @@ export function createRelayEngine({ api }) {
   // The largest picture size this computer keeps up with: steps down after its decoder falls behind twice within
   // 10 s, climbs back one size after a calm stretch that doubles each time a climb fails (30 s up to 4 min).
   const SIZES = ['low', 'high', 'full'];
-  const view = { size: 'full', changedAt: 0, calmMs: 30_000, climbedAt: -Infinity };
+  const view = { size: 'full', changedAt: 0, calmMs: 30_000, climbedAt: -Infinity, sent: 'full' };
+
+  /**
+   * The largest picture size worth receiving for the tiles on screen: a camera tile 400 px wide needs 360p, not
+   * 1080p (decoding 1080p for it costs a slow computer most of its time). Without any tile: no limit.
+   */
+  function shownSize() {
+    const own = playback?.slots[playback.localSlot];
+    let width = 0;
+    let height = 0;
+    let shown = false;
+    for (const [key, canvas] of previewCanvases) {
+      if (own && (key === own || key === shareId(own))) continue;
+      if (!canvas?.isConnected) continue;
+      // A camera canvas stays hidden until its video arrives: then its tile tells the size.
+      let box = canvas.getBoundingClientRect();
+      if (!box.width && canvas.parentElement) box = canvas.parentElement.getBoundingClientRect();
+      shown = true;
+      width = Math.max(width, box.width);
+      height = Math.max(height, box.height);
+    }
+    if (!shown) return 'full';
+    const scale = Math.min(2, globalThis.devicePixelRatio || 1);
+    width *= scale;
+    height *= scale;
+    return width <= 720 && height <= 420 ? 'low' : width <= 1340 && height <= 760 ? 'high' : 'full';
+  }
+
+  /** The size asked of the node: what this computer keeps up with, and no larger than what is shown. */
+  const askedSize = () => SIZES[Math.min(SIZES.indexOf(view.size), SIZES.indexOf(shownSize()))];
 
   function checkSize() {
     if (!playback || !socketOpen(socket)) return;
+    sendSize();
     const now = performance.now();
     const recent = playback.overloads.filter(at => now - at < 10_000);
     const index = SIZES.indexOf(view.size);
@@ -733,7 +763,14 @@ export function createRelayEngine({ api }) {
     view.size = SIZES[next];
     view.changedAt = now;
     playback.overloads = [];
-    socket.send(JSON.stringify({ type: 'size', max: view.size }));
+    sendSize();
+  }
+
+  function sendSize() {
+    const asked = askedSize();
+    if (asked === view.sent || !socketOpen(socket)) return;
+    view.sent = asked;
+    socket.send(JSON.stringify({ type: 'size', max: asked }));
   }
 
 
@@ -743,9 +780,13 @@ export function createRelayEngine({ api }) {
     return next;
   };
 
+  let everLive = false;
   function updateStatus(next = {}) {
     peerStatus = { ...peerStatus, ...next };
     state.status = peerStatus.state ?? state.status;
+    // Until the first sound path is up the room is connecting, not reconnecting (every join showed "Reconnecting").
+    if (state.status === 'live') everLive = true;
+    else if (state.status === 'reconnecting' && !everLive) state.status = 'connecting';
     events.emit('status', { state: state.status, latencyMs: Math.round((playback?.delay ?? 0) + (playback?.transit ?? 0)),
       peers: peerStatus.peers ?? 0, relayed: peerStatus.relayed ?? false });
   }
@@ -925,7 +966,8 @@ export function createRelayEngine({ api }) {
         if (serial !== generation) { ws.close(); return resolve(); }
         opened = true;
         // share: this page plays shared screens and sound, and 1080p (the node then asks for the newer layers).
-        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, share: true, max: view.size, codecs: [
+        view.sent = askedSize();
+        ws.send(JSON.stringify({ type: 'hello', relay: id, caps: { audio, video, share: true, max: view.sent, codecs: [
           ...(audio ? ['opus'] : []), ...(video ? ['vp8'] : []), ...(avc ? ['h264'] : []),
         ] } }));
         tracks.camera?.encoder.requestKey();
@@ -988,6 +1030,7 @@ export function createRelayEngine({ api }) {
     if (state.relayId) leave();
     const serial = ++generation;
     state.relayId = id;
+    everLive = false;
     playback = new Playback(events);
     playback.setVolume(state.listen);
     for (const [key, canvas] of previewCanvases) playback.attachVideo(key, canvas);
@@ -1172,7 +1215,7 @@ export function createRelayEngine({ api }) {
 
   // Counters for diagnostics and tests: audio buffer events and decoded video frames per speaker.
   const stats = () => ({ audio: { ...playback?.audioStats }, videoFrames: { ...playback?.videoFrames }, audioFrames: { ...playback?.audioFrames },
-    audioStreams: [...(playback?.audio.keys() ?? [])], size: view.size, loudness: { ...playback?.loudness }, videoHold: { ...playback?.videoHold }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
+    audioStreams: [...(playback?.audio.keys() ?? [])], size: view.size, asked: view.sent, loudness: { ...playback?.loudness }, videoHold: { ...playback?.videoHold }, heard: { ...playback?.heard }, delayMs: Math.round(playback?.delay ?? 0) });
 
   return { join, leave, setMic: on => capture('mic', on), setCamera: on => capture('camera', on),
     /** Host only. source: 'screen' (screen, window or tab, with its sound), 'sound' (only a tab's or the screen's

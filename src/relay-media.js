@@ -31,6 +31,14 @@ const STALE_MS = 35_000;
 const FAILURE_MS = 5000;
 const CORRUPT_LINK_MS = 60_000;
 const EXTENDED_LINK_TIMEOUT = 4000;
+// A parent with no ready replacement (often the host itself, the only one there is) is given longer: dropping it
+// costs seconds of silence until a new path is up, waiting costs nothing if it was only a slow moment.
+const SOLE_LINK_TIMEOUT = 4000;
+// Children are let go after this long without a word (their close can be lost with a dropped connection).
+const CHILD_TIMEOUT = 6000;
+// This node's 50 ms timer came this much late: the computer was busy or asleep. What the links sent meanwhile is
+// still unread (timers run before the network is read), so their silence says nothing about them.
+const SELF_STALL_MS = 300;
 // Frames in a row without a usable proof before a link counts as corrupt (a few seconds of media).
 const UNPROVEN_FRAMES = 400;
 const MAX_CAMERAS = 8;
@@ -247,7 +255,7 @@ class MediaRoom extends EventEmitter {
         const edge = this.edges.get(from);
         if (isKey(failed) && (edge?.parent === failed || edge?.standby === failed)) {
           const ttl = body.integrity === true ? CORRUPT_LINK_MS : FAILURE_MS;
-          this.failures.set(from, { key: failed, until: Date.now() + ttl });
+          this.failures.set(from, { key: failed, until: Date.now() + ttl, integrity: body.integrity === true });
         }
         if (want === true && edge && (!before || Date.now() - (before.resend ?? 0) > 500)) {
           next.resend = Date.now();
@@ -292,12 +300,14 @@ class MediaRoom extends EventEmitter {
     const now = Date.now();
     const members = new Map();
     const failed = new Map();
+    const refused = new Set();
     for (const [key, member] of this.members) {
       const role = this.room.role(key);
       if (!role || role === 'none' || now - member.at > STALE_MS) continue;
       members.set(key, { ...member, direct: speakerRoles.has(role) });
       const failure = this.failures.get(key);
       if (failure?.until > now) failed.set(key, failure.key);
+      if (failure?.until > now && failure.integrity) refused.add(key);
     }
     const slots = this.slots.map(key => key && speakerRoles.has(this.room.role(key)) ? key : null);
     // The host keeps a stream while muted: a shared screen or sound goes on.
@@ -312,7 +322,7 @@ class MediaRoom extends EventEmitter {
     const activeSpeakers = Math.max(1, [...this.room.speakers()].length);
     const sharing = Date.now() - (this.shareAt ?? -Infinity) < 5000 ? (this.room.kind === 'video' ? SHARE_KBPS : 0) + 128 : 0;
     const streamKbps = (this.room.kind === 'video' ? Math.min(activeSpeakers, 8) * 1600 + activeSpeakers * 32 : activeSpeakers * 32) + sharing;
-    const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, kind: this.room.kind, streamKbps });
+    const edges = assignTree({ root: this.room.me, members, previous: this.edges, failed, refused, kind: this.room.kind, streamKbps });
     const homeless = [...members.keys()].filter(key => key !== this.room.me && !edges.get(key)?.parent);
     if (homeless.length && homeless.join() !== this.homeless) note('no parent for', homeless.map(short).join(','), 'stream', streamKbps, 'kbps');
     this.homeless = homeless.join();
@@ -580,7 +590,11 @@ class MediaRoom extends EventEmitter {
       if (this.private) return;
       const key = this.slots[wire[0]];
       const instance = this.members.get(key)?.instance;
-      if (!key || !instance || directs && key !== peer || !maySendAny(this.room, key)) return;
+      if (!key || !instance || directs && key !== peer || !maySendAny(this.room, key)) {
+        // Remember it: the frames this proof covers will look unproven, not forged.
+        link.skippedProofAt = Date.now();
+        return;
+      }
       const batch = verifyBatch(this.room.id + '/' + instance, wire, Buffer.from(key, 'hex'));
       if (!batch) return this.badLink(peer, link, 'no batch (private)');
       // Keep a few recent batches: voice can be forwarded ahead of older queued video from the same speaker.
@@ -606,11 +620,14 @@ class MediaRoom extends EventEmitter {
       // Such a frame is not passed on, and the link stays. A frame that a kept proof should cover but does not
       // match is forged: that parent is dropped at once. (Punishing every unproven frame locked new viewers of a
       // shared screen out for a minute.)
+      // A frame newer than every kept proof is forged, unless this node just skipped a proof on this link (it did not
+      // know the sender's instance yet): then it is only unproven (12-09: that banned the host for a minute).
       const covered = proofs?.some(candidate => frame.seq >= candidate.seq && frame.seq < candidate.seq + candidate.count);
       const newer = proofs?.length && frame.seq >= Math.max(...proofs.map(candidate => candidate.seq + candidate.count));
-      if (covered || newer || ++link.unproven > UNPROVEN_FRAMES) {
-        return this.badLink(peer, link, covered ? 'frame outside its batch' : newer ? 'frame newer than proofs' : 'too many unproven');
-      }
+      const skipped = Date.now() - (link.skippedProofAt ?? -Infinity) < 10_000;
+      if (covered || newer && !skipped) return this.badLink(peer, link, covered ? 'frame outside its batch' : 'frame newer than proofs');
+      // Never played or passed on; a parent that keeps sending them is given up like a silent one (no ban).
+      if (++link.unproven > UNPROVEN_FRAMES) return this.badLink(peer, link, 'too many unproven', false);
       return;
     }
     link.unproven = 0;
@@ -641,9 +658,9 @@ class MediaRoom extends EventEmitter {
     }
   }
 
-  badLink(peer, link, reason = 'bad') {
+  badLink(peer, link, reason = 'bad', integrity = true) {
     note('refused link', short(peer), reason, this.parent === peer ? '(parent)' : '(child)');
-    if (this.parent === peer) this.loseParent(peer, true, reason);
+    if (this.parent === peer) this.loseParent(peer, integrity, reason);
     link.close();
   }
 
@@ -819,17 +836,26 @@ class MediaRoom extends EventEmitter {
       control(this, 'media_sig', { first: proofs[0].readUInt32LE(1), last: proofs.at(-1).readUInt32LE(1),
         count: proofs.length, hash: createHash('sha256').update(Buffer.concat(proofs)).digest('hex') });
     }
+    if (this.lastTick !== undefined && now - this.lastTick > SELF_STALL_MS) {
+      note('this computer paused', now - this.lastTick, 'ms: links get a fresh timeout');
+      for (const link of this.links.values()) link.lastHeard = Math.max(link.lastHeard, now);
+    }
+    this.lastTick = now;
     const upstream = this.links.get(this.parent);
     // A link that carries 1080p or a shared screen can bring a key frame (up to 512 KiB) that takes a home connection
     // more than a second; the parent's pings wait behind it. Give such a link longer before it counts as gone.
     const big = upstream?.extended && (this.subscription & (FULL | SHARE_VIDEO_LAYERS));
-    if (upstream?.ready && now - upstream.lastHeard > (big ? EXTENDED_LINK_TIMEOUT : LINK_TIMEOUT)) {
+    // A warm standby takes over at once; without one, losing the parent means seconds of silence.
+    const spare = [edge?.parent, edge?.standby].some(key => key && key !== this.parent && key !== this.failedParent &&
+      this.links.get(key)?.ready);
+    const limit = big ? EXTENDED_LINK_TIMEOUT : spare ? LINK_TIMEOUT : SOLE_LINK_TIMEOUT;
+    if (upstream?.ready && now - upstream.lastHeard > limit) {
       this.loseParent(this.parent, false, 'silent ' + (now - upstream.lastHeard) + ' ms');
       upstream.close();
     }
     // Children ping every 200 ms too: a child that went silent frees its slot (its close may never arrive).
     for (const [key, link] of this.links) {
-      if (key !== this.parent && link.ready && now - link.lastHeard > 4 * LINK_TIMEOUT) {
+      if (key !== this.parent && link.ready && now - link.lastHeard > CHILD_TIMEOUT) {
         this.links.delete(key);
         link.close();
         this.updateSubscription();
@@ -873,7 +899,10 @@ class MediaRoom extends EventEmitter {
     // Delivered traffic is a lower bound while all active children drain.
     const actualKbps = Math.round(bytes * 8 / elapsed);
     this.observedKbps = this.observedKbps === undefined ? actualKbps : Math.round((this.observedKbps + actualKbps) / 2);
-    const congested = children.some(([, link]) => link.queue.lagged);
+    // A full upload slows every child at once. One child that lags alone has a slow connection or computer of its own:
+    // taking a slot away for it pushed the next listener under that slow one, or left it with no parent at all.
+    const lagging = children.filter(([, link]) => link.queue.lagged).length;
+    const congested = lagging > 0 && (children.length === 1 ? !this.root : lagging >= Math.max(2, Math.ceil(children.length / 2)));
     let fanout = this.fanout;
     if (congested) fanout = Math.max(this.root ? 1 : 0, fanout - 1);
     else if (fanout === 0 || children.length >= fanout && actualKbps > 16) {

@@ -13,7 +13,7 @@ export function mediaCapacity(kind, member, streamKbps = kind === 'video' ? 1600
  * (shared screens and sound, 1080p) gets a parent that also knows them (or the root) whenever one has room: an older
  * forwarder would pass it voice and camera only.
  */
-export function assignTree({ root, members, previous = new Map(), failed = new Map(), kind, streamKbps }) {
+export function assignTree({ root, members, previous = new Map(), failed = new Map(), refused = new Set(), kind, streamKbps }) {
   const capacities = new Map([...members].map(([key, member]) => [key, mediaCapacity(kind, member, streamKbps)]));
   const capacity = key => capacities.get(key) ?? 0;
   const newer = key => members.get(key)?.layers === true;
@@ -27,10 +27,12 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
   const depth = new Map([[root, 0]]);
   const assigned = new Map();
   const used = new Map();
-  const eligible = (child, parent, leaveSpare = false, strict = true) => {
+  // avoid: keep away from the parent this child lost. When nothing else has room (a small room: the host is the only
+  // parent), the same parent again is better than no sound; not after forged frames (refused).
+  const eligible = (child, parent, leaveSpare = false, strict = true, avoid = true) => {
     const slots = capacity(parent);
     const reserve = leaveSpare && slots > 1 ? 1 : 0;
-    return depth.has(parent) && parent !== failed.get(child) && (used.get(parent) ?? 0) < slots - reserve &&
+    return depth.has(parent) && (!avoid || parent !== failed.get(child)) && (used.get(parent) ?? 0) < slots - reserve &&
       (!strict || fits(child, parent));
   };
   const put = (child, parent) => {
@@ -59,22 +61,29 @@ export function assignTree({ root, members, previous = new Map(), failed = new M
     remaining = pending.size;
     preserve();
   }
-  for (const child of pending) {
-    const candidateFor = (leaveSpare, strict = true) => {
-      let parent;
-      for (const candidate of depth.keys()) {
-        if (!eligible(child, candidate, leaveSpare, strict)) continue;
-        if (!parent || depth.get(candidate) < depth.get(parent) ||
-            depth.get(candidate) === depth.get(parent) && order(candidate, parent) < 0) parent = candidate;
-      }
-      return parent;
-    };
-    const parent = candidateFor(true) ?? candidateFor(false) ?? candidateFor(false, false);
-    if (!parent) continue;
-    put(child, parent);
-    pending.delete(child);
-    preserve();
-  }
+  const candidateFor = (child, leaveSpare, strict = true, avoid = true) => {
+    let parent;
+    for (const candidate of depth.keys()) {
+      if (!eligible(child, candidate, leaveSpare, strict, avoid)) continue;
+      if (!parent || depth.get(candidate) < depth.get(parent) ||
+          depth.get(candidate) === depth.get(parent) && order(candidate, parent) < 0) parent = candidate;
+    }
+    return parent;
+  };
+  const place = (avoid = true) => {
+    for (const child of pending) {
+      const parent = candidateFor(child, true) ?? candidateFor(child, false) ?? candidateFor(child, false, false) ??
+        (avoid || refused.has(child) ? undefined : candidateFor(child, false, false, false));
+      if (!parent) continue;
+      put(child, parent);
+      pending.delete(child);
+      preserve();
+    }
+  };
+  place();
+  // Children placed later may have room for one that found none; then, as a last resort, the parent it lost.
+  if (pending.size) place();
+  if (pending.size) place(false);
   const standbyUse = new Map();
   const warmLinks = new Map();
   for (const child of listeners) {

@@ -187,6 +187,28 @@ test('mix worklet removes spare delay by skipping silent packets only', () => {
   assert.equal(stats.dropped, 0);
 });
 
+test('continuous music after a long stall plays everything and shrinks back with short spaced skips', () => {
+  // Shared music never goes quiet. The listener's computer stalls for 1.5 s at packet 100: those packets arrive at
+  // once. Before 0.1.34 the buffer cut up to 2 s of music in one piece when it shrank back.
+  const packets = [];
+  for (let k = 0; k < 1500; k++) {
+    const sent = 100 + k * 20;
+    const arrive = (k >= 100 && k < 175 ? 100 + 175 * 20 : sent) * 48;
+    packets.push({ tsMs: 20_000 + k * 20, arrive, samples: tone(k) });
+  }
+  // Stop while packets still flow (the last is sent at 30.1 s) to read the buffer length.
+  const { all, stats, mix } = playout({ target: 250, packets, until: 48 * 29_000 });
+  assert.equal(stats.dropped, 0, 'nothing dropped');
+  assert.ok((stats.skipped ?? 0) > 0, 'shrank by skipping single packets');
+  // At most a 10% catch-up: never two skips closer than LOUD_EVERY packets, so the spare delay drains gradually.
+  assert.ok(stats.skipped <= Math.ceil(1450 / 10), 'skips ' + stats.skipped);
+  const last = mix.streams.get('a').queue.at(-1);
+  const delayMs = (last.start + last.samples.length - 48 * 29_000) / 48;
+  assert.ok(delayMs < 700, 'buffer back near its target, ' + Math.round(delayMs) + ' ms');
+  // The stall itself leaves a gap (no data arrived); after the backlog arrives nothing more goes silent.
+  assert.ok(holes(all.subarray(48 * 4000)) < 48 * 5, 'no silence after the stall, ' + holes(all.subarray(48 * 4000)) + ' frames');
+});
+
 test('shared sound keeps its stereo, voices play on both sides, and only voices light speaking rings', () => {
   const test = worklets();
   const capture = test.create('capture-stereo');

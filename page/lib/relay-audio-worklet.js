@@ -67,6 +67,10 @@ class RelayCaptureStereo extends AudioWorkletProcessor {
 const RAMP = 96; // 2 ms fades at the edges of a gap
 const WINDOW = 150; // 3 s of 20 ms packets for the jitter estimate
 const QUIET = 0.004; // packet RMS treated as silence when shrinking the buffer
+// Sound that never goes quiet (shared music, a game) cannot shrink by skipping silence. When it holds this much more
+// than it needs, one 20 ms packet is skipped with short fades, at most every LOUD_EVERY packets (a 10% catch-up).
+const LOUD_EXCESS = 120;
+const LOUD_EVERY = 10;
 
 // Adaptive playout buffer. Each speaker's packets carry the sender's capture time. The buffer measures how late
 // packets arrive compared with the fastest recent one and holds back enough to cover 98% of them; a late packet
@@ -162,8 +166,10 @@ class RelayMix extends AudioWorkletProcessor {
       const tail = stream.queue.at(-1);
       if (tail && stream.base < tail.start + tail.samples.length) stream.base = tail.start + tail.samples.length;
       start = stream.base;
-    } else if (start > currentFrame + this.frames(need + 400)) {
-      // Far ahead (the sender skipped ahead or the network burst after a stall): re-anchor when it is safe.
+    } else if (start > currentFrame + this.frames(need + 400) && start !== stream.nextStart) {
+      // Far ahead and not the next packet in line (the sender skipped ahead): re-anchor when it is safe. The next
+      // packet in line is never dropped here: after a stall the buffer is too long for a while and shrinks below,
+      // a few milliseconds at a time (dropping here cut out up to 2 s of music).
       if (!idle) { this.stats.dropped++; return; }
       this.anchor(stream, rel, extra);
       start = stream.base;
@@ -177,12 +183,22 @@ class RelayMix extends AudioWorkletProcessor {
       stream.slackMin = Infinity;
       stream.windowAt = currentFrame;
     }
+    stream.sinceLoud = (stream.sinceLoud ?? LOUD_EVERY) + 1;
     if (stream.shrink >= this.ms(length) && !idle) {
       let power = 0;
       for (const sample of samples) power += sample * sample;
       if (right) for (const sample of right) power += sample * sample;
       if (right) power /= 2;
-      if (Math.sqrt(power / length) < QUIET) {
+      const quiet = Math.sqrt(power / length) < QUIET;
+      if (quiet || stream.shrink >= LOUD_EXCESS && stream.sinceLoud >= LOUD_EVERY) {
+        if (!quiet) {
+          stream.sinceLoud = 0;
+          // The packet before fades out, the one after fades in: no click where the sound was cut.
+          const tail = stream.queue.at(-1);
+          if (tail && tail.start + tail.samples.length === start) tail.fadeOut = true;
+          stream.splice = true;
+          this.stats.skipped = (this.stats.skipped ?? 0) + 1;
+        }
         stream.base -= length;
         stream.shrink -= this.ms(length);
         stream.nextStart = start;
@@ -190,7 +206,8 @@ class RelayMix extends AudioWorkletProcessor {
         return;
       }
     }
-    const fadeIn = stream.nextStart === undefined || start !== stream.nextStart;
+    const fadeIn = stream.nextStart === undefined || start !== stream.nextStart || stream.splice === true;
+    stream.splice = false;
     if (fadeIn && !idle) this.stats.gaps++;
     stream.nextStart = start + length;
     stream.queue.push({ start, samples, right, fadeIn });
@@ -213,7 +230,7 @@ class RelayMix extends AudioWorkletProcessor {
         const first = Math.max(start, currentFrame);
         const last = Math.min(start + samples.length, end);
         const next = queue[i + 1];
-        const fadeOut = !next || next.start !== start + samples.length;
+        const fadeOut = queue[i].fadeOut === true || !next || next.start !== start + samples.length;
         for (let at = first; at < last; at++) {
           const index = at - start;
           let gain = 1;
