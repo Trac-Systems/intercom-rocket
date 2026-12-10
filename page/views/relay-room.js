@@ -1,8 +1,9 @@
 // Relays: the room sheet (voice and video), host controls, people, comments, private info, the dock (mini player)
 import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // and local reminders. One Relay at a time (relay-store.js).
-import { html, useApp, useState, useEffect, useRef, useTool, useAreas, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useRef, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
+import { pickDevices, tail } from '../lib/bounded.js';
 import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
@@ -218,6 +219,18 @@ function useInputs() {
   return [inputs, load];
 }
 
+// Bounded: a sound input menu shows at most INPUTS_SHOWN inputs (the chosen one always), with a search past that.
+const INPUTS_SHOWN = 10;
+function InputItems({ inputs, current, item }) {
+  const [q, setQ] = useState('');
+  const pick = pickDevices(inputs, q, current, INPUTS_SHOWN, (m, i) => m.label || 'Sound input ' + (i + 1));
+  return html`${inputs.length > INPUTS_SHOWN && html`<input type="search" class="find sm" value=${q} maxlength="80" placeholder=${'Search ' + inputs.length + ' sound inputs'}
+      aria-label="Search sound inputs" onInput=${(e) => setQ(e.target.value)} onKeyDown=${(e) => e.stopPropagation()}/>`}
+    ${pick.rows.map((x) => item(x.d, x.l))}
+    ${pick.more && html`<div class="menu-h">Search to see the others</div>`}
+    ${q && !pick.rows.length && html`<button role="menuitem" disabled>No sound input matches</button>`}`;
+}
+
 /** Host, during a screen share: take the sound from a sound input (a game through a loopback device). */
 function SoundFrom({ s, none }) {
   const [inputs, load] = useInputs();
@@ -226,8 +239,8 @@ function SoundFrom({ s, none }) {
   return html`<${Pop} label=${none ? 'Add sound' : 'Choose the sound'} tip=${none ? null : 'Choose the sound'} cls="share-tg" start pcls="snd-pop"
       onOpen=${() => { setHelp(null); load(); }} btn=${btn}>${(close) => help ? html`<${SoundHelp} os=${help} setOs=${setHelp}/>` : html`<div class="menu" role="menu">
     <div class="menu-h">Sound from</div>
-    ${inputs.map((m, i) => html`<button role="menuitemradio" aria-checked=${s.shareSound === m.id} key=${m.id} onClick=${() => { close(false); setShareSound(m.id); }}>
-      <${Icon} n=${s.shareSound === m.id ? 'check' : 'sound'}/><span class="clamp">${m.label || 'Sound input ' + (i + 1)}</span></button>`)}
+    <${InputItems} inputs=${inputs} current=${s.shareSound} item=${(m, l) => html`<button role="menuitemradio" aria-checked=${s.shareSound === m.id} key=${m.id} onClick=${() => { close(false); setShareSound(m.id); }}>
+      <${Icon} n=${s.shareSound === m.id ? 'check' : 'sound'}/><span class="clamp">${l}</span></button>`}/>
     ${inputs.length === 0 && html`<button role="menuitem" disabled>No sound inputs</button>`}
     <button role="menuitem" class="snd-how" onClick=${() => setHelp(ownOs())}><${Icon} n="info"/>How to add a game’s sound</button>
   </div>`}<//>`;
@@ -295,8 +308,8 @@ function ShareControl({ r }) {
     ${r.kind === 'video' && html`<button role="menuitem" onClick=${() => { close(false); setShare(true, 'screen'); }}><${Icon} n="screen"/>Screen, window or tab</button>`}
     <button role="menuitem" onClick=${() => { close(false); setShare(true, 'sound'); }}><${Icon} n="sound"/>Only a tab’s sound</button>
     ${inputs.length > 0 && html`<div class="menu-h">Sound input</div>`}
-    ${inputs.map((m, i) => html`<button role="menuitem" key=${m.id} onClick=${() => { close(false); setShare(true, { device: m.id }); }}>
-      <${Icon} n="sound"/><span class="clamp">${m.label || 'Sound input ' + (i + 1)}</span></button>`)}
+    <${InputItems} inputs=${inputs} item=${(m, l) => html`<button role="menuitem" key=${m.id} onClick=${() => { close(false); setShare(true, { device: m.id }); }}>
+      <${Icon} n="sound"/><span class="clamp">${l}</span></button>`}/>
   </div>`}<//>`;
 }
 
@@ -526,6 +539,8 @@ function People({ r, onClose }) {
   const mod = canModerate(r);
   const [tab, setTab] = useState(s.peopleTab || (mod && r.requests?.length ? 'requests' : 'speakers'));
   const [inv, setInv] = useState(null);
+  // Bounded: REQUESTS_SHOWN pending requests at once (the node keeps up to 64), with the total and Show more.
+  const reqs = usePage(r.requests || [], REQUESTS_SHOWN);
   const tabs = [...(mod ? [['requests', 'Requests' + (r.requests?.length ? ` (${r.requests.length})` : '')]] : []), ['speakers', 'Speakers'], ['listeners', 'Listeners']];
   const answer = (k, accept) => act(() => api.tool('relay_answer', { id: r.id, key: k, accept }), accept ? 'Now a speaker' : 'Declined').then(refresh);
   const row = (p, right) => html`<div class="prow" key=${p.key}><${Avatar} p=${p} size=${40}/>
@@ -536,9 +551,9 @@ function People({ r, onClose }) {
       <div class="row end"><button class="btn primary sm" disabled=${!inv.length} onClick=${() => act(() => api.tool('relay_invite', { id: r.id, keys: inv }), inv.length === 1 ? 'Invite sent' : inv.length + ' invites sent').then((x) => { if (x) { setInv(null); refresh(); } })}>Send invites</button></div></div>`}
     <div class="tabs" role="tablist" aria-label="People">${tabs.map(([k, l]) => html`<button role="tab" key=${k} aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${l}</button>`)}</div>
     <div class="plist">
-      ${tab === 'requests' && ((r.requests || []).length ? r.requests.map((p) => row(p, html`<div class="row gap-s">
+      ${tab === 'requests' && ((r.requests || []).length ? html`${reqs.rows.map((p) => row(p, html`<div class="row gap-s">
           <button class="btn ghost sm" onClick=${() => answer(p.key, false)} aria-label=${'Decline ' + nameOf(p)}>Decline</button>
-          <button class="btn primary sm" onClick=${() => answer(p.key, true)} aria-label=${'Accept ' + nameOf(p)}>Accept</button></div>`))
+          <button class="btn primary sm" onClick=${() => answer(p.key, true)} aria-label=${'Accept ' + nameOf(p)}>Accept</button></div>`))}${reqs.bar}`
         : html`<p class="muted pad">No requests right now. ${r.speakRequests === 'everyone' ? 'Everyone can ask to speak.' : r.speakRequests === 'following' ? 'People you follow can ask to speak.' : 'Only people you invite can speak.'}</p>`)}
       ${tab === 'speakers' && stage(r).map((p) => row(p, html`<${PersonMenu} r=${r} p=${p} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
       ${tab === 'listeners' && html`${listeners(r).map((p) => row({ ...p, role: 'listener' }, html`<${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} cls="iconbtn" label=${'Options for ' + nameOf(p)}><${Icon} n="dots"/><//>`))}
@@ -548,7 +563,10 @@ function People({ r, onClose }) {
   <//>`;
 }
 
+const REQUESTS_SHOWN = 12;
+
 /* ---------- comments ---------- */
+const COMMENTS_SHOWN = 50;
 function Comments({ r }) {
   const { api, me } = useApp();
   const s = useSession();
@@ -556,11 +574,16 @@ function Comments({ r }) {
   const [busy, setBusy] = useState(false);
   const list = useRef(null);
   const priv = r.audience === 'private';
+  // Bounded view: COMMENTS_SHOWN rows at once. "Earlier comments" pages back through what is kept (200), then asks the
+  // node for older pages (one page held at a time); "Newer" / "Latest" go back.
+  const [back, setBack] = useState(0);
+  const [old, setOld] = useState(null);
+  const [noMore, setNoMore] = useState(false);
   useEffect(() => {
     if (s.comments) return;
     api.tool('relay_comments', { id: r.id, limit: 100 }).then((d) => { if (session().id === r.id) patch({ comments: withLive(d.comments || []) }); }, () => patch({ comments: withLive([]) }));
   }, [r.id]);
-  useEffect(() => { const el = list.current; if (el) el.scrollTop = el.scrollHeight; }, [s.comments?.length]);
+  useEffect(() => { const el = list.current; if (el && !back && !old) el.scrollTop = el.scrollHeight; }, [s.comments?.length, back, old]);
   useEffect(() => { document.getElementById('rc-ta')?.focus(); }, []);
   const send = async (e) => {
     e?.preventDefault();
@@ -575,7 +598,19 @@ function Comments({ r }) {
   const pin = (c, on) => act(() => api.tool('relay_pin', { id: r.id, post: c.post, on }), on ? 'Pinned' : 'Unpinned').then(refresh);
   const isPin = (c) => !!c.post && pinned.has(c.post.key + '/' + c.post.id);
   const pins = (s.comments || []).filter(isPin);
-  const rows = (s.comments || []).filter((c) => !isPin(c));
+  const kept = (s.comments || []).filter((c) => !isPin(c));
+  const end = Math.max(0, kept.length - back * COMMENTS_SHOWN), start = Math.max(0, end - COMMENTS_SHOWN);
+  const rows = old ? old.rows : kept.slice(start, end);
+  const earlier = async () => {
+    if (!old && start > 0) { setBack(back + 1); list.current?.scrollTo(0, 0); return; }
+    const first = rows[0];
+    if (!first) return;
+    const d = await act(() => api.tool('relay_comments', { id: r.id, limit: COMMENTS_SHOWN, before: Date.parse(first.at) }));
+    const got = mergeComments([], d?.comments || [], [], COMMENTS_SHOWN);
+    if (got.length) { setOld({ rows: got }); list.current?.scrollTo(0, 0); } else if (d) setNoMore(true);
+  };
+  const latest = () => { setOld(null); setBack(0); setNoMore(false); };
+  const noOlder = noMore || (!old && start === 0 && kept.length < COMMENTS_SHOWN);
   return html`<aside class="rcom" aria-label="Comments">
     <div class="rcom-h"><b>Comments</b><span class="grow"></span><button class="iconbtn" aria-label="Close comments" onClick=${() => patch({ panel: null })}><${Icon} n="x"/></button></div>
     ${priv ? html`<div class="rcom-note"><${Icon} n="lock"/>Only members see these comments.${r.record ? ' They are part of the recording.' : ''}</div>`
@@ -583,11 +618,14 @@ function Comments({ r }) {
     ${pins.length > 0 && html`<div class="rcom-pins">${pins.map((c) => html`<div class="rcom-pin" key=${'pin' + c.id}><span class="muted sm"><${Icon} n="pin"/>Pinned</span>
       <${CommentRow} c=${c} right=${mod && html`<button class="iconbtn xs" aria-label="Unpin" data-tip="Unpin" onClick=${() => pin(c, false)}><${Icon} n="x"/></button>`}/></div>`)}</div>`}
     <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
+      ${(rows.length > 0 && !noOlder) && html`<div class="rcom-pg"><button type="button" class="btn ghost sm" onClick=${earlier}>Earlier comments</button></div>`}
       ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
           ...${atLink(r, c)}
           right=${html`<${MomentLink} r=${r} c=${c}/>${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
             onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}`}/>`)
         : html`<div class="rcom-empty"><b>No comments yet</b><span class="muted sm">Say something. ${priv ? 'Only members will see it.' : 'It posts as a public reply.'}</span></div>`}
+      ${(old || back > 0) && html`<div class="rcom-pg">${!old && html`<button type="button" class="btn ghost sm" onClick=${() => setBack(back - 1)}>Newer</button>`}
+        <button type="button" class="btn ghost sm" onClick=${latest}>Latest</button></div>`}
     </div>
     <form class="rcom-f" onSubmit=${send}>
       <label class="sr" for="rc-ta">Write a comment</label>

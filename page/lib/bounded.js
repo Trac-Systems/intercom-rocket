@@ -93,3 +93,14 @@ export function tokens(text, max) {
   const uniq = [...new Set(all)];
   return { list: uniq.slice(0, max), over: uniq.length > max };
 }
+
+/**
+ * A capped device choice: at most `cap` devices matching `q`, the current one always among them (first when it would
+ * fall outside), `more` when others match. `label(d, i)` names a device by its place in the full list.
+ */
+export function pickDevices(list, q, current, cap, label) {
+  const named = list.map((d, i) => ({ d, l: label(d, i) }));
+  const cur = named.find((x) => x.d.id === current);
+  const r = matches(named.filter((x) => x !== cur), q, cur ? cap - 1 : cap, (x) => x.l);
+  return { rows: cur ? [cur, ...r.rows] : r.rows, more: r.more };
+}

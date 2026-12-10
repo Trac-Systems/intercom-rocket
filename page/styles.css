@@ -615,7 +615,7 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .lc-src::before { content: '\00b7'; margin-right: 10px; }
 
 /* ---------- popover, modal, tooltip, toast ---------- */
-.pop { position: fixed; z-index: 60; min-width: 200px; max-width: min(340px, calc(100vw - 16px)); background: var(--surface); border-radius: var(--r); box-shadow: var(--shadow); padding: 6px; cursor: default; }
+.pop { position: fixed; z-index: 60; min-width: 200px; max-width: min(340px, calc(100vw - 16px)); background: var(--surface); border-radius: var(--r); box-shadow: var(--shadow); padding: 6px; cursor: default; max-height: calc(100dvh - 16px); overflow-y: auto; }
 .pop.wide { padding: 14px 16px; }
 .pop:focus { outline: none; }
 .menu { display: flex; flex-direction: column; }
@@ -1059,3 +1059,7 @@ body:has(.dock) main { padding-bottom: 96px; }
 .find { width: 100%; max-width: 360px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; }
 .find-row { padding: 8px 16px; }
 .card .find-row, .pfield .find-row { padding: 10px 0 0; }
+.dev-pick { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; min-width: 0; }
+.dev-pick .find { max-width: 240px; }
+.menu .find { margin: 4px 8px 6px; width: calc(100% - 16px); }
+.rcom-pg { display: flex; justify-content: center; gap: 8px; padding: 8px 0; }

@@ -153,6 +153,11 @@ export function addRelays(w, change) {
   reply(ended, 'tomas', 'The part about deletes is the honest answer most networks avoid.', 3 * H + 40 * MIN);
   reply(ended, 'atlas_curator', 'Added to today’s digest: segment at 18:00 on what a node should keep.', 3 * H + 20 * MIN, true);
   reply(video, 'aiko', 'Share your screenshots in the replies, I’ll pin the good ones.', 10 * MIN);
+  // ROCKET_DEV_MANY=1: a busy chat (400 comments), to check the panel keeps 200 and shows one page.
+  if (process.env.ROCKET_DEV_MANY === '1') {
+    const hs = ['jonas_k', 'lin_wei', 'priya', 'tomas', 'kofi', 'sam_r', 'aiko', 'noor'];
+    for (let i = 0; i < 400; i++) reply(voice, hs[i % hs.length], 'Busy chat comment ' + (i + 1), 37 * MIN - i * 5000);
+  }
 
   /* ---------- tools ---------- */
   const commentsOf = (r) => {
@@ -361,7 +366,7 @@ export function addRelays(w, change) {
       push(r.id, { type: 'comment', comment: c });
       return { comment: c };
     },
-    relay_comments(a) { const r = get(a.id); return { comments: commentsOf(r).slice(-Math.max(1, Math.min(200, a.limit || 100))) }; },
+    relay_comments(a) { const r = get(a.id); const all = commentsOf(r).filter((c) => !a.before || Date.parse(c.at) < a.before); return { comments: all.slice(-Math.max(1, Math.min(100, a.limit || 20))).reverse() }; },
     relay_keep(a) {
       const r = get(a.id); if (!r.record) throw E(409, 'conflict', 'The host is not recording this Relay');
       r.keeping = !!a.on;

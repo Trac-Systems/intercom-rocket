@@ -7,6 +7,7 @@ import { RelayBadges, NO_RELAYS } from './relay.js';
 import { CommentRow, MomentLink } from './relay-room.js';
 import { Head } from './feeds.js';
 import { at } from '../lib/format.js';
+import { pickDevices } from '../lib/bounded.js';
 
 const nameOf = (p) => sharedName(p, { atHandle: true });
 
@@ -134,11 +135,26 @@ const capLabel = (b) => CAPS.find(([v]) => v === b)?.[1] ?? bytesLabel(b);
 
 /** Select options for a device list: always a "System default" entry (the saved default is ''), a name for every
  * device even before the browser reveals labels, and the saved device when it is not connected now. */
-export function deviceOptions(list, saved, noun) {
+// Bounded: at most DEVICES_SHOWN devices (the current one always among them); `q` narrows them down by name.
+export const DEVICES_SHOWN = 10;
+export function deviceOptions(list, saved, noun, q = '') {
   const devices = list.filter((d) => d.id && d.id !== 'default');
-  const options = [['', 'System default'], ...devices.map((d, i) => [d.id, d.label || noun + ' ' + (i + 1)])];
-  if (saved && !options.some(([id]) => id === saved)) options.push([saved, 'Saved ' + noun.toLowerCase() + ' (not connected)']);
+  const pick = pickDevices(devices, q, saved, DEVICES_SHOWN, (d, i) => d.label || noun + ' ' + (i + 1));
+  const options = [['', 'System default'], ...pick.rows.map((x) => [x.d.id, x.l])];
+  if (saved && !devices.some((d) => d.id === saved)) options.push([saved, 'Saved ' + noun.toLowerCase() + ' (not connected)']);
+  options.more = pick.more;
+  options.total = devices.length;
   return options;
+}
+
+/** A device select with a search next to it once there are more devices than it shows. */
+function DeviceSelect({ id, list, saved, noun, onSave }) {
+  const [q, setQ] = useState('');
+  const opts = deviceOptions(list, saved, noun, q);
+  return html`<div class="dev-pick">${opts.total > DEVICES_SHOWN && html`<input type="search" class="find sm" value=${q} maxlength="80" placeholder=${'Search ' + opts.total + ' ' + noun.toLowerCase() + 's'}
+      aria-label=${'Search ' + noun.toLowerCase() + 's'} onInput=${(e) => setQ(e.target.value)}/>`}
+    <select id=${id} value=${saved || ''} onChange=${(e) => onSave(e.target.value)}>${opts.map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select>
+    ${opts.more && html`<span class="muted sm">Showing ${DEVICES_SHOWN}; search for others</span>`}</div>`;
 }
 
 export function RelaySettings() {
@@ -179,8 +195,8 @@ export function RelaySettings() {
     <h2 class="sect">Microphone and camera</h2>
     <section class="card relay-set" aria-label="Microphone and camera">
       ${dev === null ? html`<${Loading}/>` : dev === false ? html`<p class="muted">Device choice needs Relays on your node.</p>` : html`
-        <label class="setrow" for="rs-mic"><b>Microphone</b>${dev.mics.length ? html`<select id="rs-mic" value=${v.mic || ''} onChange=${(e) => save({ mic: e.target.value })}>${deviceOptions(dev.mics, v.mic, 'Microphone').map(([id, l]) => html`<option value=${id}>${l}</option>`)}</select>` : html`<span class="muted sm">No microphone found</span>`}</label>
-        <label class="setrow" for="rs-cam"><b>Camera</b>${dev.cameras.length ? html`<select id="rs-cam" value=${v.camera || ''} onChange=${(e) => save({ camera: e.target.value })}>${deviceOptions(dev.cameras, v.camera, 'Camera').map(([id, l]) => html`<option value=${id}>${l}</option>`)}</select>` : html`<span class="muted sm">No camera found</span>`}</label>
+        <label class="setrow" for="rs-mic"><b>Microphone</b>${dev.mics.length ? html`<${DeviceSelect} id="rs-mic" list=${dev.mics} saved=${v.mic} noun="Microphone" onSave=${(mic) => save({ mic })}/>` : html`<span class="muted sm">No microphone found</span>`}</label>
+        <label class="setrow" for="rs-cam"><b>Camera</b>${dev.cameras.length ? html`<${DeviceSelect} id="rs-cam" list=${dev.cameras} saved=${v.camera} noun="Camera" onSave=${(camera) => save({ camera })}/>` : html`<span class="muted sm">No camera found</span>`}</label>
         ${!named && html`<div class="setrow"><span class="muted sm">Device names show once Rocket may use your microphone and camera.</span><button class="btn ghost sm" onClick=${askNames}>Show device names</button></div>`}`}
       <div class="setrow"><div><b>Echo cancellation</b><div class="muted sm">Keeps your speakers out of your microphone.</div></div><${Switch} on=${v.echoCancellation} label="Echo cancellation" onChange=${(x) => save({ echoCancellation: x })}/></div>
       <div class="setrow"><div><b>Noise suppression</b><div class="muted sm">Filters steady background noise.</div></div><${Switch} on=${v.noiseSuppression} label="Noise suppression" onChange=${(x) => save({ noiseSuppression: x })}/></div>

@@ -233,6 +233,9 @@ export function createRelayEngine({ api, config = readConfig, pollMs = 250, leve
 
   async function devices() {
     const cfg = config();
+    // `devices: n` (rocket.relayFake): n extra inputs of each kind, to check the pickers stay bounded.
+    const many = (kind, label) => Array.from({ length: Math.min(500, cfg.devices | 0) }, (_, i) => ({ id: kind + '-' + i, label: label + ' ' + (i + 1) }));
+    if (cfg.devices) return { mics: [{ id: 'default', label: 'Default' }, ...many('mic', 'Virtual input')], cameras: many('cam', 'Virtual camera') };
     return {
       mics: cfg.mic === 'nodevice' ? [] : [{ id: 'default', label: 'MacBook Pro Microphone' }, { id: 'usb', label: 'USB Podcast Mic' }],
       cameras: cfg.camera === 'nodevice' ? [] : [{ id: 'facetime', label: 'FaceTime HD Camera' }, { id: 'desk', label: 'Desk Camera 4K' }],

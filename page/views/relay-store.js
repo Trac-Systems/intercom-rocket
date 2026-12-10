@@ -90,11 +90,19 @@ export const getEngine = () => engine;
 
 let live = [];
 const commentKey = (c) => (c.post?.key || c.key || '') + '/' + c.id;
-/** Comments in time order, each once (a live comment and its synced reply share the post id). */
-export function mergeComments(list, more) {
+/** Comments kept in memory for the open Relay: the newest COMMENTS_MAX, plus the pinned ones (at most 3). */
+export const COMMENTS_MAX = 200;
+const pinKey = (c) => (c.post ? c.post.key + '/' + c.post.id : null);
+/** Comments in time order, each once (a live comment and its synced reply share the post id); bounded to `max`
+ * newest, keeping the pinned (`pinned`: the Relay's pin refs) however old. */
+export function mergeComments(list, more, pinned = S.relay?.pinned, max = COMMENTS_MAX) {
   const seen = new Map();
   for (const c of [...(list || []), ...more]) if (c && !seen.has(commentKey(c))) seen.set(commentKey(c), c);
-  return [...seen.values()].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+  const all = [...seen.values()].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+  if (all.length <= max) return all;
+  const pins = new Set((pinned || []).slice(0, 3).map((p) => p.key + '/' + p.id));
+  const keep = new Set(all.filter((c) => !pins.has(pinKey(c))).slice(-max));
+  return all.filter((c) => keep.has(c) || pins.has(pinKey(c)));
 }
 /** The loaded comment list plus live comments that arrived before it. */
 export function withLive(list) {
@@ -115,7 +123,7 @@ function onEvent(ev) {
     if (!ev.comment) return;
     // Before the panel has loaded the list, keep live comments so they are merged in when it opens.
     if (S.comments) patch({ comments: mergeComments(S.comments, [ev.comment]) });
-    else live = mergeComments(live, [ev.comment]).slice(-100);
+    else live = mergeComments(live, [ev.comment], [], 100);
     return;
   }
   if (ev.type === 'ended') { patch({ ended: true, status: 'ended', mic: false, camera: false, share: false }); refresh(); return; }

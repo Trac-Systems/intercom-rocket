@@ -292,15 +292,23 @@ export function Pop({ label, tip, btn, cls = 'iconbtn', children, wide, onOpen, 
   const close = useCallback((refocus = true) => { setOpen(false); if (refocus) b.current?.focus(); }, []);
   useLayoutEffect(() => {
     if (!open || !b.current || !p.current) return;
-    const r = b.current.getBoundingClientRect(), pr = p.current.getBoundingClientRect();
-    // `start`: open from the button's left edge (composer tools, like X); menus line up on the right.
-    let left = Math.min(Math.max(8, start ? r.left - 8 : r.right - pr.width), innerWidth - pr.width - 8);
-    let top = r.bottom + 6;
-    if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
-    setPos({ top, left });
+    const place = () => {
+      if (!b.current || !p.current) return;
+      const r = b.current.getBoundingClientRect(), pr = p.current.getBoundingClientRect();
+      // `start`: open from the button's left edge (composer tools, like X); menus line up on the right.
+      const left = Math.min(Math.max(8, start ? r.left - 8 : r.right - pr.width), innerWidth - pr.width - 8);
+      let top = r.bottom + 6;
+      if (top + pr.height > innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
+      setPos((o) => (o.top === top && o.left === left ? o : { top, left }));
+    };
+    place();
+    // Content that loads or filters after opening (a device list) changes the height: place it again.
+    const ro = new ResizeObserver(place);
+    ro.observe(p.current);
     // Menus focus their first item; informational popovers focus themselves (no tooltip flash on open).
     const first = /** @type {HTMLElement|null} */ (p.current.querySelector('[role="menuitem"]:not(:disabled),button:not(:disabled),input,select,textarea'));
     (first || p.current).focus();
+    return () => ro.disconnect();
   }, [open]);
   useEffect(() => {
     if (!open) return;

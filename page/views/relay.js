@@ -1,7 +1,7 @@
 // Relays in the feed: the Relay card on a Relay post (scheduled / live / ended), the live bar above Home, the
 import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // composer's Start / Schedule sheet and the deep-link page (#/relay/<id>).
-import { html, useApp, useState, useEffect, useMemo, useTool, Icon, Avatar, Modal, Confirm, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useMemo, useTool, usePage, Icon, Avatar, Modal, Confirm, Switch, Loading, Empty, act, toast, go } from '../lib/ui.js';
 import { count, at } from '../lib/format.js';
 import { TITLE_MAX, whenLabel, relative, validateSchedule, dateBounds, defaultStart, localInputs, editChanges, zoneId, zoneLabel, lengthLabel, stage, listening } from '../lib/relay-format.js';
 import { joinRelay, session, useSession, patch, openStart, useRelaySupport } from './relay-store.js';
@@ -206,6 +206,7 @@ export function RelayStartModal({ onClose, edit }) {
   <//>`;
 }
 
+const CHIPS_SHOWN = 12;
 /** Pick people to invite (private Relays, and inviting during a Relay). */
 export function InvitePicker({ chosen, onChange, exclude, label = 'Invite people' }) {
   const { profiles } = useApp();
@@ -215,10 +216,13 @@ export function InvitePicker({ chosen, onChange, exclude, label = 'Invite people
   const ql = q.trim().toLowerCase().replace(/^@/, '');
   const hits = ql ? all.filter((p) => (p.handle || '').includes(ql) || (p.untrustedName || '').toLowerCase().includes(ql)).slice(0, 6) : [];
   const card = (k) => profiles.get(k) || all.find((p) => p.key === k) || { key: k };
+  // Bounded: up to 99 invitees, CHIPS_SHOWN chips at a time with the count and Show more; search shows 6 people.
+  const pg = usePage(chosen, CHIPS_SHOWN);
   return html`<div class="rs-f invite">
-    <label class="rs-l" for="rs-inv">${label}</label>
-    ${chosen.length > 0 && html`<div class="chips">${chosen.map((k) => html`<span class="chip" key=${k}><${Avatar} p=${card(k)} size=${18}/>${at(card(k).handle, k)}
+    <label class="rs-l" for="rs-inv">${label}${chosen.length > CHIPS_SHOWN ? html` <span class="muted sm">${chosen.length} chosen</span>` : ''}</label>
+    ${chosen.length > 0 && html`<div class="chips">${pg.rows.map((k) => html`<span class="chip" key=${k}><${Avatar} p=${card(k)} size=${18}/>${at(card(k).handle, k)}
       <button class="x" type="button" aria-label=${'Remove ' + at(card(k).handle, k)} onClick=${() => onChange(chosen.filter((x) => x !== k))}><${Icon} n="x"/></button></span>`)}</div>`}
+    ${pg.bar}
     <input id="rs-inv" placeholder="Search people" value=${q} onInput=${(e) => setQ(e.target.value)} autocomplete="off"/>
     ${hits.length > 0 && html`<div class="inv-hits" role="listbox" aria-label="People">${hits.map((p) => html`<button type="button" role="option" key=${p.key} aria-selected=${chosen.includes(p.key)}
       onClick=${() => { onChange(chosen.includes(p.key) ? chosen.filter((x) => x !== p.key) : [...chosen, p.key].slice(0, 99)); setQ(''); }}>
