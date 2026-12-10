@@ -505,11 +505,24 @@ export class PublicEvents {
       moderators: JSON.parse(row.moderators), joined: !!row.joined, closed: !!row.closed };
   }
 
-  communities({ limit = 20 }) {
-    return { items: this.sql(`SELECT c.*,s.closed FROM rocket_communities c LEFT JOIN rocket_community_state s USING(id)
-      WHERE s.deleted IS NOT 1 AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=c.key)
-      ORDER BY c.ts DESC,c.id DESC LIMIT ?`).all(limit)
-      .map(row => this.communityView(row)) };
+  // Bounded: at most `limit` rows (tool maximum 100), with `more` when others match. Filters: joined only, a name
+  // search, or up to 20 given ids (the Where picker's chips).
+  communities({ limit = 20, joined = false, query, ids } = {}) {
+    const where = ['s.deleted IS NOT 1', 'NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=c.key)'];
+    const params = [];
+    if (joined) where.push('c.joined=1');
+    if (typeof query === 'string' && query.trim()) {
+      where.push("c.name LIKE ? ESCAPE '\\'");
+      params.push('%' + query.trim().replace(/[\\%_]/gu, ch => '\\' + ch) + '%');
+    }
+    if (Array.isArray(ids)) {
+      const list = ids.slice(0, 20);
+      where.push(list.length ? 'c.id IN (' + list.map(() => '?').join(',') + ')' : '0');
+      params.push(...list);
+    }
+    const rows = this.sql(`SELECT c.*,s.closed FROM rocket_communities c LEFT JOIN rocket_community_state s USING(id)
+      WHERE ${where.join(' AND ')} ORDER BY c.ts DESC,c.id DESC LIMIT ?`).all(...params, limit + 1);
+    return { items: rows.slice(0, limit).map(row => this.communityView(row)), more: rows.length > limit };
   }
 
   #syncing = new Map();

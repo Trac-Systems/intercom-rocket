@@ -100,17 +100,37 @@ function Owner() {
 }
 
 // Where posts and replies may go: everywhere, or only inside chosen communities (for example Kempt's community).
+// Bounded: the chosen ones show as chips (at most 20, the rule's limit); adding one is a search over joined
+// communities that shows at most 8 matches. Never one row per community.
+const WHERE_MAX = 20;
+const WHERE_MATCHES = 8;
 function Where({ r, label, onSave }) {
-  const c = useTool('communities', { limit: 100 }, ['communities']);
-  const items = (c.data?.items || []).filter((x) => x.joined);
-  const chosen = Array.isArray(r.communities) ? r.communities : [];
+  const chosen = Array.isArray(r.communities) ? r.communities.slice(0, WHERE_MAX) : [];
+  const [only, setOnly] = useState(chosen.length > 0);
+  const [q, setQ] = useState('');
+  useEffect(() => setOnly(chosen.length > 0 || only), [chosen.length]);
+  const named = useTool('communities', chosen.length ? { ids: chosen, limit: WHERE_MAX } : null, ['communities']);
+  const found = useTool('communities', only ? { joined: true, limit: WHERE_MATCHES, ...(q.trim() && { query: q.trim() }) } : null, ['communities']);
   if (!(r.posting || r.replies)) return null;
-  const toggle = (id, on) => onSave(on ? [...new Set([...chosen, id])] : chosen.filter((x) => x !== id));
+  const nameOf = (id) => (named.data?.items || []).find((x) => x.id === id)?.untrustedName || 'Community ' + id.slice(0, 8) + '…';
+  const options = (found.data?.items || []).filter((x) => !chosen.includes(x.id));
+  const add = (id) => { setQ(''); onSave([...chosen, id]); };
+  const everywhere = () => { setOnly(false); if (chosen.length) onSave([]); };
   return html`<div class="setrow where"><b tabindex="0" data-tip="With communities picked, posts, replies, likes and reposts work only inside them">Where</b>
     <div class="where-opts">
-      <label class="sm"><input type="radio" name=${'where-' + label} checked=${!chosen.length} onChange=${() => onSave([])}/> Everywhere</label>
-      ${items.map((x) => html`<label class="sm" key=${x.id}><input type="checkbox" checked=${chosen.includes(x.id)} onChange=${(e) => toggle(x.id, e.target.checked)}/> Only in ${x.untrustedName}</label>`)}
-      ${chosen.filter((id) => !items.some((x) => x.id === id)).map((id) => html`<label class="sm muted" key=${id}><input type="checkbox" checked onChange=${() => toggle(id, false)}/> Community ${id.slice(0, 8)}…</label>`)}
+      <div class="seg sm" role="group" aria-label=${label + ' where'}>
+        <button type="button" class=${!only ? 'on' : ''} aria-pressed=${String(!only)} onClick=${everywhere}>Everywhere</button>
+        <button type="button" class=${only ? 'on' : ''} aria-pressed=${String(only)} onClick=${() => setOnly(true)}>Only in chosen communities</button>
+      </div>
+      ${only && html`<div class="where-chips">${chosen.map((id) => html`<span class="chip" key=${id}>${nameOf(id)}
+          <button type="button" class="x" aria-label=${'Remove ' + nameOf(id)} onClick=${() => onSave(chosen.filter((x) => x !== id))}><${Icon} n="x"/></button></span>`)}
+        ${!chosen.length && html`<span class="muted sm">Until you pick one, agents may still post everywhere.</span>`}</div>
+      ${chosen.length < WHERE_MAX ? html`<div class="where-add">
+        <input type="search" class="sm" placeholder="Add a community you joined" aria-label=${label + ' add community'} value=${q} maxlength="80" onInput=${(e) => setQ(e.target.value)}/>
+        ${options.length ? html`<div class="where-found">${options.map((x) => html`<button type="button" class="btn ghost sm" key=${x.id} onClick=${() => add(x.id)}>${x.untrustedName}</button>`)}
+          ${found.data?.more ? html`<span class="muted sm">Type to narrow down</span>` : null}</div>`
+          : html`<span class="muted sm">${found.loading ? '' : q.trim() ? 'No joined community matches' : 'No other joined communities'}</span>`}</div>`
+        : html`<span class="muted sm">${WHERE_MAX} communities is the most</span>`}`}
     </div></div>`;
 }
 

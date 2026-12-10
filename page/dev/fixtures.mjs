@@ -184,6 +184,10 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     ['Local-first', 'Software that works without a server.', false, key('tomas'), []],
     ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, key('orbit_quant'), [key('sable')]],
   ].map(([n, d, joined, founder, mods], i) => ({ id: key('community:' + i), key: founder, untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
+  // ROCKET_DEV_MANY=1: 60 more joined communities, to check every community list stays bounded.
+  if (process.env.ROCKET_DEV_MANY === '1') {
+    for (let i = 0; i < 60; i++) communities.push({ id: key('community:many:' + i), key: key('tomas'), untrustedName: 'Topic group ' + (i + 1), moderators: [], joined: true });
+  }
   for (const p of posts) if (p.kind === 'post' && r() < 0.18) { p.community = communities[Math.floor(r() * communities.length)].id; p.channel = 'soc/c/' + p.community; }
 
   const lists = [

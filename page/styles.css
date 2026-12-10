@@ -1046,3 +1046,9 @@ body:has(.dock) main { padding-bottom: 96px; }
 .setrow.where { align-items: flex-start; }
 .where-opts { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
 .where-opts label { display: flex; gap: 6px; align-items: center; }
+
+/* Settings > Agents > Where: bounded picker (chips + search with at most 8 matches) */
+.where-opts { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; }
+.where-chips, .where-found { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.where-add { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: 360px; }
+.where-add input { width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; }

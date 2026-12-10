@@ -351,7 +351,12 @@ export function makeTools(w, change) {
       if (a.name != null) l.untrustedName = a.name; if (a.members) l.members = a.members; if (a.publish != null) l.published = !!a.publish;
       change('lists'); return { list: l };
     },
-    communities(a) { return { notice: '', items: w.communities.filter((c) => !c.deleted).slice(0, lim(a)).map((c) => ({ closed: false, ...c })) }; },
+    communities(a) {
+      const q = typeof a.query === 'string' ? a.query.trim().toLowerCase() : '';
+      const all = w.communities.filter((c) => !c.deleted && (!a.joined || c.joined) && (!q || c.untrustedName.toLowerCase().includes(q))
+        && (!Array.isArray(a.ids) || a.ids.includes(c.id)));
+      return { notice: '', items: all.slice(0, lim(a)).map((c) => ({ closed: false, ...c })), more: all.length > lim(a) };
+    },
     community_create(a) {
       const mods = [...new Set(a.moderators || [])];
       if (mods.length > 12) throw E(400, 'invalid_argument', 'Up to 12 moderators');
