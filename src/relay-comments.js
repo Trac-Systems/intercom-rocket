@@ -64,10 +64,14 @@ export class RelayComments {
     return { comment, stored: !!stored.changes };
   }
 
-  list(relay, before, limit) {
-    return this.sql(`SELECT body FROM rocket_relay_comments WHERE relay=? AND ts<?
-        ORDER BY ts DESC,id DESC LIMIT ?`).all(relay, before, limit)
-      .map(row => this.#read(relay, row)?.comment).filter(comment => comment && !this.relays.service.blocked(comment.key));
+  *timeline(relay, position, comparison) {
+    const rows = this.sql(`SELECT body FROM rocket_relay_comments WHERE relay=? AND
+      (ts,substr(id,66),substr(id,1,64))${comparison}(?,?,?)
+      ORDER BY ts DESC,substr(id,66) DESC,substr(id,1,64) DESC`).iterate(relay, ...position);
+    for (const row of rows) {
+      const comment = this.#read(relay, row)?.comment;
+      if (comment && !this.relays.service.blocked(comment.key)) yield comment;
+    }
   }
 
   page(data, requester, cursor) {

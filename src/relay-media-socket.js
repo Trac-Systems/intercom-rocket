@@ -6,6 +6,12 @@ import { KEY, MAX_FRAME_BYTES, STREAM_MAP, decodeFrame, isAudio, isLegacy, openF
 const PATH = '/api/v1/relay/ws';
 // The page is on this machine. Room for a 1080p key frame of the shared screen next to the cameras.
 const PAGE_BUFFER = 2 * 1024 * 1024;
+export const MAX_RELAY_SOCKETS = 64;
+const CODECS = new Set(['opus', 'vp8', 'h264']);
+export function validMediaCaps(caps) {
+  return typeof caps?.audio === 'boolean' && typeof caps?.video === 'boolean' && Array.isArray(caps.codecs) &&
+    caps.codecs.length <= 8 && caps.codecs.every(codec => CODECS.has(codec));
+}
 const TOKEN = /^[a-zA-Z0-9_-]{22,128}$/u;
 const reject = (socket, code, message) => socket.end('HTTP/1.1 ' + code + ' ' + message +
   '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
@@ -83,11 +89,11 @@ function liveSocket(ws, plane) {
     if (wire.length > 1024) return ws.close(1008, 'Invalid media hello');
     let body;
     try { body = JSON.parse(wire.toString()); } catch { /* invalid hello */ }
-    if (body?.type !== 'hello' || body.relay !== plane.room.id || typeof body.caps?.audio !== 'boolean' ||
-        typeof body.caps?.video !== 'boolean' || !Array.isArray(body.caps?.codecs)) return ws.close(1008, 'Invalid media hello');
+    if (body?.type !== 'hello' || body.relay !== plane.room.id || !validMediaCaps(body.caps)) return ws.close(1008, 'Invalid media hello');
     greeted = true;
     newer = body.caps.share === true;
-    tier = VIEW_TIERS[body.caps.max] ?? 3;
+    const max = body.caps.max;
+    tier = typeof max === 'string' && Object.hasOwn(VIEW_TIERS, max) ? VIEW_TIERS[max] : 3;
     plane.hello(body.caps, ws);
   });
   event(plane.streamEvent());
@@ -177,6 +183,7 @@ async function replaySocket(ws, room, relay, fromMs, log) {
 export function installRelaySocket({ server, service, authorize, active }) {
   const upgrade = new WebSocketServer({ noServer: true, clientTracking: false, perMessageDeflate: false, maxPayload: MAX_FRAME_BYTES });
   const sockets = new Map();
+  let pending = 0;
   let ownMedia;
   let closing = false;
   const log = service.log ?? (() => {});
@@ -188,9 +195,12 @@ export function installRelaySocket({ server, service, authorize, active }) {
   }, 5000).unref();
   server.on('upgrade', async (req, socket, head) => {
     socket.on('error', () => {});
+    if (pending >= MAX_RELAY_SOCKETS) return reject(socket, 503, 'Relay socket capacity reached');
+    pending++;
     try {
       const { auth, url } = authorize(req);
       if (req.method !== 'GET' || url.pathname !== PATH) return reject(socket, 404, 'Not Found');
+      if (!sockets.has(auth.session) && sockets.size >= MAX_RELAY_SOCKETS) return reject(socket, 503, 'Relay socket capacity reached');
       const relay = url.searchParams.get('replay');
       let accept;
       if (relay !== null) {
@@ -213,6 +223,7 @@ export function installRelaySocket({ server, service, authorize, active }) {
         };
       }
       if (closing || socket.destroyed || !active(auth)) return socket.destroy();
+      if (!sockets.has(auth.session) && sockets.size >= MAX_RELAY_SOCKETS) return reject(socket, 503, 'Relay socket capacity reached');
       upgrade.handleUpgrade(req, socket, head, ws => {
         ws.on('error', () => {});
         const previous = sockets.get(auth.session);
@@ -228,10 +239,14 @@ export function installRelaySocket({ server, service, authorize, active }) {
         bad_host: [421, 'Misdirected Request'], invalid_argument: [400, 'Bad Request'] }[error.code];
       if (!status) log(new Error('Relay socket upgrade failed'));
       if (!socket.destroyed) reject(socket, ...(status ?? [500, 'Internal Server Error']));
-    }
+    } finally { pending--; }
   });
   return {
-    closeSession(session) { sockets.get(session)?.ws.terminate(); },
+    closeSession(session) {
+      const current = sockets.get(session);
+      sockets.delete(session);
+      current?.ws.terminate();
+    },
     close() {
       closing = true;
       clearInterval(timer);

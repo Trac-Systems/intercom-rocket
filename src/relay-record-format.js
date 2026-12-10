@@ -1,9 +1,11 @@
-import { digest } from './shared.js';
-import { open, readJson, seal, serial } from './relay-wire.js';
+import { authorKind, digest, fields, id, key, keys, short } from './shared.js';
+import { open, readJson, ref, seal, serial, uint, utc } from './relay-wire.js';
 
 export const FRAME_HEADER = 12;
 export const MAX_FRAME = 256 * 1024;
 export const MAX_CHUNK = 8 * 1024 ** 2;
+export const MAX_CHUNK_ITEMS = 24_000;
+const EVENT_BYTES = 4096;
 const CHUNK_HEADER = 4;
 const ENTRY_HEADER = 5;
 const NONCE = 24;
@@ -55,22 +57,47 @@ export function packChunk(parts, length, data, epoch, index) {
 
 export function chunkEpoch(chunk, data) { return readPrefix(chunk, data)?.epoch; }
 
+function validEvent(event, relay) {
+  if (!event || !uint(event.atMs)) return false;
+  const base = ['type', 'atMs'];
+  switch (event.type) {
+    case 'roles':
+      return fields(event, [...base, 'host', 'cohosts', 'speakers']) &&
+        (event.host === undefined || key(event.host)) && (event.cohosts === undefined || keys(event.cohosts, 2)) &&
+        (event.speakers === undefined || keys(event.speakers, 13));
+    case 'state':
+      return fields(event, [...base, 'pinned']) && Array.isArray(event.pinned) &&
+        event.pinned.length <= 3 && event.pinned.every(ref);
+    case 'comment': {
+      const comment = event.comment;
+      return fields(event, [...base, 'comment']) &&
+        fields(comment, ['id', 'relay', 'key', 'handle', 'author', 'at', 'text', 'authorKind', 'atMs', 'post']) &&
+        comment.relay === relay && id(comment.id) && key(comment.key) && utc(comment.at) && uint(comment.atMs) &&
+        short(comment.text, 500) && authorKind(comment.authorKind) &&
+        (comment.handle === undefined || comment.handle === null || short(comment.handle, 64)) &&
+        (comment.author === undefined || short(comment.author, 80)) && (comment.post === undefined || ref(comment.post));
+    }
+    default:
+      return false;
+  }
+}
+
 export function unpackChunk(chunk, data, index) {
+  if (chunk.length > MAX_CHUNK + CHUNK_HEADER + NONCE + TAG) return null;
   const parsed = unwrap(chunk, data, index, 'chunk');
   if (!parsed) return null;
   const { epoch, body } = parsed;
   const items = [];
-  for (let cursor = 0; cursor < body.length;) {
-    if (cursor + ENTRY_HEADER > body.length) return null;
+  for (let cursor = 0, entries = 0; cursor < body.length; entries++) {
+    if (entries >= MAX_CHUNK_ITEMS || cursor + ENTRY_HEADER > body.length) return null;
     const type = body[cursor];
     const length = body.readUInt32BE(cursor + 1);
     const end = cursor + ENTRY_HEADER + length;
-    if (end > body.length || type > 1 || type === 0 && length < FRAME_HEADER) return null;
+    if (end > body.length || type > 1 || type === 0 && (length < FRAME_HEADER || length > MAX_FRAME)) return null;
     const value = body.subarray(cursor + ENTRY_HEADER, end);
     if (type === 1) {
-      const event = readJson(value);
-      if (!event) return null;
-      items.push({ event, epoch });
+      const event = length <= EVENT_BYTES && readJson(value);
+      if (validEvent(event, data.meta.id)) items.push({ event, epoch });
     } else items.push({ frame: value, epoch });
     cursor = end;
   }
@@ -101,7 +128,7 @@ export function restoreRecipe(recipe, data, index, hash, size, lookup) {
   const parts = [];
   let total = 0;
   for (let cursor = epoch ? NONCE : 0; cursor < body.length;) {
-    if (cursor + ENTRY_HEADER > body.length) return null;
+    if (parts.length >= MAX_CHUNK_ITEMS * 2 || cursor + ENTRY_HEADER > body.length) return null;
     const header = body.subarray(cursor, cursor + ENTRY_HEADER);
     const length = header.readUInt32BE(1);
     const type = header[0];

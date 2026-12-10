@@ -2,7 +2,7 @@ import Feature from './feature.js';
 import { Client, Server } from 'blind-relay';
 import Protomux from 'protomux';
 import b4a from 'b4a';
-import { relayConfig, relayKeys } from './config.js';
+import { MAX_RELAY_KEYS, relayConfig, relayKeys } from './config.js';
 
 const hex = (key) => b4a.toString(key, 'hex');
 const failure = (message) => new Error(`Blind relay: ${message}`);
@@ -74,8 +74,9 @@ export default class BlindRelay extends Feature {
     const self = this.peer.swarm?.keyPair?.publicKey;
     const relays = [...new Set([...this.staticRelays, ...next])].filter(k => !self || k !== hex(self));
     this.dynamicRelays = next;
-    this.options.relays = relays;
-    return relays.slice();
+    this.options.relays = relays.slice(0, MAX_RELAY_KEYS);
+    this.configuredRelaysMore = relays.length > MAX_RELAY_KEYS;
+    return this.options.relays.slice();
   }
 
   _installClient() {
@@ -338,7 +339,7 @@ export default class BlindRelay extends Feature {
     const { serve, relays, ...limits } = this.options;
     return {
       started: this.started, serving: serve,
-      configured_relays: relays.slice(),
+      configured_relays: relays.slice(), configured_relays_more: this.configuredRelaysMore === true,
       sessions: this.sessions.size, active_pairs: this.server?.stats.pairings.active ?? 0,
       pending_pairs: this.server?._pairing.size ?? 0,
       peers_relayed: new Set([...this.sessions.values()]

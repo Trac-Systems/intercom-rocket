@@ -45,8 +45,8 @@ const CATCHUP_DEADLINE = 2 * HOUR;
  *   rebroadcast:(envelope:Envelope)=>boolean, channels:()=>string[], peerCount?:()=>number, setRelayTtl?:(ttl:number)=>void}} Transport
  * @typedef {import('node:sqlite').DatabaseSync} Database
  * @typedef {{writer:Database, reader:Database, profile:string, transaction:Function, onPrune?:Function, onEvict?:Function}} Store
- * @typedef {{scope?:'following'|'latest'|'official'|'mentions'|'directory'|'profile'|'replies', key?:string,
- *   before?:number|(PostRef & {ts:number}), limit?:number, includeReplies?:boolean}} TimelineOptions
+ * @typedef {{scope?:'following'|'latest'|'official'|'mentions'|'directory'|'profile'|'replies'|'list', key?:string,
+ *   members?:string[], before?:number|(PostRef & {ts:number}), limit?:number, includeReplies?:boolean}} TimelineOptions
  * @typedef {{profile?:'small'|'normal'|'large', directoryCap?:number, laneRows?:number, laneBytes?:number, laneRate?:number, windowMs?:number,
  * nearDuplicateMs?:number, rates?:{posts?:number, likes?:number, cards?:number, follows?:number}}} Limits
  */
@@ -418,12 +418,19 @@ export class Social extends EventEmitter {
       return false;
     }
     const policy = policyFor(channel, this.rootKey, this.#settings);
-    if (Buffer.byteLength(JSON.stringify(message)) > policy.maxReceiveBytes) return false;
+    const bytes = Buffer.byteLength(JSON.stringify(message));
+    if (bytes > policy.maxReceiveBytes) return false;
     const prepareLike = message.t === 'like' && metadata.orderedLike && !this.#fixed.includes(channel) &&
       this.transport.prepareLike && this.transport.sendPreparedLike;
     if (!prepareLike) {
       if (!this.#fixed.includes(channel) && (!this.#joined.has(channel) || this.#transient.has(channel))) await this.#holdForSend(channel);
       else await this.#join(channel);
+    }
+    const full = !mirror && this.#store.ownStorageLimit(message, bytes + 768);
+    if (full) {
+      if (!onLimit) throw new RangeError(full);
+      onLimit('storage_full');
+      return false;
     }
     const bucket = !mirror && this.#sendLedger && sendBucket(message);
     const cancel = bucket ? this.#sendLedger.reserve(bucket, this.now(), this.limits.windowMs, this.#rates()[bucket]) : undefined;
@@ -750,7 +757,7 @@ export class Social extends EventEmitter {
   }
   mute(key) {
     keyCheck(key);
-    return !!this.#store.sql('INSERT OR IGNORE INTO mutes VALUES(?)').run(key).changes;
+    return this.#store.mute(key);
   }
   unmute(key) {
     keyCheck(key);

@@ -1,3 +1,4 @@
+import { requireCallerRoom } from './storage-limits.js';
 import { DAY, IMPRESSION_WINDOW, refKey, requireThat } from './shared.js';
 import { extractText } from '../packages/social/src/validate.js';
 
@@ -44,8 +45,8 @@ function weightsValid(weights) {
 export class Ranking {
   #ranked = new Map();
 
-  constructor({ sql, social, me, now, post, filtered, visibilityRules, moderation }) {
-    Object.assign(this, { sql, social, me, now, post, filtered, visibilityRules, moderation });
+  constructor({ sql, transaction, social, me, now, post, filtered, visibilityRules, moderation }) {
+    Object.assign(this, { sql, transaction, social, me, now, post, filtered, visibilityRules, moderation });
   }
 
   settings(caller, { weights, trustSeeds } = {}) {
@@ -56,9 +57,12 @@ export class Ranking {
     requireThat(weights === undefined || weightsValid(weights), 'invalid_argument', 'Invalid ranking weights');
     const result = { weights: { ...current.weights, ...weights },
       trustSeeds: [...new Set(trustSeeds ?? current.trustSeeds)] };
-    this.sql(`INSERT INTO rocket_preferences VALUES(?,?,?) ON CONFLICT(caller) DO UPDATE
+    this.transaction(() => {
+      requireCallerRoom(this.sql, 'rocket_preferences', caller, 'Ranking preferences');
+      this.sql(`INSERT INTO rocket_preferences VALUES(?,?,?) ON CONFLICT(caller) DO UPDATE
       SET weights=excluded.weights,seeds=excluded.seeds WHERE weights<>excluded.weights OR seeds<>excluded.seeds`)
-      .run(caller, JSON.stringify(result.weights), JSON.stringify(result.trustSeeds));
+        .run(caller, JSON.stringify(result.weights), JSON.stringify(result.trustSeeds));
+    });
     return result;
   }
 
@@ -237,21 +241,25 @@ export class Ranking {
 
   /** Accounts that post on several of the last seven days and get likes or replies from others. Volume alone earns nothing:
    * the score is the share of active days times the log of the engagement others gave, capped at 4. */
-  activity(now) {
+  activity(now, candidates = []) {
     const since = now - 7 * DAY;
-    const engagement = new Map();
-    const add = rows => { for (const { key, n } of rows) engagement.set(key, (engagement.get(key) ?? 0) + n); };
-    add(this.sql(`SELECT target_key AS key,count(*) AS n FROM likes WHERE ts>=? AND key<>target_key
-      AND key NOT IN social_hidden GROUP BY target_key`).all(since));
-    add(this.sql(`SELECT parent_key AS key,count(*) AS n FROM social_visible_posts WHERE ts>=? AND parent_key IS NOT NULL
-      AND key<>parent_key GROUP BY parent_key`).all(since));
-    const scores = new Map();
-    for (const { key, days } of this.sql(`SELECT key,count(DISTINCT ts/86400000) AS days FROM social_visible_posts
-      WHERE ts>=? AND t='post' GROUP BY key`).all(since)) {
-      const received = engagement.get(key) ?? 0;
-      if (received) scores.set(key, Math.min(days, 7) / 7 * Math.min(4, Math.log2(1 + received)));
-    }
-    return scores;
+    const rows = this.sql(`WITH received AS (
+      SELECT target_key AS key FROM likes WHERE ts>=? AND key<>target_key AND key NOT IN social_hidden
+      UNION ALL
+      SELECT parent_key FROM social_visible_posts WHERE ts>=? AND parent_key IS NOT NULL AND key<>parent_key
+    ), engagement AS (
+      SELECT key,count(*) AS n FROM received GROUP BY key
+    ), active AS (
+      SELECT p.key,min(count(DISTINCT p.ts/86400000),7)/7.0*min(4,log2(1+e.n)) AS score
+      FROM social_visible_posts p JOIN engagement e USING(key) WHERE p.ts>=? AND p.t='post' GROUP BY p.key
+    ), top AS (
+      SELECT key,score FROM active ORDER BY score DESC,key LIMIT 50
+    )
+    SELECT key,score,0 AS additional FROM top UNION ALL
+    SELECT key,score,1 AS additional FROM active WHERE key IN (SELECT value FROM json_each(?)) AND key NOT IN (SELECT key FROM top)
+    ORDER BY additional,score DESC,key`)
+      .all(since, since, since, JSON.stringify(candidates));
+    return new Map(rows.map(({ key, score }) => [key, score]));
   }
 
   who(caller, limit, accounts) {
@@ -273,11 +281,11 @@ export class Ranking {
     }
     const candidates = new Map(accounts.map(account => [account.key, account]));
     const hidden = this.sql('SELECT 1 FROM social_hidden WHERE key=?');
-    const active = this.activity(context.now);
     for (const [key] of [...context.friends].sort((a, b) => b[1] - a[1]).slice(0, 200)) {
       if (!candidates.has(key) && !hidden.get(key)) candidates.set(key, { key, unknown: true });
     }
-    for (const [key] of [...active].sort((a, b) => b[1] - a[1]).slice(0, 50)) {
+    const active = this.activity(context.now, [...candidates.keys()]);
+    for (const [key] of [...active].slice(0, 50)) {
       if (!candidates.has(key) && !hidden.get(key)) candidates.set(key, { key, unknown: true });
     }
     return [...candidates.values()].filter(account => account.key !== this.me && account.key !== this.social.rootKey && !context.followed.has(account.key))

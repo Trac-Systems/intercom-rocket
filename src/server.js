@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { rmSync } from 'node:fs';
 import { writePrivate } from '../packages/social-addon/src/files.js';
 import { BANNER_MAX_BASE64 } from '../packages/social/src/banner.js';
-import { installRelaySocket } from './relay-media-socket.js';
+import { installRelaySocket, MAX_RELAY_SOCKETS } from './relay-media-socket.js';
 import { OWNER } from './rocket.js';
 import { ApiError, digest, fields, object, requireThat } from './shared.js';
 import { callTool, errorResult, toolsFor } from './tools.js';
@@ -38,10 +38,11 @@ export function proof(hash, port, kind, id, challenge) {
   return createHmac('sha256', hash).update(['rocket/http/v1', String(port), kind, id, challenge].join('\n')).digest('hex');
 }
 
-function setBounded(map, key, value, max) {
+function setBounded(map, key, value, max, onEvict) {
+  const remove = key => { map.delete(key); onEvict?.(key); };
   const now = Date.now();
-  for (const [k, item] of map) if (item.expires <= now) map.delete(k);
-  while (map.size >= max) map.delete(map.keys().next().value);
+  for (const [k, item] of map) if (item.expires <= now) remove(k);
+  while (map.size >= max) remove(map.keys().next().value);
   map.set(key, value);
 }
 
@@ -199,7 +200,7 @@ export async function serve(service, { port = 7421, dataDir, stop, hubOrigin = p
         tickets.delete(ticket);
         const session = bytes();
         const expires = Date.now() + sessionsFor;
-        setBounded(sessions, session, { expires }, 64);
+        setBounded(sessions, session, { expires }, MAX_RELAY_SOCKETS, relaySockets.closeSession);
         res.setHeader('set-cookie', setCookie(session, sessionsFor / 1000));
         return ok(res, { expiresAt: expires });
       }

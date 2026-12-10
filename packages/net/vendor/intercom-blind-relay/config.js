@@ -12,11 +12,16 @@ export const DEFAULTS = Object.freeze({
   sweepIntervalMs: 250,
 });
 
+export const MAX_RELAY_KEYS = 32;
+
 export function relayKeys(values = []) {
-  if (typeof values === 'string') values = values.split(',').filter((v) => v.trim());
+  const fromString = typeof values === 'string';
+  if (fromString) values = values.split(',', MAX_RELAY_KEYS + 1);
   if (!Array.isArray(values)) throw new Error('Blind relay keys must be a comma-separated list.');
-  return [...new Set(values.map((value) => {
-    const key = String(value).trim().toLowerCase();
+  if (values.length > MAX_RELAY_KEYS) throw new RangeError('Use at most 32 blind relay keys.');
+  return [...new Set((fromString ? values.filter(value => value.trim()) : values).map((value) => {
+    if (typeof value !== 'string' || value.length > 128) throw new TypeError('Invalid blind relay public key.');
+    const key = value.trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('Invalid blind relay public key.');
     return key;
   }))];
