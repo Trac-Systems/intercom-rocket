@@ -32,10 +32,11 @@ export class Moderation {
       return;
     }
     if (message.kind === 'note_change') {
-      this.sql(`INSERT INTO rocket_note_changes VALUES(?,?,?,?,?,?) ON CONFLICT(key,id)
+      const early = +!this.sql('SELECT 1 FROM rocket_post_notes WHERE key=? AND id=?').get(from, message.id);
+      this.sql(`INSERT INTO rocket_note_changes(key,id,text,ts,event,revision,early) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key,id)
         DO UPDATE SET text=excluded.text,ts=excluded.ts,event=excluded.event,revision=excluded.revision
         WHERE ${newerRevision('rocket_note_changes')}`)
-        .run(from, message.id, message.text, ts, event, message.revision);
+        .run(from, message.id, message.text, ts, event, message.revision, early);
       return;
     }
     this.sql(`INSERT INTO rocket_note_ratings(key,id,author,helpful,ts,event,active,revision,version) VALUES(?,?,?,?,?,?,?,?,?)

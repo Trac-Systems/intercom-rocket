@@ -444,6 +444,24 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_translations_pending ON rocket_translations(requested_at) WHERE done_at IS NULL;
     `);
   },
+}, {
+  id: 'rocket-013',
+  up(db) {
+    // Markers that undo something (deletes, like withdrawals, note changes, community state, hide/restore) are never
+    // dropped early. Admission is capped instead; "early" marks rows that arrived before the thing they refer to.
+    db.exec(`
+      ALTER TABLE rocket_tombstones ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX rocket_tombstones_early ON rocket_tombstones(key) WHERE early=1;
+      ALTER TABLE rocket_like_retractions ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX rocket_like_retractions_early ON rocket_like_retractions(author) WHERE early=1;
+      ALTER TABLE rocket_note_changes ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX rocket_note_changes_early ON rocket_note_changes(key) WHERE early=1;
+      ALTER TABLE rocket_community_state ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX rocket_community_state_early ON rocket_community_state(key) WHERE early=1;
+      ALTER TABLE rocket_community_moderation ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX rocket_community_moderation_early ON rocket_community_moderation(community) WHERE early=1;
+    `);
+  },
 }];
 
 export function queries(db) {

@@ -32,6 +32,16 @@ const PUBLISHED_LISTS = 5000;
 const LISTS_PER_PUBLISHER = 100;
 const OWN_LIST_IDS = 2500;
 const COMMUNITY_JOBS = 40;
+// Undo markers (row 46/61/64/67/68): never evicted before their time expiry; new ones are refused when a lane is full.
+// own = this node's own markers, peer = all other authors, author/scope = one author or community, early = markers
+// that arrived before the post, like, note or community they refer to.
+export const UNDO_LIMITS = Object.freeze({
+  delete: { own: 50_000, peer: 50_000, author: 5000, early: 5000 },
+  unlike: { own: 30_000, peer: 50_000, author: 5000, early: 5000 },
+  note_change: { own: 5000, peer: 20_000, author: 1000, early: 2000 },
+  community_state: { own: OWN_COMMUNITIES, peer: PEER_COMMUNITIES, author: 100, early: 1000 },
+  community_moderation: { own: 50_000, peer: 50_000, author: 20_000, early: 5000 },
+});
 const communityId = (author, nonce) => digest(JSON.stringify(['rocket-community-v1', author, nonce]));
 export const optionsValid = options => Array.isArray(options) && options.length >= 2 && options.length <= 4 &&
   options.every(option => short(option, 80)) && options.length === new Set(options.map(text => text.trim().toLowerCase())).size;
@@ -146,15 +156,16 @@ export class PublicEvents {
         break;
       }
       case 'delete':
-        this.sql('INSERT OR IGNORE INTO rocket_tombstones VALUES(?,?,?)').run(from, m.id, ts);
+        this.sql('INSERT OR IGNORE INTO rocket_tombstones(key,id,ts,early) VALUES(?,?,?,?)')
+          .run(from, m.id, ts, +!this.#undoTarget(m, from));
         this.sql("DELETE FROM posts WHERE key=? AND id=? AND t='repost'").run(from, m.id);
         if (from === this.me) this.sql('DELETE FROM social_outbox WHERE slot IN (?,?)').run('post/' + m.id, 'share/' + m.id);
         break;
       case 'unlike':
-        this.sql(`INSERT INTO rocket_like_retractions VALUES(?,?,?,?,?,?) ON CONFLICT(author,key,id)
+        this.sql(`INSERT INTO rocket_like_retractions(author,key,id,event,through,ts,early) VALUES(?,?,?,?,?,?,?) ON CONFLICT(author,key,id)
           DO UPDATE SET event=excluded.event,through=excluded.through,ts=excluded.ts
           WHERE (excluded.through,excluded.event)>(rocket_like_retractions.through,rocket_like_retractions.event)`)
-          .run(from, m.post.key, m.post.id, m.event ?? '', m.through, ts);
+          .run(from, m.post.key, m.post.id, m.event ?? '', m.through, ts, +!this.#undoTarget(m, from));
         this.sql(`DELETE FROM likes WHERE key=? AND target_key=? AND target_id=?
           AND (ts<? OR ts=? AND (? IS NULL OR event=?))`)
           .run(from, m.post.key, m.post.id, m.through, m.through, m.event, m.event);
@@ -197,11 +208,12 @@ export class PublicEvents {
       case 'community_state': {
         this.sql('INSERT INTO rocket_community_transitions VALUES(?,?,?,?,?,?)')
           .run(from, event, m.id, ts, m.revision, +m.closed);
-        const state = this.sql(`INSERT INTO rocket_community_state VALUES(?,?,?,?,?,?,?) ON CONFLICT(id)
+        const state = this.sql(`INSERT INTO rocket_community_state(id,key,closed,deleted,ts,event,revision,early)
+          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id)
           DO UPDATE SET closed=excluded.closed,deleted=excluded.deleted,ts=excluded.ts,event=excluded.event,revision=excluded.revision
           WHERE (excluded.deleted,excluded.revision,excluded.ts,excluded.event)>
             (rocket_community_state.deleted,rocket_community_state.revision,rocket_community_state.ts,rocket_community_state.event)`)
-          .run(m.id, from, +m.closed, +!!m.deleted, ts, event, m.revision);
+          .run(m.id, from, +m.closed, +!!m.deleted, ts, event, m.revision, +!this.#undoTarget(m, from));
         if (m.deleted && state.changes) this.onCommit(() => this.#syncDeletedCommunities());
         this.changed('communities', 'feed');
         return;
@@ -232,9 +244,10 @@ export class PublicEvents {
         this.moderation.receive(envelope);
         break;
       case 'community_moderation':
-        this.sql(`INSERT INTO rocket_community_moderation VALUES(?,?,?,?,?,?) ON CONFLICT(community,key,id)
+        this.sql(`INSERT INTO rocket_community_moderation(community,key,id,hidden,ts,event,early) VALUES(?,?,?,?,?,?,?)
+          ON CONFLICT(community,key,id)
           DO UPDATE SET hidden=excluded.hidden,ts=excluded.ts,event=excluded.event WHERE ${newer('rocket_community_moderation')}`)
-          .run(community.id, m.post.key, m.post.id, +m.hidden, ts, event);
+          .run(community.id, m.post.key, m.post.id, +m.hidden, ts, event, +!this.#undoTarget(m, from));
         this.changed('communities', 'feed');
         return;
     }
@@ -310,9 +323,54 @@ export class PublicEvents {
           { where: 'key=? AND id=?', values: [note.key, note.id], limit: 1024 });
       case 'edit':
         return check('rocket_edits', 'key', 'key=? AND id=?', [author, id], 5000, 20_000);
+      case 'delete':
+        return this.#undoRoom(message, author, 'rocket_tombstones', 'key', 'key=? AND id=?', [author, id],
+          { where: 'key=?', values: [author] });
+      case 'unlike':
+        return this.#undoRoom(message, author, 'rocket_like_retractions', 'author', 'author=? AND key=? AND id=?',
+          [author, post.key, post.id], { where: 'author=?', values: [author] });
+      case 'note_change':
+        return this.#undoRoom(message, author, 'rocket_note_changes', 'key', 'key=? AND id=?', [author, id],
+          { where: 'key=?', values: [author] });
+      case 'community_state':
+        return this.#undoRoom(message, author, 'rocket_community_state', 'key', 'id=?', [id],
+          { where: 'key=?', values: [author] });
+      case 'community_moderation':
+        return this.#undoRoom(message, author, 'rocket_community_moderation', 'community', 'community=? AND key=? AND id=?',
+          [community, post.key, post.id], { where: 'community=?', values: [community] }, true);
       default:
         return true;
     }
+  }
+
+  /** Whether the post, like, note or community an undo marker refers to is stored here. */
+  #undoTarget(message, author) {
+    switch (message.kind) {
+      case 'delete': return this.originalTime({ key: author, id: message.id }) !== undefined;
+      case 'unlike': return !!this.sql('SELECT 1 FROM likes WHERE key=? AND target_key=? AND target_id=? LIMIT 1')
+        .get(author, message.post.key, message.post.id) || this.originalTime(message.post) !== undefined;
+      case 'note_change': return !!this.sql('SELECT 1 FROM rocket_post_notes WHERE key=? AND id=?').get(author, message.id);
+      case 'community_state': return !!this.sql('SELECT 1 FROM rocket_communities WHERE id=?').get(message.id);
+      case 'community_moderation': return this.originalTime(message.post) !== undefined;
+      default: return true;
+    }
+  }
+
+  /**
+   * Room for a new undo marker. Updates of a stored marker always pass, and stored markers are never evicted here:
+   * a dropped delete, withdrawal or hide would let the signed original come back on the next replay.
+   */
+  #undoRoom(message, author, table, owner, identity, values, scope, shared = false) {
+    if (this.sql('SELECT 1 FROM ' + table + ' WHERE ' + identity).get(...values)) return true;
+    const limits = UNDO_LIMITS[message.kind];
+    const own = author === this.me;
+    // Hide/restore rows do not record who signed them, so own and peer decisions share one lane there.
+    const room = shared ? hasRoom(this.sql, table, own ? limits.own : limits.peer) :
+      hasRoom(this.sql, table + ' WHERE ' + owner + (own ? '=?' : '<>?'), own ? limits.own : limits.peer, this.me);
+    if (!room) return false;
+    if (own) return true;
+    if (!hasRoom(this.sql, table + ' WHERE ' + scope.where, limits.author, ...scope.values)) return false;
+    return this.#undoTarget(message, author) || hasRoom(this.sql, table + ' WHERE early=1', limits.early);
   }
 
   #reserve(window, bytes) {
