@@ -942,6 +942,16 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .crow2 { display: flex; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .ch2 { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ctext { font-size: 14px; overflow-wrap: anywhere; }
+/* Reactions on a comment: chips under the text (mine highlighted); the react button shows on hover, always on touch. */
+.c-reacts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.c-rx { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px 0 5px; border: 1px solid var(--line); border-radius: 999px;
+  background: none; color: var(--ink); font-size: 12px; font-weight: 700; line-height: 1; }
+button.c-rx { cursor: pointer; }
+button.c-rx:hover { background: var(--hover); }
+.c-rx.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.c-react { flex: none; opacity: 0; transition: opacity .12s; }
+.crow2:hover .c-react, .crow2:focus-within .c-react, .c-react[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .c-react { opacity: 1; } }
 .iconbtn.xs { width: 30px; height: 30px; color: var(--muted); }
 .iconbtn.xs .i { width: 16px; height: 16px; }
 .rcom-f { display: flex; align-items: flex-end; gap: 6px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }

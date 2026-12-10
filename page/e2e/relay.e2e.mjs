@@ -223,6 +223,83 @@ test('listeners: nobody on stage is listed as a listener; "You" once, in my role
   await close();
 });
 
+test('reactions rise from the reactor: a listener from their avatar, a hidden listener from "+N", never a corner', async () => {
+  for (const device of [DESKTOP, PHONE]) {
+    const { pg, ids, w, dev, close } = await fresh({ device });
+    await join(pg, ids.voice);
+    await pg.waitForSelector('.lsn-row .lsn-more');
+    await pg.waitForTimeout(400); // the room's first event poll marks "now"
+    const r = w.relays.get(ids.voice);
+    const shown = await pg.locator('.lsn-i[data-rk]').evaluateAll((els) => els.map((e) => e.dataset.rk));
+    const lis = shown.find((k) => k !== w.me.key);
+    const hidden = r.listeners.find((k) => !shown.includes(k));
+    assert.ok(lis && hidden);
+    // Scroll the listener into view first (phone: the stage is long).
+    await pg.locator(`.lsn-i[data-rk="${lis}"]`).scrollIntoViewIfNeeded();
+    const centerX = (b) => b.x + b.width / 2;
+    dev.react(ids.voice, lis, '👍');
+    const b1 = pg.locator(`.burst.from-avatar[data-who="${lis}"]`);
+    await b1.waitFor();
+    const av = await pg.locator(`.lsn-i[data-rk="${lis}"]`).boundingBox(), bb = await b1.boundingBox();
+    assert.ok(Math.abs(centerX(bb) - centerX(av)) <= 20, 'rises above the listener avatar');
+    assert.ok(bb.y < av.y + av.height, 'starts at the avatar, not below it');
+    dev.react(ids.voice, hidden, '👀');
+    const b2 = pg.locator(`.burst.from-more[data-who="${hidden}"]`);
+    await b2.waitFor();
+    const more = await pg.locator('.lsn-more').boundingBox(), bb2 = await b2.boundingBox();
+    assert.ok(Math.abs(centerX(bb2) - centerX(more)) <= 20, 'rises from +N');
+    // My own reaction as a listener rises from "You".
+    await pg.getByRole('button', { name: 'React' }).click();
+    await pg.getByRole('menuitem', { name: 'React 💜' }).click();
+    await pg.locator(`.burst.from-avatar[data-who="${w.me.key}"]`).waitFor();
+    assert.equal(await pg.locator('.burst:not(.from-avatar):not(.from-more):not(.from-head)').count(), 0);
+    assert.equal(await pg.locator('.reacts').count(), 0, 'the picker closes');
+    assert.deepEqual(pg.errors, []);
+    await close();
+  }
+});
+
+test('reactions on comments: chips with counts, mine highlighted, toggle, react from the comment, live from others', async () => {
+  const { pg, ids, w, dev, close } = await fresh();
+  await join(pg, ids.voice);
+  await pg.waitForTimeout(400);
+  await pg.getByRole('button', { name: 'Comments', exact: true }).click();
+  const row = (text) => pg.locator('.rcom-list .crow2', { hasText: text });
+  const jonas = row('Is the recording going to be up after?');
+  await jonas.locator('.c-rx').first().waitFor();
+  const thumbs = jonas.getByRole('button', { name: /^👍 6$/ });
+  assert.equal(await thumbs.getAttribute('aria-pressed'), 'false');
+  assert.equal(await jonas.locator('.c-rx img[alt="👍"]').count(), 1, 'Fluent picture in the chip');
+  await thumbs.click();
+  await jonas.getByRole('button', { name: '👍 7, yours' }).waitFor();
+  assert.deepEqual(w.commentReacts.at(-1), { id: ids.voice, key: w.accounts.find((a) => a.handle === 'jonas_k').key, comment: w.commentReacts.at(-1).comment, emoji: '👍', on: true });
+  await jonas.getByRole('button', { name: '👍 7, yours' }).click();
+  await jonas.getByRole('button', { name: /^👍 6$/ }).waitFor();
+  assert.equal(w.commentReacts.at(-1).on, false);
+  // React from the comment itself (hover shows the button), a new chip appears as mine.
+  const sam = row('What happens to a leaf');
+  await sam.hover();
+  await sam.getByRole('button', { name: 'React to this comment' }).click();
+  assert.equal(await pg.locator('.react-pop .reacts button').count(), 10);
+  await pg.locator('.react-pop').getByRole('menuitem', { name: 'React 🔥' }).click();
+  await sam.getByRole('button', { name: '🔥 1, yours' }).waitFor();
+  // Someone else reacts: the live event updates the count without a reload.
+  dev.comment_react(ids.voice, 'kofi', 'What happens to a leaf', '🔥');
+  await sam.getByRole('button', { name: '🔥 2, yours' }).waitFor();
+  dev.comment_react(ids.voice, 'priya', 'What happens to a leaf', '😂');
+  await sam.getByRole('button', { name: /^😂 1$/ }).waitFor();
+  // Order follows the reaction list, not arrival.
+  assert.deepEqual(await sam.locator('.c-rx img').evaluateAll((x) => x.map((i) => i.alt)), ['😂', '🔥']);
+  // A failing node puts the chip back.
+  w.fail.relay_comment_react = 'Try again';
+  await jonas.getByRole('button', { name: /^👀 2$/ }).click();
+  await pg.waitForSelector('.toast >> text=Try again');
+  await jonas.getByRole('button', { name: /^👀 2$/ }).waitFor();
+  delete w.fail.relay_comment_react;
+  assert.deepEqual(pg.errors.filter((e) => !/503/.test(e)), []);
+  await close();
+});
+
 test('private room: encryption line, honest limits, members-only comments never on the public feed', async () => {
   const { pg, ids, w, close } = await fresh();
   await join(pg, ids.priv);

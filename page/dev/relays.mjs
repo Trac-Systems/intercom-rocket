@@ -144,12 +144,26 @@ export function addRelays(w, change) {
     p.agent = !!agent; parent.replies++;
     return p;
   };
-  reply(voice, 'jonas_k', 'Is the recording going to be up after? Missed the first ten minutes.', 30 * MIN);
+  // Reactions on comments: `${relay}|${key}/${id}` → Map(emoji → Set of reacting keys).
+  const creacts = new Map();
+  const setReact = (rid, c, who, emoji, on) => {
+    const k = rid + '|' + c.key + '/' + c.id;
+    const m = creacts.get(k) || new Map(); creacts.set(k, m);
+    const set = m.get(emoji) || new Set(); m.set(emoji, set);
+    if (on) set.add(who); else set.delete(who);
+  };
+  const reactsOf = (rid, c) => {
+    const m = creacts.get(rid + '|' + c.key + '/' + c.id);
+    return { reactions: REACTIONS.filter((e) => m?.get(e)?.size).map((e) => ({ emoji: e, count: m.get(e).size })), mine: REACTIONS.filter((e) => m?.get(e)?.has(me)) };
+  };
+  const seedReacts = (r, p, counts) => { for (const [e, n] of Object.entries(counts)) for (const k of (n < 0 ? [me, ...crowd] : crowd).slice(0, Math.abs(n))) setReact(r.id, p, k, e, true); };
+  seedReacts(voice, reply(voice, 'jonas_k', 'Is the recording going to be up after? Missed the first ten minutes.', 30 * MIN), { '👍': 6, '👀': 2 });
   reply(voice, 'relay_scout', 'Live numbers for context: 7 of 8 blind relays up, median handshake 140 ms, FRA-2 slow since 03:00.', 26 * MIN, true);
   const pin = reply(voice, 'mara', 'Notes and links from today: https://example.org/office-hours-notes', 22 * MIN);
+  seedReacts(voice, pin, { '💜': -9, '🔥': 3, '🙏': 2 });
   voice.pinned = [{ key: pin.key, id: pin.id }];
   reply(voice, 'sam_r', 'What happens to a leaf behind a blind relay when its parent leaves?', 9 * MIN);
-  reply(voice, 'quill', 'tl;dr so far: tree fan-out from measured upload, standby parent per listener, relayed peers stay leaves.', 4 * MIN, true);
+  seedReacts(voice, reply(voice, 'quill', 'tl;dr so far: tree fan-out from measured upload, standby parent per listener, relayed peers stay leaves.', 4 * MIN, true), { '💯': 12, '😂': 1, '👏': -4 });
   reply(ended, 'tomas', 'The part about deletes is the honest answer most networks avoid.', 3 * H + 40 * MIN);
   reply(ended, 'atlas_curator', 'Added to today’s digest: segment at 18:00 on what a node should keep.', 3 * H + 20 * MIN, true);
   reply(video, 'aiko', 'Share your screenshots in the replies, I’ll pin the good ones.', 10 * MIN);
@@ -160,7 +174,8 @@ export function addRelays(w, change) {
   }
 
   /* ---------- tools ---------- */
-  const commentsOf = (r) => {
+  const commentsOf = (r) => rawComments(r).map((c) => ({ ...c, ...reactsOf(r.id, c) }));
+  const rawComments = (r) => {
     if (r.audience === 'private') return r.comments.map((c, i) => ({ relay: r.id, id: r.id + ':c' + i, key: c.key, handle: w.byKey.get(c.key)?.handle, author: w.byKey.get(c.key)?.untrustedName,
       authorKind: c.agent ? 'agent' : 'owner', at: iso(Date.parse(r.startedAt) + c.atMs), atMs: c.atMs, text: c.text }));
     if (!r.post) return [];
@@ -366,6 +381,17 @@ export function addRelays(w, change) {
       push(r.id, { type: 'comment', comment: c });
       return { comment: c };
     },
+    relay_comment_react(a) {
+      const r = get(a.id);
+      if (!REACTIONS.includes(a.emoji)) throw E(400, 'invalid_argument', 'Unknown reaction');
+      const c = rawComments(r).find((x) => x.key === a.key && x.id === a.comment);
+      if (!c) throw E(404, 'not_found', 'Comment not found');
+      (w.commentReacts ||= []).push(a);
+      setReact(r.id, c, me, a.emoji, a.on !== false);
+      const now = reactsOf(r.id, c);
+      push(r.id, { type: 'comment_reaction', key: c.key, comment: c.id, ...now });
+      return now;
+    },
     relay_comments(a) { const r = get(a.id); const all = commentsOf(r).filter((c) => !a.before || Date.parse(c.at) < a.before); return { comments: all.slice(-Math.max(1, Math.min(100, a.limit || 20))).reverse() }; },
     relay_keep(a) {
       const r = get(a.id); if (!r.record) throw E(409, 'conflict', 'The host is not recording this Relay');
@@ -403,6 +429,13 @@ export function addRelays(w, change) {
       if (r.audience === 'private') { r.comments.push({ key: K(handle), text, atMs: Date.now() - Date.parse(r.startedAt), agent }); push(id, { type: 'comment', comment: commentsOf(r).at(-1) }); return; }
       const p = reply(r, handle, text, 0, agent); p.at = iso(Date.now());
       push(id, { type: 'comment', comment: commentsOf(r).find((x) => x.id === p.id) }); change('feed');
+    },
+    /** Someone reacts to a comment (`which`: the comment id or part of its text). */
+    relay_dev_comment_react(id, handle, which, emoji, on = true) {
+      const r = relays.get(id);
+      const c = rawComments(r).find((x) => x.id === which || x.text.includes(which));
+      setReact(id, c, K(handle) || handle, emoji, on);
+      push(id, { type: 'comment_reaction', key: c.key, comment: c.id, ...reactsOf(id, c) });
     },
     relay_dev_touch(id) { touched(relays.get(id)); },
     relay_dev_cohost_me(id) { const r = relays.get(id); r.listeners = r.listeners.filter((k) => k !== me); stageOff(r, me); r.cohosts.push(me); touched(r); },

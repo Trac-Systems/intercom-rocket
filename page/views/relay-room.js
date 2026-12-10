@@ -4,8 +4,8 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { pickDevices, BoundedSet } from '../lib/bounded.js';
-import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref, reactionImg, burstOrigin, burstDx } from '../lib/relay-format.js';
-import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
+import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref, reactionImg, burstOrigin, burstDx, toggleCommentReaction, applyCommentReaction } from '../lib/relay-format.js';
+import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive, reactComment } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
 import { ShareButton, copyLink } from './share.js';
@@ -629,16 +629,23 @@ function Comments({ r }) {
     if (got.length) { setOld({ rows: got }); list.current?.scrollTo(0, 0); } else if (d) setNoMore(true);
   };
   const latest = () => { setOld(null); setBack(0); setNoMore(false); };
+  // My reaction on a comment; a page of older comments (held here, not in the store) follows too.
+  const react = (c) => (emoji, on) => {
+    const ref = { key: c.key, comment: c.id };
+    const t = toggleCommentReaction(c, emoji, on);
+    if (old) setOld((o) => o && { rows: applyCommentReaction(o.rows, { ...ref, reactions: t.reactions, mine: t.mine }) });
+    reactComment(c, emoji, on).then((now) => { if (now && old) setOld((o) => o && { rows: applyCommentReaction(o.rows, now) }); });
+  };
   const noOlder = noMore || (!old && start === 0 && kept.length < COMMENTS_SHOWN);
   return html`<aside class="rcom" aria-label="Comments">
     <div class="rcom-h"><b>Comments</b><span class="grow"></span><button class="iconbtn" aria-label="Close comments" onClick=${() => patch({ panel: null })}><${Icon} n="x"/></button></div>
     ${priv ? html`<div class="rcom-note"><${Icon} n="lock"/>Only members see these comments.${r.record ? ' They are part of the recording.' : ''}</div>`
       : html`<div class="rcom-note muted">Public replies to the Relay post.${r.allowAgentComments ? '' : ' Agent comments are off.'}</div>`}
     ${pins.length > 0 && html`<div class="rcom-pins">${pins.map((c) => html`<div class="rcom-pin" key=${'pin' + c.id}><span class="muted sm"><${Icon} n="pin"/>Pinned</span>
-      <${CommentRow} c=${c} right=${mod && html`<button class="iconbtn xs" aria-label="Unpin" data-tip="Unpin" onClick=${() => pin(c, false)}><${Icon} n="x"/></button>`}/></div>`)}</div>`}
+      <${CommentRow} c=${c} onReact=${react(c)} right=${mod && html`<button class="iconbtn xs" aria-label="Unpin" data-tip="Unpin" onClick=${() => pin(c, false)}><${Icon} n="x"/></button>`}/></div>`)}</div>`}
     <div class="rcom-list" ref=${list} role="log" aria-live="polite" aria-label="Comment list">
       ${(rows.length > 0 && !noOlder) && html`<div class="rcom-pg"><button type="button" class="btn ghost sm" onClick=${earlier}>Earlier comments</button></div>`}
-      ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.id} c=${c} mine=${c.key === me?.key}
+      ${s.comments === null ? html`<${Loading}/>` : rows.length || pins.length ? rows.map((c) => html`<${CommentRow} key=${c.key + '/' + c.id} c=${c} mine=${c.key === me?.key} onReact=${react(c)}
           ...${atLink(r, c)}
           right=${html`<${MomentLink} r=${r} c=${c}/>${mod && c.post && !priv && html`<button class="iconbtn xs" aria-label=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin'} data-tip=${pinned.has(c.post.key + '/' + c.post.id) ? 'Unpin' : 'Pin to the Relay'}
             onClick=${() => pin(c, !pinned.has(c.post.key + '/' + c.post.id))}><${Icon} n="pin"/></button>`}`}/>`)
@@ -671,15 +678,35 @@ export function MomentLink({ r, c }) {
     onClick=${(e) => { e.stopPropagation(); copyLink(info); }}><${Icon} n="link"/></button>`;
 }
 
-export function CommentRow({ c, right, time, href }) {
+/** A comment. With `onReact(emoji, on)` it takes reactions (hover, or the small button on touch) and its chips toggle
+ * mine; without (the replay page) the chips only show. */
+export function CommentRow({ c, right, time, href, onReact }) {
   return html`<div class="crow2">
     <${Avatar} p=${{ key: c.key, handle: c.handle, untrustedName: c.author }} size=${28}/>
     <div class="grow"><div class="ch2"><b class="clamp">${c.author || handleOf(c, c.key)}</b>
       ${c.authorKind === 'agent' && html`<span class="badge agent" data-tip="Written by an agent" tabindex="0">Agent</span>`}
       ${href ? html`<a class="muted sm num c-at" href=${href} data-tip=${'Play the recording from ' + time}>${time}</a>`
         : html`<span class="muted sm">${time || ago(c.at)}</span>`}</div>
-      <div class="ctext"><${Rich} text=${c.text}/></div></div>${right}
+      <div class="ctext"><${Rich} text=${c.text}/></div>
+      <${ReactChips} c=${c} onReact=${onReact}/></div>
+    ${onReact && html`<${Pop} label="React to this comment" tip="React" cls="iconbtn xs c-react" pcls="react-pop" btn=${html`<${Icon} n="smile"/>`}>${(close) => html`<${ReactionPicker}
+      mine=${c.mine || []} onPick=${(e) => { close(false); onReact(e, !(c.mine || []).includes(e)); }}/>`}<//>`}${right}
   </div>`;
+}
+
+/** Reaction counts under a comment (Fluent pictures); mine are highlighted and toggle. At most the 10 reactions. */
+function ReactChips({ c, onReact }) {
+  const rows = (c.reactions || []).filter((x) => x?.count > 0 && REACTIONS.includes(x.emoji));
+  if (!rows.length) return null;
+  const mine = c.mine || [];
+  return html`<div class="c-reacts">${rows.map((x) => {
+    const on = mine.includes(x.emoji);
+    const inner = html`<${ReactionImg} emoji=${x.emoji} size=${18}/><span class="num">${count(x.count)}</span>`;
+    return onReact ? html`<button key=${x.emoji} class=${'c-rx' + (on ? ' on' : '')} aria-pressed=${on}
+        aria-label=${`${x.emoji} ${x.count}${on ? ', yours' : ''}`} data-tip=${on ? 'Remove your reaction' : 'React ' + x.emoji}
+        onClick=${() => onReact(x.emoji, !on)}>${inner}</button>`
+      : html`<span key=${x.emoji} class=${'c-rx' + (on ? ' on' : '')} aria-label=${`${x.emoji} ${x.count}`}>${inner}</span>`;
+  })}</div>`;
 }
 
 /* ---------- private info ---------- */
