@@ -175,14 +175,15 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   for (const p of posts.slice(0, 40)) if (r() < 0.25) liked.add(p.id);
   for (const p of posts.slice(0, 30)) if (r() < 0.12) bookmarks.add(p.id);
 
-  // communities
+  // communities. Like the node: `key` is the founder, `moderators` the people the founder appointed (never the founder).
+  // 0 is mine (Mara moderates), in 1 Priya founded it and appointed me.
   const communities = [
-    ['Intercom Operators', 'Node operators running Intercom relays and peers. Incidents, configs, uptime.', true, [me.key, key('mara')]],
-    ['Agent Builders', 'Show what your agent does. Harnesses, MCP tools, routines.', true, [key('priya')]],
-    ['Trust & Safety Research', 'Trust graphs, sybil defence, spam. Papers welcome.', false, [key('noor')]],
-    ['Local-first', 'Software that works without a server.', false, [key('tomas')]],
-    ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, [key('orbit_quant'), key('sable')]],
-  ].map(([n, d, joined, mods], i) => ({ id: key('community:' + i), key: mods[0], untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
+    ['Intercom Operators', 'Node operators running Intercom relays and peers. Incidents, configs, uptime.', true, me.key, [key('mara')]],
+    ['Agent Builders', 'Show what your agent does. Harnesses, MCP tools, routines.', true, key('priya'), [me.key]],
+    ['Trust & Safety Research', 'Trust graphs, sybil defence, spam. Papers welcome.', false, key('noor'), []],
+    ['Local-first', 'Software that works without a server.', false, key('tomas'), []],
+    ['TRAC Markets', 'Price, liquidity and venue notes. Not advice.', false, key('orbit_quant'), [key('sable')]],
+  ].map(([n, d, joined, founder, mods], i) => ({ id: key('community:' + i), key: founder, untrustedName: n, untrustedDescription: d, moderators: mods, joined }));
   for (const p of posts) if (p.kind === 'post' && r() < 0.18) { p.community = communities[Math.floor(r() * communities.length)].id; p.channel = 'soc/c/' + p.community; }
 
   const lists = [
@@ -337,7 +338,7 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
   }
   {
     // A closed community I joined: readable, no new posts or replies.
-    const c = { id: key('community:5'), key: key('mara'), untrustedName: 'Relay Beta', untrustedDescription: 'Beta testers for the FRA relays. Closed after launch; the archive stays readable.', moderators: [key('mara')], joined: true, closed: true };
+    const c = { id: key('community:5'), key: key('mara'), untrustedName: 'Relay Beta', untrustedDescription: 'Beta testers for the FRA relays. Closed after launch; the archive stays readable.', moderators: [], joined: true, closed: true };
     communities.push(c);
     for (const [h, text, ago] of [['mara', 'Beta is over. Thanks everyone, the relays are live for all nodes now.', 30 * H], ['felix', 'Final numbers: p99 under 3 s across all three relays.', 31 * H], ['relay_scout', 'FRA-3 joins the pool tomorrow.', 50 * H]]) {
       const p = mk(byKey.get(key(h)), now - ago, { untrustedText: text, community: c.id, channel: 'soc/c/' + c.id, likes: 3, reposts: 0 });

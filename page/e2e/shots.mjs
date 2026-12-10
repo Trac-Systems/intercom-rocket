@@ -288,8 +288,35 @@ const RKUI4 = [
   ['profile-counts-node-shape', 'p/@mara'],
 ];
 
+// Moderators (SET=mods): founder appoints, moderator reviews and restores hidden posts.
+const modOf = (env) => env.server.world.communities.find((c) => c.key !== env.server.world.me.key && c.moderators.includes(env.server.world.me.key) && c.joined && !c.closed);
+const withHidden = (env) => {
+  const w = env.server.world, c = modOf(env);
+  const shown = w.posts.filter((p) => p.community === c.id && !p.deleted);
+  for (const p of shown.slice(0, 2)) p.hiddenIn = c.id;
+  env.server.change('feed');
+};
+const MODS = [
+  ['community-moderators', async (pg, env) => {
+    const c = mine(env), w = env.server.world;
+    if (!c.moderators.includes(w.key('noor'))) c.moderators = [...c.moderators, w.key('noor')];
+    env.server.change('communities'); await editCommunity(pg, env);
+  }],
+  ['community-moderators-search', async (pg, env) => { await editCommunity(pg, env); await pg.getByRole('textbox', { name: 'Find a moderator' }).fill('pri'); await pg.waitForSelector('dialog[open] .mod-sugg'); }],
+  ['community-create-moderators', async (pg) => {
+    await go(pg, 'communities'); await pg.getByRole('button', { name: 'Create' }).click(); await pg.waitForSelector('dialog[open]');
+    await pg.locator('dialog[open] .field input').fill('Relay operators EU');
+    await pg.getByRole('button', { name: 'Add moderators (optional)' }).click();
+    await pg.getByRole('textbox', { name: 'Find a moderator' }).fill('mara');
+    await pg.locator('dialog[open] .mod-sugg .mod-row').first().getByRole('button', { name: 'Add' }).click();
+  }],
+  ['community-moderator-menu', async (pg, env) => { await go(pg, 'communities/' + modOf(env).id); await pg.locator('main .post').first().getByRole('button', { name: 'More' }).click(); await pg.waitForSelector('.menu'); }],
+  ['community-hidden-posts', async (pg, env) => { withHidden(env); await go(pg, 'communities/' + modOf(env).id); await pg.getByRole('tab', { name: 'Hidden posts' }).click(); await pg.waitForSelector('.hidden-row'); }],
+  ['community-hidden-empty', async (pg, env) => { await go(pg, 'communities/' + mine(env).id); await pg.getByRole('tab', { name: 'Hidden posts' }).click(); await pg.waitForSelector('main .empty'); }],
+];
+
 const EDIT_SET = process.env.SET === 'edits';
-const LIST = EDIT_SET ? EDITS : process.env.SET === 'rkui3' ? RKUI3 : process.env.SET === 'rkui4' ? RKUI4 : SURFACES;
+const LIST = EDIT_SET ? EDITS : process.env.SET === 'rkui3' ? RKUI3 : process.env.SET === 'rkui4' ? RKUI4 : process.env.SET === 'mods' ? MODS : SURFACES;
 const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
 const env = await setup();
 const problems = [];

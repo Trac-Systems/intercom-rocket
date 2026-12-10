@@ -136,8 +136,17 @@ test('signed polls, reactions, lists and community moderation arrive on separate
   assert.ok(!(await tool(c, 'search', { q: 'tracking' })).posts.some(row => row.id === comment.id));
   await tool(b, 'community_moderate', { id: community.id, post: comment, action: 'hide_post' });
   await until(async () => !(await communityFeed(a)).posts.some(row => row.id === comment.id));
+  // The founder and moderators see what was hidden, so they can restore it; nobody else can list it.
+  const hiddenFeed = node => tool(node, 'feed_read', { scope: 'community', id: community.id, hidden: true });
+  await until(async () => (await hiddenFeed(a)).posts.some(row => row.id === comment.id));
+  assert.ok((await hiddenFeed(b)).posts.some(row => row.id === comment.id));
+  assert.ok(!(await hiddenFeed(a)).posts.some(row => row.id === shared.id));
+  await tool(c, 'community_join', { id: community.id });
+  await assert.rejects(hiddenFeed(c), /moderators/);
+  await tool(c, 'community_join', { id: community.id, leave: true });
   await tool(a, 'community_moderate', { id: community.id, post: comment, action: 'restore_post' });
   await until(async () => (await communityFeed(b)).posts.some(row => row.id === comment.id));
+  await until(async () => !(await hiddenFeed(a)).posts.some(row => row.id === comment.id));
   await tool(a, 'block', { key: b.publicKey });
   assert.ok(!(await communityFeed(a)).posts.some(row => row.id === comment.id));
   await tool(a, 'block', { key: b.publicKey, unblock: true });

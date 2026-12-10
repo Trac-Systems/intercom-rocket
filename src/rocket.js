@@ -521,7 +521,7 @@ class RocketService extends EventEmitter {
     return rows.sort((a, b) => -compare(a, b));
   }
 
-  feed(caller, { scope = 'following', key, id, q, before, limit = 20 }) {
+  feed(caller, { scope = 'following', key, id, q, before, limit = 20, hidden = false }) {
     if (scope === 'directory') return this.directory({ q, before, limit });
     if (scope === 'for_you') return this.postData(this.ranking.feed(caller, { before, limit }));
     if (scope === 'replies') requireThat(key, 'invalid_argument', 'Replies need an account key');
@@ -536,8 +536,11 @@ class RocketService extends EventEmitter {
       rows = [...members].flatMap(member => this.social.timeline({ scope: 'profile', key: member, before, limit })
         .map(row => this.publicEvents.decorate(gatorPost(row, this.me))));
     } else if (scope === 'community') {
-      requireThat(this.publicEvents.communityRow(id ?? '')?.joined, 'not_found', 'Join the community to read its feed');
-      rows = this.publicEvents.extras({ channel: COMMUNITY + id, before, limit: 100 });
+      const row = this.publicEvents.communityRow(id ?? '');
+      requireThat(row?.joined, 'not_found', 'Join the community to read its feed');
+      // Moderators review what they hid (to restore it); everyone else never sees hidden posts.
+      if (hidden) requireThat(row.key === this.me || JSON.parse(row.moderators).includes(this.me), 'forbidden', 'Only community moderators can see hidden posts');
+      rows = this.publicEvents.extras({ channel: COMMUNITY + id, before, limit: 100, hidden });
     } else {
       key ??= this.me;
       rows = this.social.timeline({ scope, key, before, limit: 100, includeReplies: false })

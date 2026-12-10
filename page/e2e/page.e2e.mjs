@@ -637,6 +637,69 @@ test('post edit is offered for an hour', async () => {
   await pg.context().close();
 });
 
+test('founder appoints moderators; a moderator hides a post and restores it from Hidden posts', async () => {
+  const w = env.server.world;
+  const mine = w.communities.find((x) => x.key === w.me.key && !x.deleted);
+  const pg = await page({ route: 'communities/' + mine.id });
+  await pg.waitForSelector('main .composer');
+  // The founder is a moderator too: "Hide from community" and the Hidden posts tab show for them.
+  await pg.getByRole('tab', { name: 'Hidden posts' }).waitFor();
+  await pg.locator('main .post').first().getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Hide from community' }).waitFor();
+  await pg.keyboard.press('Escape');
+  // Appoint: find Noor by name, add; then remove again.
+  const noor = w.key('noor');
+  await pg.locator('.chead').getByRole('button', { name: 'Edit' }).click();
+  const dlg = pg.locator('dialog[open]');
+  await dlg.locator('.mods .badge', { hasText: 'Founder' }).waitFor();
+  await dlg.getByRole('textbox', { name: 'Find a moderator' }).fill('noor');
+  await dlg.locator('.mod-sugg .mod-row').filter({ hasText: /noor/i }).first().getByRole('button', { name: 'Add' }).click();
+  await toastIs(pg, 'Moderator added');
+  assert.ok(mine.moderators.includes(noor));
+  await dlg.locator('.mods > .mod-row[data-key="' + noor + '"]').waitFor();
+  // A pasted key works for anyone.
+  const stranger = 'ab'.repeat(32);
+  await dlg.getByRole('textbox', { name: 'Find a moderator' }).fill(stranger);
+  await dlg.locator('.mod-sugg').getByRole('button', { name: 'Add' }).click();
+  await toastIs(pg, 'Moderator added');
+  assert.ok(mine.moderators.includes(stranger));
+  await dlg.locator('.mods > .mod-row[data-key="' + stranger + '"]').getByRole('button', { name: /^Remove/ }).click();
+  await toastIs(pg, 'Moderator removed');
+  assert.ok(!mine.moderators.includes(stranger));
+  await pg.keyboard.press('Escape');
+
+  // A community someone else founded, where I am a moderator: hide, find it under Hidden posts, restore.
+  const modOf = w.communities.find((x) => x.key !== w.me.key && x.moderators.includes(w.me.key) && x.joined && !x.closed);
+  await go(pg, 'communities/' + modOf.id);
+  await pg.waitForSelector('main .post');
+  assert.equal(await pg.locator('.chead').getByRole('button', { name: 'Edit' }).count(), 0, 'only the founder edits');
+  const first = pg.locator('main .post').first();
+  const text = (await first.locator('.txt').textContent()).trim().slice(0, 30);
+  const ref = w.posts.find((p) => p.community === modOf.id && (p.untrustedText || '').trim().startsWith(text));
+  await first.getByRole('button', { name: 'More' }).click();
+  await pg.getByRole('menuitem', { name: 'Hide from community' }).click();
+  await toastIs(pg, 'Hidden from the community. Moderators can restore it under Hidden posts.');
+  assert.equal(ref.hiddenIn, modOf.id);
+  await pg.waitForFunction((t) => ![...document.querySelectorAll('main .post .txt')].some((e) => e.textContent.trim().startsWith(t)), text);
+  await pg.getByRole('tab', { name: 'Hidden posts' }).click();
+  const row = pg.locator('.hidden-row').filter({ hasText: text });
+  await row.waitFor();
+  await row.getByRole('button', { name: 'Restore' }).click();
+  await toastIs(pg, 'Restored');
+  assert.equal(ref.hiddenIn, undefined);
+  await pg.waitForSelector('main .empty');
+  await pg.getByRole('tab', { name: 'Posts', exact: true }).click();
+  await pg.waitForFunction((t) => [...document.querySelectorAll('main .post .txt')].some((e) => e.textContent.trim().startsWith(t)), text);
+
+  // Not a moderator: no Hidden posts tab, no hide in the menu.
+  const other = w.communities.find((x) => x.joined && x.key !== w.me.key && !x.moderators.includes(w.me.key));
+  await go(pg, 'communities/' + other.id);
+  await pg.waitForSelector('main .post');
+  assert.equal(await pg.getByRole('tab', { name: 'Hidden posts' }).count(), 0);
+  assert.deepEqual(pg.errors, []);
+  await pg.context().close();
+});
+
 test('community founder closes, reopens and deletes; closed communities take no posts or replies', async () => {
   const w = env.server.world;
   const c = w.communities.find((x) => x.key === w.me.key);
