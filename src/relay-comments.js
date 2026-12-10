@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { authorKind, fields, id, iso, key, short } from './shared.js';
-import { MAX_EPOCH, bytes, commentReactionValue, emojis, open, readJson, seal, serial, signValue, uint, utc,
-  validReactionWire, verifyValue } from './relay-wire.js';
+import { fields, id, iso, key } from './shared.js';
+import { bytes, commentReactionValue, emojis, open, readJson, seal, serial, signValue, uint, utc,
+  validCommentWire, validReactionWire, verifyValue } from './relay-wire.js';
 
 const MAX_COMMENTS = 256;
 const PAGE = 8;
@@ -29,9 +29,8 @@ export class RelayComments {
   }
 
   valid(data, from, wire, historic) {
-    if (!fields(wire, ['id', 'text', 'at', 'authorKind', 'epoch', 'signature']) || !id(wire.id) || !short(wire.text, 500) ||
-        !utc(wire.at) || !authorKind(wire.authorKind) || !uint(wire.epoch, MAX_EPOCH)) return false;
-    return this.#validAuthor(data, wire, historic) && verifyValue(from, wire.signature, signingValue(data.meta.id, from, wire));
+    return validCommentWire(wire) && this.#validAuthor(data, wire, historic) &&
+      verifyValue(from, wire.signature, signingValue(data.meta.id, from, wire));
   }
 
   #validAuthor(data, wire, historic) {

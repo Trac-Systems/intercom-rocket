@@ -119,6 +119,11 @@ export const utc = value => typeof value === 'string' && value.length === 24 && 
   new Date(value).toISOString() === value;
 const optionalUtc = value => value === undefined || utc(value);
 
+export function validCommentWire(wire) {
+  return fields(wire, ['id', 'text', 'at', 'authorKind', 'epoch', 'signature']) && id(wire.id) && short(wire.text, 500) &&
+    utc(wire.at) && authorKind(wire.authorKind) && uint(wire.epoch, MAX_EPOCH) && b64(wire.signature, sodium.crypto_sign_BYTES);
+}
+
 export const commentReactionValue = (relayId, from, wire) =>
   ['rocket-relay-comment-reaction/1', relayId, from, wire.key, wire.comment, wire.emoji, wire.on, wire.at, wire.epoch, wire.authorKind];
 
@@ -134,15 +139,9 @@ export function validHostTip(tip) {
     tipAddressPattern.test(tip.address) && tracAddress.canDecode(tip.address);
 }
 
-export function cleanHostTip(meta) {
-  if (meta.hostTip === undefined || validHostTip(meta.hostTip)) return meta;
-  const { hostTip, ...clean } = meta;
-  return clean;
-}
-
 export function validMeta(meta, now) {
   return fields(meta, ['id', 'nonce', 'origin', 'root', 'terms', 'title', 'kind', 'audience', 'state', 'startsAt',
-    'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording', 'hostTip']) &&
+    'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording']) &&
     verifyAuthority(meta) && short(meta.title, 70) && kinds.includes(meta.kind) && audiences.includes(meta.audience) &&
     states.includes(meta.state) && typeof meta.record === 'boolean' && typeof meta.allowAgentComments === 'boolean' &&
     requests.includes(meta.speakRequests) && uint(meta.rev) && uint(meta.epoch, MAX_EPOCH) &&

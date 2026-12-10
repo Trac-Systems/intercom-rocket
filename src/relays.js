@@ -9,9 +9,9 @@ import { shareUrl } from './share-link.js';
 import { ApiError, DAY, fields, id as eventId, iso, key, keys, object, requireThat, short } from './shared.js';
 import {
   MAX_BLOCKS, MAX_EPOCH, MAX_MEMBERS, MAX_PRESENCE, MAX_REQUESTS, MAX_TERMS, PUBLIC_TYPE, RELAY_PREFIX,
-  RETENTION, ROOM_TYPE, active, audiences, b64, bytes, cleanHostTip, emojis, freshRevision, issueDelegation, kinds, makeId,
+  RETENTION, ROOM_TYPE, active, audiences, b64, bytes, emojis, freshRevision, issueDelegation, kinds, makeId,
   mediaTypes, open, randomKey, readJson, ref, relayChannel, relaySubkey, requests, sameTerm, seal, serial,
-  terminal, uint, validMeta, validSnapshot,
+  terminal, uint, validHostTip, validMeta, validSnapshot,
 } from './relay-wire.js';
 
 export { RelayRoom, takeJoinToken } from './relay-room.js';
@@ -21,6 +21,7 @@ const MAX_AUTHOR = 24;
 const MAX_REMINDERS = 512;
 const MAX_WAITING_COMMANDS = 16;
 const CHANNEL_RETRY_MS = 1000;
+const HOST_TIP_PRESENCE_MS = 1000;
 const COMMENT_WAIT_MS = 6000;
 const COMMENT_WATCH_LIMIT = 2;
 const COMMENT_PENDING_LIMIT = 4;
@@ -189,6 +190,8 @@ export class Relays {
   #read(row) {
     if (!row) return null;
     const data = row.audience === 'private' ? localRead(row.body, this.storageKey, row.id) : readJson(row.body);
+    // Discard metadata from the interim tip implementation on load.
+    delete data?.meta?.hostTip;
     return data && { ...data, touched: row.touched };
   }
 
@@ -264,14 +267,16 @@ export class Relays {
     return [...room.presence.keys()].filter(member => !stage.has(member));
   }
 
-  view(data, room = this.roomFor(data.meta.id)) {
+  view(data, room = this.roomFor(data.meta.id), { includeTip = true } = {}) {
     const { meta } = data;
-    const { id, title, kind, audience, startsAt, startedAt, endedAt, record, allowAgentComments, speakRequests, post, hostTip } = meta;
+    const { id, title, kind, audience, startsAt, startedAt, endedAt, record, allowAgentComments, speakRequests, post } = meta;
     const state = this.#currentState(data, room);
     const listeners = room && active(state) ? this.#listeners(room) : [];
     const reminder = !!this.sql('SELECT 1 FROM rocket_relay_reminders WHERE relay=?').get(id);
     const role = room?.role(this.me) ?? (meta.root === this.me ? 'host' : 'none');
     const recording = record && this.recordings.view(data);
+    const hostTip = includeTip && room?.joined && active(state) && (room.isHost ? this.recordings.settings().tip :
+      room.receivedHostTip?.from === meta.root && room.receivedHostTip.tip);
     // People on stage carry their mute mark and whether their camera is sending (signed presence from their node).
     const mediaOf = member => (member === this.me ? room?.media : room?.presence.get(member)?.media);
     const onStage = member => ({ ...this.#person(member), muted: data.muted.includes(member),
@@ -300,7 +305,8 @@ export class Relays {
     const row = this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=?').get(key, id);
     if (!row) return undefined;
     const data = this.row(row.id);
-    return data && !this.service.blocked(data.meta.root) ? this.view(data) : undefined;
+    return data && !this.service.blocked(data.meta.root) ?
+      this.view(data, this.roomFor(data.meta.id), { includeTip: false }) : undefined;
   }
 
   list({ scope, before, cursor, limit = 20 }) {
@@ -310,10 +316,11 @@ export class Relays {
       const data = this.room?.id === row.id ? this.room.data : this.#read(row);
       if (!data || data.removed && scope !== 'kept' || this.service.blocked(data.meta.origin) ||
           this.service.blocked(data.meta.root)) return null;
-      const state = this.#currentState(data, this.roomFor(row.id));
+      const room = this.roomFor(row.id);
+      const state = this.#currentState(data, room);
       if (scope === 'mine' ? data.meta.origin !== this.me && data.meta.root !== this.me && !data.invitedMe :
           scope === 'kept' ? !this.recordings.view(data).kept : scope === 'live' ? !active(state) : state !== scope) return null;
-      return this.view(data);
+      return this.view(data, room, { includeTip: false });
     }, ({ touched, id }) => ({ ts: touched, id }));
     return { relays, ...page };
   }
@@ -341,7 +348,6 @@ export class Relays {
       audience, state: scheduled ? 'scheduled' : 'live', record, allowAgentComments, speakRequests, rev: 1,
       epoch: audience === 'private' ? 1 : 0,
       ...(scheduled ? { startsAt: startsAt(args.startsAt, now) } : { startedAt: iso(now) }) };
-    this.#applyHostTip(meta, this.recordings.settings().tip);
     requireThat(this.#reserve(meta), 'rate_limited', 'Relay storage is full');
     const data = emptyBody(meta);
     if (audience === 'private') {
@@ -387,7 +393,6 @@ export class Relays {
       this.#patchMeta(data.meta, args);
       if (invite.length) this.#addInvitees(data, invite);
       Object.assign(data.meta, { state: 'live', startedAt: iso(this.now()), rev: data.meta.rev + 1 });
-      this.#applyHostTip(data.meta, this.recordings.settings().tip);
       const room = await this.#activate(data);
       try {
         this.#saveWithDelivery(data, data.meta.audience === 'private' ? without(data.members, this.me) : invite,
@@ -498,6 +503,7 @@ export class Relays {
     const now = this.now();
     if (now - (this.#lastReplay.get(author) ?? -Infinity) < 45_000) return;
     const rows = this.sql(`SELECT envelope FROM rocket_relays WHERE envelope IS NOT NULL
+      AND json_type(envelope,'$.message.meta.hostTip') IS NULL
       AND (json_extract(envelope,'$.from')=? OR id IN
         (SELECT relay FROM rocket_relay_recordings WHERE kept=1 AND count>0))
       ORDER BY touched DESC,id LIMIT 12 OFFSET ?`).all(this.me, this.#replay);
@@ -510,7 +516,7 @@ export class Relays {
 
   receivePublic({ from, message, ts, ...rest }) {
     if (from === this.me || this.service.manuallyBlocked(from) || message.v !== 1 || !validMeta(message.meta, this.now())) return;
-    const meta = cleanHostTip(message.meta);
+    const { meta } = message;
     if (meta.audience !== 'public' || meta.root !== from || !this.#reserve(meta)) return;
     const old = this.row(meta.id);
     if (!freshRevision(old?.meta, meta) || old && meta.terms.length === old.meta.terms.length &&
@@ -618,8 +624,7 @@ export class Relays {
   receiveInvite(body, from) {
     if (this.#closed || !fields(body, ['meta', 'secret', 'recordTopic', 'since', 'invite', 'removed', 'left']) ||
         !validMeta(body.meta, this.now()) || body.meta.root !== from || this.service.blocked(from)) return false;
-    const { secret, recordTopic, since, removed, left, invite } = body;
-    const meta = cleanHostTip(body.meta);
+    const { meta, secret, recordTopic, since, removed, left, invite } = body;
     if ([invite, removed, left].some(value => value !== undefined && value !== true) || removed && left ||
         !this.#reserve(meta)) return false;
     const old = this.row(meta.id);
@@ -670,6 +675,7 @@ export class Relays {
       const priorRoot = room.rootKey();
       room.data = data;
       if (priorRoot !== meta.root) {
+        room.receivedHostTip = undefined;
         room.lostRootAt = undefined;
         room.lastRoot = this.now();
       }
@@ -702,6 +708,7 @@ export class Relays {
       throw error;
     }
     this.#presence(room, 'join');
+    if (room.isHost) this.#sendHostTip(room);
     this.#resetCommentHistory(room);
     this.#change();
     return room;
@@ -763,7 +770,10 @@ export class Relays {
     room.emit('roles');
     this.#emit(room, 'state', { relayState: this.view(room.data, room) });
     this.#presence(room, 'join');
-    if (room.isHost) this.#broadcastState(room);
+    if (room.isHost) {
+      this.#broadcastState(room);
+      this.#sendHostTip(room);
+    }
   }
 
   join({ id }) {
@@ -867,6 +877,28 @@ export class Relays {
     if (!room.isHost) return;
     room.lastState = this.now();
     this.#send(room, 'state', snapshot(room.data));
+  }
+
+  #sendHostTip(room, tip = this.recordings.settings().tip) {
+    room.lastHostTipAt = this.now();
+    this.#send(room, 'host_tip', tip ?? { clear: true });
+  }
+
+  #receiveHostTip(room, body, from, ts) {
+    if (from !== room.rootKey() || !active(room.data.meta.state)) return;
+    const clear = fields(body, ['clear']) && body.clear === true;
+    if (!clear && !validHostTip(body)) return;
+    const prior = room.receivedHostTip;
+    if (prior?.from === from && ts < prior.ts) return;
+    const tip = clear ? null : body;
+    room.receivedHostTip = { from, ts, tip };
+    const previous = prior?.from === from ? prior.tip : null;
+    if (tip?.address !== previous?.address || tip?.label !== previous?.label) this.#tipChanged(room);
+  }
+
+  #tipChanged(room) {
+    this.#emit(room, 'state', { relayState: this.view(room.data, room) });
+    this.#change();
   }
 
   #presence(room, action) {
@@ -978,6 +1010,7 @@ export class Relays {
     }
     if (!object(body)) return;
     if (type === 'state') return this.#receiveState(room, body, from);
+    if (type === 'host_tip') return this.#receiveHostTip(room, body, from, ts);
     if (type === 'depart' && from === room.rootKey()) {
       room.lastRoot = this.now() - this.timing.missed;
       return this.#lost(room);
@@ -1014,6 +1047,9 @@ export class Relays {
           // A new connection can have missed the first state broadcast.
           room.lastState = Math.min(room.lastState ?? 0, this.now() - this.timing.presence);
         }
+        // One room-wide response serves any number of arrivals. A heartbeat retries a missed join.
+        if (room.isHost && room.presence.has(from) && this.now() - (room.lastHostTipAt ?? -Infinity) >= HOST_TIP_PRESENCE_MS)
+          this.#sendHostTip(room);
       }
       return;
     }
@@ -1076,7 +1112,7 @@ export class Relays {
   async #receiveState(room, body, from) {
     if (!validSnapshot(body, this.now()) || body.meta.root !== from || body.meta.id !== room.id ||
         !freshRevision(room.data.meta, body.meta) || !this.#fromRoot(room, body.meta, from)) return;
-    const meta = cleanHostTip(body.meta);
+    const { meta } = body;
     const prior = room.data;
     if (meta.epoch !== room.epoch) return;
     if (room.audience === 'private' && !body.members.includes(this.me) || body.blocked.includes(this.me)) {
@@ -1091,10 +1127,13 @@ export class Relays {
     room.lostRootAt = undefined;
     this.#savePresence(room, from, { media: room.presence.get(from)?.media }, this.now());
     if (!changed) return;
-    const data = { ...prior, ...body, meta, touched: this.now() };
+    const data = { ...prior, ...body, touched: this.now() };
     room.data = data;
     room.appliedRev = meta.rev;
-    if (prior.meta.root !== meta.root) this.#resetCommentHistory(room);
+    if (prior.meta.root !== meta.root) {
+      room.receivedHostTip = undefined;
+      this.#resetCommentHistory(room);
+    }
     this.#save(data);
     for (const [id, pending] of this.#pending) {
       if (pending.room === room && pending.epoch && pending.epoch <= room.epoch) this.#settle(id);
@@ -1439,7 +1478,10 @@ export class Relays {
     const { comment, stored } = this.thread.put(data, from, wire);
     const presented = this.thread.present(comment);
     if (stored && room) {
-      if (!historic) this.recordings.event(data, { type: 'comment', comment, proof: { epoch: wire.epoch, signature: wire.signature } });
+      if (!historic) {
+        this.recordings.event(data, { type: 'comment', comment });
+        this.recordings.event(data, { type: 'comment_signed', from, wire });
+      }
       this.#emit(room, 'comment', { comment: presented });
     }
     return presented;
@@ -1554,7 +1596,9 @@ export class Relays {
   }
 
   indexRecordedComment(data, event, epoch) {
-    if (event.type === 'comment' && event.proof?.epoch === epoch) {
+    if (event.type === 'comment_signed' && event.wire.epoch === epoch) {
+      if (this.thread.valid(data, event.from, event.wire, true)) this.thread.put(data, event.from, event.wire);
+    } else if (event.type === 'comment' && event.proof?.epoch === epoch) {
       const { id, key, text, at, authorKind } = event.comment;
       const wire = { id, text, at, authorKind, ...event.proof };
       if (this.thread.valid(data, key, wire, true)) this.thread.put(data, key, wire);
@@ -1665,7 +1709,6 @@ export class Relays {
       const next = structuredClone(old);
       const former = next.meta.root;
       next.meta.root = this.me;
-      this.#applyHostTip(next.meta, this.recordings.settings().tip);
       next.meta.terms.push(candidate);
       next.meta.rev++;
       next.meta.state = 'live';
@@ -1673,11 +1716,13 @@ export class Relays {
       next.muted = without(next.muted, former);
       next.next = undefined;
       room.data = next;
+      room.receivedHostTip = undefined;
       room.lostRootAt = undefined;
       this.#forgetPresence(room, former);
       this.#successor(room);
       this.#save(next);
       this.#broadcastState(room);
+      this.#sendHostTip(room);
       if (room.audience === 'private') await this.#remove(room, former, false, true);
       this.#publish(room.data);
       room.emit('roles');
@@ -1774,32 +1819,16 @@ export class Relays {
   }
 
   recordList(args) { return this.recordings.list(args); }
-  #applyHostTip(meta, tip) {
-    if (tip) meta.hostTip = tip;
-    else delete meta.hostTip;
-  }
-
   settings(args) {
     if (args.set?.tip === undefined) return this.recordings.settings(args);
     return this.#run(() => {
-      const current = this.room;
-      const room = current?.joined && current.isHost && active(current.data.meta.state) ? current : null;
-      const data = room && { ...room.data, meta: { ...room.data.meta } };
-      const result = this.service.store.transaction(() => {
-        const settings = this.recordings.settings(args);
-        const previous = data?.meta.hostTip;
-        if (data && (settings.tip?.address !== previous?.address || settings.tip?.label !== previous?.label)) {
-          this.#applyHostTip(data.meta, settings.tip);
-          data.meta.rev++;
-          this.#saveWithDelivery(data, room.audience === 'private' ? without(data.members, this.me) : []);
-        }
-        return settings;
-      });
-      if (data && data.meta.rev !== room.data.meta.rev) {
-        room.data = data;
-        this.#stateChanged(room, 'state');
-        this.#publish(data);
-        this.#change('feed');
+      const room = this.room;
+      const previous = this.recordings.settings().tip;
+      const result = this.recordings.settings(args);
+      if (room?.joined && room.isHost && active(room.data.meta.state) &&
+          (result.tip?.address !== previous?.address || result.tip?.label !== previous?.label)) {
+        this.#sendHostTip(room, result.tip);
+        this.#tipChanged(room);
       }
       return result;
     });

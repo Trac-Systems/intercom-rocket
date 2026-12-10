@@ -1,5 +1,5 @@
 import { authorKind, digest, fields, id, key, keys, short } from './shared.js';
-import { MAX_EPOCH, b64, open, readJson, ref, seal, serial, uint, utc, validReactionWire } from './relay-wire.js';
+import { MAX_EPOCH, b64, open, readJson, ref, seal, serial, uint, utc, validCommentWire, validReactionWire } from './relay-wire.js';
 
 export const FRAME_HEADER = 12;
 export const MAX_FRAME = 256 * 1024;
@@ -70,6 +70,7 @@ function validEvent(event, relay) {
         event.pinned.length <= 3 && event.pinned.every(ref);
     case 'comment': {
       const comment = event.comment;
+      // The interim format put the proof here. New writers use a separate event so old readers keep the comment.
       return fields(event, [...base, 'comment', 'proof']) &&
         (event.proof === undefined || fields(event.proof, ['epoch', 'signature']) &&
           uint(event.proof.epoch, MAX_EPOCH) && b64(event.proof.signature, 64)) &&
@@ -79,6 +80,8 @@ function validEvent(event, relay) {
         (comment.handle === undefined || comment.handle === null || short(comment.handle, 64)) &&
         (comment.author === undefined || short(comment.author, 80)) && (comment.post === undefined || ref(comment.post));
     }
+    case 'comment_signed':
+      return fields(event, [...base, 'from', 'wire']) && key(event.from) && validCommentWire(event.wire);
     case 'comment_reaction':
       return fields(event, [...base, 'from', 'wire']) && key(event.from) && validReactionWire(event.wire);
     default:

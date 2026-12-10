@@ -3,8 +3,10 @@ import { test } from 'node:test';
 import { bech32, bech32m } from 'bech32';
 import { MAX_COMMENT_REACTORS } from '../src/relay-comments.js';
 import { OWNER } from '../src/rocket.js';
-import { MAX_CONTROL, PUBLIC_TYPE, ROOM_TYPE, commentReactionValue, emojis, relaySubkey, seal, signValue }
+import { MAX_CONTROL, PUBLIC_TYPE, ROOM_TYPE, commentReactionValue, emojis, relaySubkey, seal, signValue,
+  uint, validMeta, validSnapshot }
   from '../src/relay-wire.js';
+import { fields, key } from '../src/shared.js';
 import { callTool, toolsFor } from '../src/tools.js';
 import { fixture, tool, until, wallet } from './fixture.js';
 
@@ -19,6 +21,11 @@ const react = (node, id, comment, emoji, on = true) =>
 const count = (emoji, count = 1) => ({ emoji, count });
 const absent = { reactions: [], mine: [] };
 const agent = { kind: 'agent', id: 'relay-reactions-test' };
+// v0.1.37 src/relay-wire.js:118 and :141 accepted only these fields.
+const legacyMeta = ['id', 'nonce', 'origin', 'root', 'terms', 'title', 'kind', 'audience', 'state', 'startsAt',
+  'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording'];
+const legacySnapshot = ['meta', 'cohosts', 'speakers', 'muted', 'members', 'memberEpochs', 'invited', 'blocked',
+  'requests', 'pinned', 'next'];
 
 async function error(node, name, args, code, caller = OWNER) {
   const result = await callTool(node.extension, caller, name, args);
@@ -138,11 +145,13 @@ test('invited private peers receive encrypted reaction history and host tip upda
   await tool(host, 'relay_settings', { set: { tip } });
   const { relay: { id } } = await start(host, { audience: 'private', invite: [guest.publicKey] });
   await until(() => guest.extension.relays.row(id));
-  assert.deepEqual((await show(guest, id)).hostTip, tip);
+  assert.ok(fields(guest.extension.relays.row(id).meta, legacyMeta));
+  assert.equal((await show(guest, id)).hostTip, undefined);
   const { comment } = await tool(host, 'relay_comment', { id, text: 'Inside the private Relay' });
   await react(host, id, comment, '👍');
   await error(outsider, 'relay_comment_react', { id, key: comment.key, comment: comment.id, emoji: '👍', on: true }, 'not_found');
   await tool(guest, 'relay_join', { id });
+  await until(async () => (await show(guest, id)).hostTip?.label === tip.label);
   await until(async () => (await comments(guest, id))[0]?.reactions.length);
   assert.deepEqual(await react(guest, id, comment, '👍'), { reactions: [count('👍', 2)], mine: ['👍'] });
   await tool(host, 'relay_settings', { set: { tip: null } });
@@ -252,19 +261,36 @@ test('a second peer that only keeps the recording can read signed comments and t
   assert.equal(rows[0].id, comment.id);
   assert.deepEqual(rollup(rows[0]), { reactions: [count('👍')], mine: [] });
   const recorded = [];
+  let legacyComment, signed;
   for await (const event of viewer.extension.relays.recordEvents(id)) {
     if (event.type === 'comment_reaction' && recorded.length < 3) recorded.push(event.wire.on);
+    if (event.type === 'comment') legacyComment = event;
+    if (event.type === 'comment_signed') signed = event;
   }
   assert.deepEqual(recorded, [true, false, true]);
+  // The strict v0.1.37 comment event field lists still accept the original event.
+  assert.ok(fields(legacyComment, ['type', 'atMs', 'comment']));
+  assert.ok(fields(legacyComment.comment, ['id', 'relay', 'key', 'handle', 'author', 'at', 'text', 'authorKind', 'atMs', 'post']));
+  assert.equal(legacyComment.comment.text, comment.text);
+  assert.equal(signed.wire.text, comment.text);
 });
 
-test('TNK settings validate mainnet addresses and publish the host tip to a second peer', { timeout: 15000 }, async t => {
+test('TNK tips reach a second peer over room messages while catalog and state keep the v0.1.37 shape', { timeout: 15000 }, async t => {
   const env = await fixture(t);
   const host = await node(env, 'host');
   const viewer = await node(env, 'viewer');
+  const listener = await node(env, 'listener');
   const address = bech32m.encode('trac', bech32m.toWords(Buffer.alloc(32, 7)));
   const tip = { address, label: 'coffee' };
   const changedTip = { address, label: 'support' };
+  const waitFor = (read, message, interval = 100) => until(read, { timeout: 3500, interval }).catch(() => assert.fail(message));
+  let catalog, snapshot, legacyPage;
+  viewer.transport.on('message', (_, { from, message }) => {
+    if (from !== host.publicKey) return;
+    if (message.t === PUBLIC_TYPE) catalog = message;
+    if (message.packet?.type === 'state') snapshot = message.packet.body;
+    if (message.packet?.type === 'comment_page' && !message.packet.body.reactionHistory) legacyPage = message.packet.body;
+  });
   assert.equal((await tool(host, 'relay_settings')).tip, null);
   const invalid = [
     bech32m.encode('ttrac', bech32m.toWords(Buffer.alloc(32, 7))),
@@ -279,28 +305,62 @@ test('TNK settings validate mainnet addresses and publish the host tip to a seco
   assert.deepEqual((await tool(host, 'relay_settings', { set: { tip } })).tip, tip);
   const { relay: { id } } = await tool(host, 'relay_schedule', { title: 'Tip roundtable', kind: 'voice',
     startsAt: new Date(Date.now() + 60_000).toISOString() });
-  await until(() => viewer.extension.relays.row(id)?.meta.hostTip);
-  assert.deepEqual((await show(viewer, id)).hostTip, tip);
+  await waitFor(() => viewer.extension.relays.row(id), 'initial catalog did not arrive');
+  assert.equal((await show(viewer, id)).hostTip, undefined);
   await tool(host, 'relay_settings', { set: { tip: changedTip } });
   assert.deepEqual((await tool(host, 'relay_start', { id })).relay.hostTip, changedTip);
-  await until(async () => (await show(viewer, id)).hostTip?.label === changedTip.label);
-  assert.deepEqual((await tool(viewer, 'relay_list', { scope: 'live' })).relays[0].hostTip, changedTip);
+  await waitFor(() => catalog?.meta.state === 'live' && viewer.extension.relays.row(id)?.meta.state === 'live', 'live catalog did not arrive');
+  assert.ok(fields(catalog, ['t', 'v', 'meta']));
+  assert.ok(fields(catalog.meta, legacyMeta) && validMeta(catalog.meta, Date.now()));
+  assert.equal(validMeta({ ...catalog.meta, hostTip: tip }, Date.now()), false);
+  assert.equal((await tool(viewer, 'relay_list', { scope: 'live' })).relays[0].hostTip, undefined);
 
   await tool(viewer, 'relay_join', { id });
   const room = viewer.extension.relays.roomFor(id);
+  await waitFor(() => snapshot && room.appliedRev, 'initial snapshot did not arrive');
+  assert.ok(fields(snapshot, legacySnapshot) && fields(snapshot.meta, legacyMeta) && validSnapshot(snapshot, Date.now()));
+  await waitFor(async () => (await show(viewer, id)).hostTip?.label === changedTip.label, 'tip did not reach the late joiner');
+  assert.equal((await tool(viewer, 'relay_list', { scope: 'live' })).relays[0].hostTip, undefined);
+
+  const { comment } = await tool(host, 'relay_comment', { id, text: 'Readable on v0.1.37' });
+  const send = (peer, type, body) => peer.transport.send(room.channel, { t: ROOM_TYPE, v: 1, packet: { type, body } });
+  await waitFor(() => {
+    if (legacyPage?.comments.some(([, wire]) => wire.id === comment.id)) return true;
+    assert.ok(send(viewer, 'comment_want', { cursor: [Number.MAX_SAFE_INTEGER, ''] }));
+    return false;
+  }, 'host did not answer the v0.1.37 chat request', 350);
+  assert.ok(fields(legacyPage, ['comments', 'next']) && legacyPage.comments.length <= 8);
+  assert.ok(legacyPage.comments.every(row => Array.isArray(row) && row.length === 2 && key(row[0])));
+  assert.ok(legacyPage.next === undefined || Array.isArray(legacyPage.next) && legacyPage.next.length === 2 &&
+    uint(legacyPage.next[0]) && typeof legacyPage.next[1] === 'string' && legacyPage.next[1].length <= 257);
+
   let stateEvent;
   room.on('event', event => { if (event.type === 'state') stateEvent = event; });
+  const rev = host.extension.relays.row(id).meta.rev;
   await tool(host, 'relay_settings', { set: { tip } });
-  await until(() => stateEvent?.relayState.hostTip?.label === tip.label);
+  await waitFor(() => stateEvent?.relayState.hostTip?.label === tip.label, 'tip update did not emit a state event');
+  assert.deepEqual((await show(viewer, id)).hostTip, tip);
+  const seen = new Set();
+  room.on('presence', (from, media) => {
+    if (media?.compatibility && (from === host.publicKey || from === listener.publicKey)) seen.add(from);
+  });
+  const sendAndConfirm = (peer, body) => waitFor(() => {
+    if (seen.has(peer.publicKey)) return true;
+    assert.ok(send(peer, 'host_tip', body));
+    assert.ok(send(peer, 'presence', { action: 'heartbeat', media: { compatibility: true } }));
+    return false;
+  }, 'test packet stream did not reach the viewer', 350);
+  await sendAndConfirm(host, { address: invalid[0], label: 'tip' });
+  assert.deepEqual((await show(viewer, id)).hostTip, tip);
+  await waitFor(() => listener.extension.relays.row(id)?.meta.state === 'live', 'third listener did not discover the room');
+  await tool(listener, 'relay_join', { id });
+  await sendAndConfirm(listener, { clear: true });
   assert.deepEqual((await show(viewer, id)).hostTip, tip);
   assert.equal((await tool(host, 'relay_settings', { set: { tip: null } })).tip, null);
-  await until(async () => (await show(viewer, id)).hostTip === undefined);
+  await waitFor(async () => (await show(viewer, id)).hostTip === undefined, 'clear did not reach the viewer');
+  assert.equal(host.extension.relays.row(id).meta.rev, rev);
+  await tool(host, 'relay_settings', { set: { tip } });
+  await waitFor(async () => (await show(viewer, id)).hostTip?.label === tip.label, 'tip did not reach the viewer after resetting');
   await tool(viewer, 'relay_leave', { id });
-  const meta = host.extension.relays.row(id).meta;
-  const forgedTip = { ...meta, title: 'Still a valid room', rev: meta.rev + 1, hostTip: { address: invalid[0], label: 'tip' } };
-  assert.ok(host.transport.send('soc/x', { t: PUBLIC_TYPE, v: 1, meta: forgedTip }));
-  await until(() => viewer.extension.relays.row(id)?.meta.rev === forgedTip.rev);
-  const received = await show(viewer, id);
-  assert.equal(received.title, forgedTip.title);
-  assert.equal(received.hostTip, undefined);
+  assert.equal((await show(viewer, id)).hostTip, undefined);
 });

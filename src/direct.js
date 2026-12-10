@@ -855,6 +855,8 @@ export class DirectMessages {
   #queuedWire({ conversation, id, recipient, ciphertext }, dispatch) {
     if (ciphertext.startsWith(LOCAL_PREFIX)) {
       const value = this.#crypto.openLocal(ciphertext);
+      // An invite queued by the interim implementation may still carry the tip.
+      if (value?.kind === RELAY_INVITE) delete value.body?.meta?.hostTip;
       return value && this.#wire(value, recipient);
     }
     // Pre-upgrade queues contain recipient-only boxes. The ordinary outbox can rebuild
