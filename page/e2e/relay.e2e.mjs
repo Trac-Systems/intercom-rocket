@@ -757,3 +757,32 @@ test('tips: Settings → Relays saves a TNK address and label (node errors inlin
   assert.deepEqual(pg.errors.filter((e) => !/400/.test(e)), []);
   await close();
 });
+
+test('inside AgentHub: a live Relay asks to keep running; docked, only the mini player shows and opens Rocket again', async () => {
+  const { pg, server, ids, close } = await fresh();
+  await pg.goto(`http://127.0.0.1:${server.port}/dev/hub?allow=1`);
+  // The parent stands in for AgentHub (page/lib/kept.js): it records what the frame asks.
+  await pg.evaluate(() => { window.hubGot = []; addEventListener('message', (e) => { if (e.data?.type?.startsWith('agenthub:')) window.hubGot.push(e.data); }); });
+  const frame = await (await pg.waitForSelector('iframe')).contentFrame();
+  await frame.waitForSelector('.app');
+  await frame.evaluate((id) => { location.hash = '#/relay/' + id; }, ids.voice);
+  await frame.locator('.rcard .btn.primary').click();
+  await frame.waitForSelector('.room-d[open] .room-bar');
+  const got = (type) => pg.evaluate((t) => window.hubGot.filter((m) => m.type === t), type);
+  assert.ok(await until(async () => (await got('agenthub:keep')).some((m) => m.on === true && m.label === 'In a Relay')), 'asks to be kept while live');
+  // The hub docks the page: only the mini player, the room sheet folds away, the Relay keeps going.
+  await pg.evaluate(() => document.querySelector('iframe').contentWindow.postMessage({ type: 'agenthub:docked', on: true }, '*'));
+  await frame.waitForSelector('body.hub-docked .dock');
+  assert.equal(await frame.locator('.room-d[open]').count(), 0);
+  assert.equal(await frame.locator('.app').isVisible(), false, 'the rest of Rocket is hidden in the dock');
+  assert.ok(await frame.locator('.dock').isVisible());
+  await frame.locator('.dock-open').click();
+  assert.ok(await until(async () => (await got('agenthub:navigate')).some((m) => m.route === '#/app/intercom-rocket')), 'the mini player opens Rocket in the hub');
+  await pg.evaluate(() => document.querySelector('iframe').contentWindow.postMessage({ type: 'agenthub:docked', on: false }, '*'));
+  await frame.waitForSelector('.room-d[open] .room-bar');
+  assert.equal(await frame.locator('body.hub-docked').count(), 0);
+  // Leaving the Relay releases the frame.
+  await frame.getByRole('button', { name: 'Leave' }).click();
+  assert.ok(await until(async () => (await got('agenthub:keep')).at(-1)?.on === false), 'released after leaving');
+  await close();
+});
