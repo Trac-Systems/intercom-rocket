@@ -14,12 +14,43 @@ import { shareInfo } from '../lib/share-link.js';
 const nameOf = (p) => sharedName(p, { atHandle: true });
 
 
+/* ---------- AgentHub: keep running while the person uses other hub pages ---------- */
+// Inside AgentHub, Rocket asks the hub to keep this page running while a Relay is live (AgentHub page/lib/kept.js):
+// leaving Rocket's tab then moves the page into the hub's dock instead of closing it, so sound, mic and camera keep
+// going. While docked the page shows only the mini player; its open button brings the person back to Rocket.
+const APP_ID = 'intercom-rocket';
+const inHub = typeof window !== 'undefined' && window.parent !== window;
+let hubDocked = false;
+let roomWasOpen = false;
+export const isHubDocked = () => hubDocked;
+function tellHub(data) { if (inHub) { try { window.parent.postMessage(data, '*'); } catch { /* not framed */ } } }
+if (inHub) {
+  addEventListener('message', (e) => {
+    if (e.source !== window.parent || e.data?.type !== 'agenthub:docked' || typeof e.data.on !== 'boolean') return;
+    if (e.data.on === hubDocked) return;
+    hubDocked = e.data.on;
+    document.body.classList.toggle('hub-docked', hubDocked);
+    if (hubDocked) { roomWasOpen = !!session().open; if (roomWasOpen) patch({ open: false }); }
+    else if (roomWasOpen && session().id) patch({ open: true });
+    else patch({});
+  });
+}
+/** From the dock inside AgentHub: back to Rocket's tab, with the room open. */
+export function openFromHubDock() {
+  roomWasOpen = true;
+  tellHub({ type: 'agenthub:navigate', route: '#/app/' + APP_ID });
+}
+function useKeepInHub(live) {
+  useEffect(() => { tellHub({ type: 'agenthub:keep', on: live, label: live ? 'In a Relay' : '' }); }, [live]);
+}
+
 /** Mounted once by the app: room sheet or dock, start sheet, reminders. */
 export function RelayHost() {
   const { api } = useApp();
   const s = useSession();
   useAreas(['relays'], () => { if (session().id) refresh(); });
   useReminders();
+  useKeepInHub(!!s.id && !s.ended);
   return html`<${Fragment}>
     ${s.id && s.open && html`<${Room} key=${s.id}/>`}
     ${s.id && !s.open && html`<${Dock}/>`}
@@ -693,7 +724,7 @@ function Dock() {
   const shown = talking.length ? talking : people.slice(0, 1);
   const line = s.ended ? 'Ended' : s.status === 'connecting' ? 'Connecting…' : s.status === 'reconnecting' ? 'Reconnecting…' : talking.length ? nameOf(talking[0]) + ' is speaking' : r ? listening(r.listenerCount) : '';
   return html`<div class="dock" role="region" aria-label="Relay player">
-    <button class="dock-open" onClick=${() => patch({ open: true })} aria-label=${'Open Relay: ' + (r?.title || '')}>
+    <button class="dock-open" onClick=${() => { if (isHubDocked()) openFromHubDock(); else patch({ open: true }); }} aria-label=${'Open Relay: ' + (r?.title || '')}>
       <span class=${'dock-faces' + (talking.length ? ' speaking' : '')}><${Faces} people=${shown} size=${32} max=${3}/></span>
       <span class="grow"><b class="clamp">${r?.title || 'Relay'}</b><span class="muted sm clamp">${!s.ended && (s.status === 'live') && html`<span class="rdot" aria-hidden="true"></span>`}${line}</span></span>
     </button>

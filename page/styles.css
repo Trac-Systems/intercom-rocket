@@ -1064,3 +1064,9 @@ body:has(.dock) main { padding-bottom: 96px; }
 .menu .find { margin: 4px 8px 6px; width: calc(100% - 16px); }
 .rcom-pg { display: flex; justify-content: center; gap: 8px; padding: 8px 0; }
 .end-note { text-align: center; padding: 18px 16px 28px; }
+
+/* Inside AgentHub's dock (another hub page is open, the Relay keeps going): only the mini player, filling the frame. */
+body.hub-docked { background: var(--surface); overflow: hidden; }
+body.hub-docked #rocket > :not(.dock) { display: none !important; }
+body.hub-docked .dock { position: static; transform: none; left: auto; bottom: auto; width: 100%; height: 100vh; box-sizing: border-box;
+  border: 0; border-radius: 0; box-shadow: none; margin: 0; animation: none; }
