@@ -1,10 +1,10 @@
 // Relays: the replay page (#/relay/<id>/replay) and Settings → Relays.
 import { nameOf as sharedName } from '../lib/names.js';
-import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loading, Empty, Err, Switch, Confirm, act } from '../lib/ui.js';
-import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel, replayHref } from '../lib/relay-format.js';
+import { html, useApp, useState, useEffect, useRef, useTool, Icon, Avatar, Loading, Empty, Err, Switch, Confirm, act, toast, errText } from '../lib/ui.js';
+import { ROLE_LABEL, stage, clock, lengthLabel, bytesLabel, whenLabel, replayHref, TIP_LABELS } from '../lib/relay-format.js';
 import { loadEngine, useRelaySupport } from './relay-store.js';
 import { RelayBadges, NO_RELAYS } from './relay.js';
-import { CommentRow, MomentLink } from './relay-room.js';
+import { CommentRow, MomentLink, TipChip } from './relay-room.js';
 import { Head } from './feeds.js';
 import { at } from '../lib/format.js';
 import { pickDevices } from '../lib/bounded.js';
@@ -201,6 +201,42 @@ export function RelaySettings() {
       <div class="setrow"><div><b>Echo cancellation</b><div class="muted sm">Keeps your speakers out of your microphone.</div></div><${Switch} on=${v.echoCancellation} label="Echo cancellation" onChange=${(x) => save({ echoCancellation: x })}/></div>
       <div class="setrow"><div><b>Noise suppression</b><div class="muted sm">Filters steady background noise.</div></div><${Switch} on=${v.noiseSuppression} label="Noise suppression" onChange=${(x) => save({ noiseSuppression: x })}/></div>
     </section>
+    <${TipSettings} tip=${v.tip || null} reload=${st.reload}/>
     ${del && html`<${Confirm} title="Delete your copy?" body="Your node stops serving this recording. Copies other people keep stay; you can’t delete those." action="Delete my copy" danger
       onClose=${() => setDel(null)} onYes=${() => act(() => api.tool('relay_keep', { id: del.id, on: false }), 'Copy deleted').then(rec.reload)}/>`}`;
+}
+
+/** Tips: my TNK address and the chip's label, shown on my avatar when I host. The node checks the address. */
+function TipSettings({ tip, reload }) {
+  const { api } = useApp();
+  const [addr, setAddr] = useState(tip?.address || '');
+  const [label, setLabel] = useState(tip?.label || 'tip');
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const a = addr.trim();
+  const dirty = a !== (tip?.address || '') || label !== (tip?.label || 'tip');
+  const send = async (next) => {
+    setBusy(true); setErr(null);
+    try {
+      await api.tool('relay_settings', { set: { tip: next } });
+      toast(next ? 'Saved' : 'Tips removed');
+      if (!next) { setAddr(''); setLabel('tip'); }
+      reload();
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  return html`<h2 class="sect">Tips</h2>
+    <section class="card relay-set tip-set" aria-label="Tips">
+      <div class="setrow tip-row"><label for="rs-tip"><b>TNK address</b><div class="muted sm">Listeners can send TNK to it from your Relays.</div></label>
+        <input id="rs-tip" class="tip-in" value=${addr} placeholder="trac1…" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="120"
+          aria-invalid=${!!err} aria-describedby=${err ? 'rs-tip-err' : null} onInput=${(e) => { setAddr(e.target.value); setErr(null); }}
+          onKeyDown=${(e) => { if (e.key === 'Enter' && a && dirty && !busy) send({ address: a, label }); }}/></div>
+      ${err && html`<div class="rs-err" id="rs-tip-err" role="alert">${err}</div>`}
+      <div class="setrow tip-row"><b id="rs-tip-l">Label</b>
+        <div class="seg tip-seg" role="radiogroup" aria-labelledby="rs-tip-l">${Object.entries(TIP_LABELS).map(([k, l]) => html`<button key=${k} type="button" role="radio"
+          aria-checked=${label === k} class=${label === k ? 'on' : ''} onClick=${() => setLabel(k)}>${l}</button>`)}</div></div>
+      <div class="setrow tip-row"><span class="muted sm">Preview</span><span class="tip-chip demo" aria-hidden="true"><${TipChip} label=${label}/></span></div>
+      <div class="row end gap tip-acts">
+        ${tip && html`<button class="btn ghost sm danger-t" disabled=${busy} onClick=${() => send(null)}>Remove</button>`}
+        <button class="btn primary sm" disabled=${!a || !dirty || busy} onClick=${() => send({ address: a, label })}>Save</button></div>
+    </section>`;
 }

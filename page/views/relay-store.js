@@ -1,7 +1,7 @@
 // Relays: the one Relay this page is in (room open or docked), the media engine and room events.
 // The engine is lib/relay-media.js (contract §4), loaded on first use; the fixture server serves the fake engine there.
-import { useState, useEffect, useRef, useApp, toast } from '../lib/ui.js';
-import { onStage } from '../lib/relay-format.js';
+import { useState, useEffect, useRef, useApp, toast, act } from '../lib/ui.js';
+import { onStage, toggleCommentReaction, applyCommentReaction } from '../lib/relay-format.js';
 
 const S = {
   id: null, open: false, relay: null, status: 'idle', mic: false, camera: false, share: false, shareParts: null, shareSound: null, volume: { mic: 1, sound: 1 }, listen: { voices: 1, sound: 1 }, pip: null, pipActive: false,
@@ -116,7 +116,7 @@ function onEvent(ev) {
   if (ev.type === 'reaction') {
     const b = { id: ++burstId, key: ev.key, emoji: ev.emoji };
     patch({ bursts: [...S.bursts.slice(-11), b] });
-    setTimeout(() => patch({ bursts: S.bursts.filter((x) => x.id !== b.id) }), 2200);
+    setTimeout(() => patch({ bursts: S.bursts.filter((x) => x.id !== b.id) }), 1600);
     return;
   }
   if (ev.type === 'comment') {
@@ -126,8 +126,30 @@ function onEvent(ev) {
     else live = mergeComments(live, [ev.comment], [], 100);
     return;
   }
+  if (ev.type === 'comment_reaction') {
+    if (S.comments) patch({ comments: applyCommentReaction(S.comments, ev) });
+    else live = applyCommentReaction(live, ev);
+    return;
+  }
   if (ev.type === 'ended') { patch({ ended: true, status: 'ended', mic: false, camera: false, share: false }); refresh(); return; }
   refresh();
+}
+
+/**
+ * My reaction on a comment, on or off: shown at once, then set to what the node answers (or put back when it fails).
+ * Returns the answer ({ reactions, mine }) so a page of older comments outside the store can follow.
+ */
+export async function reactComment(c, emoji, on) {
+  const id = S.id;
+  if (!id || !api) return undefined;
+  const ref = { key: c.key, comment: c.id };
+  const mine = toggleCommentReaction(c, emoji, on);
+  if (S.comments) patch({ comments: applyCommentReaction(S.comments, { ...ref, reactions: mine.reactions, mine: mine.mine }) });
+  const d = await act(() => api.tool('relay_comment_react', { id, key: c.key, comment: c.id, emoji, on }));
+  if (S.id !== id) return d;
+  const now = d && Array.isArray(d.reactions) ? { ...ref, reactions: d.reactions, mine: d.mine } : { ...ref, reactions: c.reactions || [], mine: c.mine || [] };
+  if (S.comments) patch({ comments: applyCommentReaction(S.comments, now) });
+  return now;
 }
 
 /** Re-read the room (debounced): roles, requests, presence, pins. */

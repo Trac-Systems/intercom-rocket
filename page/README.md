@@ -61,6 +61,15 @@ mutes that speaker). Notifications show the node's `relay_invite` / `relay_remin
 with the Relay read through `relay_show`; the fixture has one of each, plus ended, cancelled and missing Relays. The host
 edits a scheduled Relay from its card (`relay_edit`, changed fields only; kind and audience are fixed).
 `node e2e/relay-shots.mjs [dir] [filter]` takes every Relay surface; `e2e/relay.e2e.mjs` holds the flows.
+Reactions (`REACTIONS` in `lib/relay-format.js`, 10) show as Microsoft Fluent Emoji 3D pictures (`assets/emoji/`, MIT,
+license next to them; the text emoji if one fails) in the picker, the rising bursts and comment chips. A burst rises
+straight up from the reactor's avatar (stage tile or listener, `data-rk`), else from "+N" or the Listeners heading
+(`burstOrigin`). Comments take reactions with `relay_comment_react {id, key, comment, emoji, on}` → `{reactions, mine}`;
+`relay_comments` rows carry `reactions [{emoji, count}]` and `mine`, live updates come as `comment_reaction` events.
+Tips: `relay_settings` `tip {address, label}` (`tip | coffee | support | tnk`, `set.tip = null` removes it) and
+`relay_show` `hostTip` put a chip on the host's avatar with the address, Copy and a QR code (`vendor/qr.js`, a trimmed
+port of Nayuki's MIT generator). Fixture hooks: `relayDev.comment_react(id, handle, idOrText, emoji)`, `w.relayTips`.
+`node e2e/relay-react-shots.mjs [dir] [filter]` takes the reaction and tip screenshots.
 
 ## API notes
 

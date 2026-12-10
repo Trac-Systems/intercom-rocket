@@ -67,10 +67,12 @@ test('voice Relay: start, speak (recorded confirm), listener asks, host accepts,
 
   await pg.getByRole('button', { name: 'React' }).click();
   await pg.getByRole('menuitem', { name: 'React 🔥' }).click();
-  await pg.waitForSelector('.burst >> text=🔥');
+  await pg.waitForSelector('.burst img[alt="🔥"]');
+  // A listener rises from their own avatar when it is shown, else from "+N" (never from a corner of the room).
+  const sam = w.accounts.find((a) => a.handle === 'sam_r').key;
+  const from = (await pg.locator(`.lsn-i[data-rk="${sam}"]`).count()) ? 'avatar' : (await pg.locator('.lsn-more').count()) ? 'more' : 'head';
   dev.react(r.id, 'sam_r', '👏');
-  // A listener off stage reacts from the corner of the room-wide reaction layer (never clipped by a tile).
-  await pg.waitForSelector('.burst-layer .burst.corner >> text=👏');
+  await pg.waitForSelector(`.burst-layer .burst.from-${from}[data-who="${sam}"] img[alt="👏"]`);
 
   await pg.getByRole('button', { name: 'Comments', exact: true }).click();
   await pg.waitForSelector('.rcom-empty');
@@ -218,6 +220,95 @@ test('listeners: nobody on stage is listed as a listener; "You" once, in my role
   const youOnStage = await pg.locator('.vidgrid .vt, .vidgrid .vt.off').filter({ hasText: 'You' }).count();
   assert.equal(youOnStage, 1, '"You" once, on stage');
   assert.deepEqual(pg.errors, []);
+  await close();
+});
+
+test('reactions rise from the reactor: a listener from their avatar, a hidden listener from "+N", never a corner', async () => {
+  for (const device of [DESKTOP, PHONE]) {
+    const { pg, ids, w, dev, close } = await fresh({ device });
+    await join(pg, ids.voice);
+    await pg.waitForSelector('.lsn-row .lsn-more');
+    await pg.waitForTimeout(400); // the room's first event poll marks "now"
+    const r = w.relays.get(ids.voice);
+    const shown = await pg.locator('.lsn-i[data-rk]').evaluateAll((els) => els.map((e) => e.dataset.rk));
+    const lis = shown.find((k) => k !== w.me.key);
+    const hidden = r.listeners.find((k) => !shown.includes(k));
+    assert.ok(lis && hidden);
+    // Scroll the listener into view first (phone: the stage is long).
+    await pg.locator(`.lsn-i[data-rk="${lis}"]`).scrollIntoViewIfNeeded();
+    const centerX = (b) => b.x + b.width / 2;
+    dev.react(ids.voice, lis, '👍');
+    const b1 = pg.locator(`.burst.from-avatar[data-who="${lis}"]`);
+    await b1.waitFor();
+    const av = await pg.locator(`.lsn-i[data-rk="${lis}"]`).boundingBox(), bb = await b1.boundingBox();
+    assert.ok(Math.abs(centerX(bb) - centerX(av)) <= 20, 'rises above the listener avatar');
+    assert.ok(bb.y < av.y + av.height, 'starts at the avatar, not below it');
+    dev.react(ids.voice, hidden, '👀');
+    const b2 = pg.locator(`.burst.from-more[data-who="${hidden}"]`);
+    await b2.waitFor();
+    const more = await pg.locator('.lsn-more').boundingBox(), bb2 = await b2.boundingBox();
+    assert.ok(Math.abs(centerX(bb2) - centerX(more)) <= 20, 'rises from +N');
+    // My own reaction as a listener rises from "You".
+    await pg.getByRole('button', { name: 'React' }).click();
+    await pg.getByRole('menuitem', { name: 'React 💜' }).click();
+    await pg.locator(`.burst.from-avatar[data-who="${w.me.key}"]`).waitFor();
+    assert.equal(await pg.locator('.burst:not(.from-avatar):not(.from-more):not(.from-head)').count(), 0);
+    assert.equal(await pg.locator('.reacts').count(), 0, 'the picker closes');
+    assert.deepEqual(pg.errors, []);
+    await close();
+  }
+});
+
+test('a reaction picture that fails to load falls back to the text emoji', async () => {
+  const { pg, ids, dev, close } = await fresh();
+  await pg.route('**/assets/emoji/fire.png', (r) => r.abort());
+  await join(pg, ids.voice);
+  await pg.waitForTimeout(400);
+  dev.react(ids.voice, 'mara', '🔥');
+  await pg.waitForSelector('.burst span.remoji >> text=🔥');
+  dev.react(ids.voice, 'mara', '💯');
+  await pg.waitForSelector('.burst img.remoji[alt="💯"]');
+  await close();
+});
+
+test('reactions on comments: chips with counts, mine highlighted, toggle, react from the comment, live from others', async () => {
+  const { pg, ids, w, dev, close } = await fresh();
+  await join(pg, ids.voice);
+  await pg.waitForTimeout(400);
+  await pg.getByRole('button', { name: 'Comments', exact: true }).click();
+  const row = (text) => pg.locator('.rcom-list .crow2', { hasText: text });
+  const jonas = row('Is the recording going to be up after?');
+  await jonas.locator('.c-rx').first().waitFor();
+  const thumbs = jonas.getByRole('button', { name: /^👍 6$/ });
+  assert.equal(await thumbs.getAttribute('aria-pressed'), 'false');
+  assert.equal(await jonas.locator('.c-rx img[alt="👍"]').count(), 1, 'Fluent picture in the chip');
+  await thumbs.click();
+  await jonas.getByRole('button', { name: '👍 7, yours' }).waitFor();
+  assert.deepEqual(w.commentReacts.at(-1), { id: ids.voice, key: w.accounts.find((a) => a.handle === 'jonas_k').key, comment: w.commentReacts.at(-1).comment, emoji: '👍', on: true });
+  await jonas.getByRole('button', { name: '👍 7, yours' }).click();
+  await jonas.getByRole('button', { name: /^👍 6$/ }).waitFor();
+  assert.equal(w.commentReacts.at(-1).on, false);
+  // React from the comment itself (hover shows the button), a new chip appears as mine.
+  const sam = row('What happens to a leaf');
+  await sam.hover();
+  await sam.getByRole('button', { name: 'React to this comment' }).click();
+  assert.equal(await pg.locator('.react-pop .reacts button').count(), 10);
+  await pg.locator('.react-pop').getByRole('menuitem', { name: 'React 🔥' }).click();
+  await sam.getByRole('button', { name: '🔥 1, yours' }).waitFor();
+  // Someone else reacts: the live event updates the count without a reload.
+  dev.comment_react(ids.voice, 'kofi', 'What happens to a leaf', '🔥');
+  await sam.getByRole('button', { name: '🔥 2, yours' }).waitFor();
+  dev.comment_react(ids.voice, 'priya', 'What happens to a leaf', '😂');
+  await sam.getByRole('button', { name: /^😂 1$/ }).waitFor();
+  // Order follows the reaction list, not arrival.
+  assert.deepEqual(await sam.locator('.c-rx img').evaluateAll((x) => x.map((i) => i.alt)), ['😂', '🔥']);
+  // A failing node puts the chip back.
+  w.fail.relay_comment_react = 'Try again';
+  await jonas.getByRole('button', { name: /^👀 2$/ }).click();
+  await pg.waitForSelector('.toast >> text=Try again');
+  await jonas.getByRole('button', { name: /^👀 2$/ }).waitFor();
+  delete w.fail.relay_comment_react;
+  assert.deepEqual(pg.errors.filter((e) => !/503/.test(e)), []);
   await close();
 });
 
@@ -603,5 +694,66 @@ test('Copy link inside the Relay room puts the link on the clipboard (AgentHub f
   const copied = await pg.evaluate(() => navigator.clipboard.readText());
   assert.match(copied, /^https:\/\/.+#\/post\//, 'the modal room must not leave the clipboard empty: ' + JSON.stringify(copied));
   assert.ok(await pg.getByText('Link copied').isVisible());
+  await close();
+});
+
+test('tips: Settings → Relays saves a TNK address and label (node errors inline); the host chip opens address, QR and Copy', async () => {
+  const { pg, ids, w, close } = await fresh();
+  const mara = w.relayTips.get(w.accounts.find((a) => a.handle === 'mara').key);
+  await go(pg, 'settings/relays');
+  await pg.locator('.tip-set').scrollIntoViewIfNeeded();
+  assert.equal(await pg.getByRole('button', { name: 'Save', exact: true }).isDisabled(), true, 'nothing to save yet');
+  assert.equal(await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).count(), 0);
+  // The preview follows the label.
+  await pg.getByRole('radio', { name: 'Send TNK' }).click();
+  assert.equal((await pg.locator('.tip-chip.demo').innerText()).trim(), 'Send TNK');
+  await pg.fill('#rs-tip', 'trac1nope');
+  await pg.getByRole('button', { name: 'Save', exact: true }).click();
+  await pg.waitForSelector('#rs-tip-err >> text=Not a Trac mainnet address');
+  assert.equal(await pg.locator('#rs-tip').getAttribute('aria-invalid'), 'true');
+  assert.equal(w.relaySettings.tip, null);
+  const mine = 'trac1' + 'q'.repeat(58);
+  await pg.fill('#rs-tip', mine);
+  assert.equal(await pg.locator('#rs-tip-err').count(), 0, 'typing clears the error');
+  await pg.getByRole('radio', { name: 'Buy me a coffee' }).click();
+  await pg.getByRole('button', { name: 'Save', exact: true }).click();
+  await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).waitFor();
+  assert.deepEqual(w.relaySettings.tip, { address: mine, label: 'coffee' });
+
+  // A host with a tip address: the chip on their avatar; the popover has the address, a QR code and Copy.
+  await pg.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await pg.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); });
+  await join(pg, ids.voice);
+  const host = pg.locator('.vgrid .rtile').first();
+  assert.equal((await host.locator('.tip-chip').innerText()).trim(), 'Buy me a coffee');
+  assert.equal(await pg.locator('.room-d .tip-chip').count(), 1, 'only the host has a chip');
+  await host.locator('.tip-chip').click();
+  await pg.waitForSelector('.tip-pop .tip-qr path');
+  assert.equal(await pg.locator('.tip-pop .tip-addr').getAttribute('title'), mara.address);
+  assert.match(await pg.locator('.tip-pop code').innerText(), /^trac1\w{5}…\w{8}$/);
+  await pg.getByRole('button', { name: 'Copy address' }).click();
+  await pg.waitForTimeout(300);
+  assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), mara.address);
+  assert.ok(await pg.getByText('Address copied').isVisible());
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.tip-pop', { state: 'detached' });
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.dock');
+  // No tip address, no chip (private room host).
+  await join(pg, ids.priv);
+  assert.equal(await pg.locator('.room-d .tip-chip').count(), 0);
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.dock');
+  // Video: the chip sits on the host's video tile.
+  await join(pg, ids.video);
+  await pg.waitForSelector('.vidgrid .vt .tip-chip >> text=Tip me');
+
+  // Remove.
+  await pg.keyboard.press('Escape');
+  await go(pg, 'settings/relays');
+  await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).click();
+  await pg.waitForFunction(() => document.querySelector('#rs-tip')?.value === '');
+  assert.equal(w.relaySettings.tip, null);
+  assert.deepEqual(pg.errors.filter((e) => !/400/.test(e)), []);
   await close();
 });

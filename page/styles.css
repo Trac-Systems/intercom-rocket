@@ -896,17 +896,46 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .lsn-i { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; text-align: center; }
 .lsn-i .sm { max-width: 100%; color: var(--muted); }
 .lsn-more { align-self: start; justify-self: center; width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--surface-2); color: var(--ink); font-weight: 700; font-size: 12px; cursor: pointer; }
-/* Reactions: one layer over the whole room (tiles and the scrolling stage would clip them). */
+/* Reactions: one layer over the whole room (tiles and the scrolling stage would clip them). Each rises in a straight
+   line (like X): a quick pop, then up with an ease-out, fading at the end. `translate` carries the rise, the picture's
+   `transform` the pop, so the two never fight. */
 .burst-layer { position: absolute; inset: 0; z-index: 6; overflow: hidden; pointer-events: none; }
-.burst { position: absolute; --dx: calc((var(--i, 0) - 1.5) * 14px); font-size: 30px; line-height: 1; white-space: nowrap;
-  text-shadow: 0 2px 6px rgba(0, 0, 0, .25); opacity: 0; animation: rrise 2.2s cubic-bezier(.2, .7, .3, 1) forwards; }
-@keyframes rrise {
-  0% { opacity: 0; transform: translate(calc(-50% + var(--dx)), -50%) scale(.4); }
-  12% { opacity: 1; transform: translate(calc(-50% + var(--dx)), calc(-50% - 10px)) scale(1.25); }
-  24% { transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 24px)) scale(1); }
-  50% { transform: translate(calc(-50% + var(--dx) + 5px), calc(-50% - 56px)) scale(1); }
-  75% { opacity: 1; transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 86px)) scale(.95); }
-  100% { opacity: 0; transform: translate(calc(-50% + var(--dx)), calc(-50% - 116px)) scale(.9); } }
+.burst { position: absolute; width: 36px; height: 36px; margin: -18px 0 0 -18px; translate: var(--dx, 0px) 0;
+  animation: rrise 1.5s cubic-bezier(.3, .55, .4, 1) both; will-change: translate, opacity; }
+.burst .remoji { display: block; text-align: center; filter: drop-shadow(0 3px 5px rgba(0, 0, 0, .28)); animation: rpop .32s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes rrise { 0% { translate: var(--dx, 0px) 0; opacity: 0; } 7% { opacity: 1; } 72% { opacity: 1; } 100% { translate: var(--dx, 0px) -150px; opacity: 0; } }
+@keyframes rpop { from { transform: scale(.35); } to { transform: scale(1); } }
+.remoji { flex: none; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+/* Tips (TNK): a small chip at the bottom left of the host's avatar (video: above the caption); the popover holds the
+   address, Copy and a QR code. The mute badge stays on top of the chip. */
+.tip-chip { position: absolute; left: -16px; bottom: 1px; z-index: 2; display: inline-flex; align-items: center; gap: 3px; height: 22px; max-width: 150px;
+  padding: 0 8px 0 5px; border: 0; border-radius: 999px; background: linear-gradient(135deg, #ffd66b, #f5a524); color: #3a2400;
+  font-size: 11px; font-weight: 800; line-height: 1; white-space: nowrap; cursor: pointer; box-shadow: 0 0 0 2px var(--bg), 0 2px 6px rgba(0, 0, 0, .25); }
+.tip-chip span { overflow: hidden; text-overflow: ellipsis; }
+.tip-chip .i { width: 14px; height: 14px; stroke-width: 2.1; }
+.tip-chip:hover { filter: brightness(1.06); }
+.tip-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.t-ring .t-mute { z-index: 3; }
+.vt .tip-chip { left: 8px; bottom: 40px; box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }
+.tip-chip.demo { position: static; cursor: default; }
+.pop.tip-pop { width: 248px; min-width: 0; padding: 14px; }
+.tip-card { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.tip-qr { display: block; width: 100%; aspect-ratio: 1; border-radius: 10px; background: #fff; }
+.tip-addr { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 6px 10px; border-radius: 8px; background: var(--surface-2); }
+.tip-addr code { font: 600 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tip-card .btn { justify-content: center; gap: 6px; }
+.tip-card .btn .i { width: 16px; height: 16px; }
+.tip-row { flex-wrap: wrap; }
+.tip-in { flex: 1 1 260px; max-width: 420px; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink);
+  font: 500 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tip-in[aria-invalid="true"] { border-color: var(--bad); }
+.tip-set .rs-err { margin: 0 0 6px; }
+.tip-seg { flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .tip-seg { display: grid; grid-template-columns: 1fr 1fr; width: 100%; border-radius: 14px; }
+  .tip-seg button { justify-content: center; border-radius: 10px; }
+}
+.tip-acts { padding-top: 10px; }
 /* Keep a copy: a small switch in the room header, explained in its tooltip. */
 .keep-s { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border-radius: 999px; color: var(--muted); flex: none; }
 .keep-s.on { color: var(--brand-1); }
@@ -922,9 +951,13 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .rb.mic.on { background: var(--brand-1); color: #fff; }
 .rb .nbadge { top: -5px; right: -5px; }
 .room-bar .btn { height: 40px; }
-.reacts { display: grid; grid-template-columns: repeat(4, 46px); gap: 4px; }
-.reacts button { height: 46px; border: 0; background: none; border-radius: 10px; font-size: 26px; cursor: pointer; }
+.pop.react-pop { min-width: 0; padding: 6px; }
+.reacts { display: grid; grid-template-columns: repeat(5, 46px); gap: 2px; }
+.reacts button { display: grid; place-items: center; height: 46px; border: 0; padding: 0; background: none; border-radius: 12px; cursor: pointer; }
+.reacts button .remoji { transition: transform .14s cubic-bezier(.34, 1.56, .64, 1); }
 .reacts button:hover, .reacts button:focus-visible { background: var(--hover); }
+.reacts button:hover .remoji, .reacts button:focus-visible .remoji { transform: translateY(-3px) scale(1.12); }
+.reacts button.on { background: var(--accent-soft); }
 .rcom { flex: none; width: 360px; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); }
 .rcom-h { display: flex; align-items: center; padding: 10px 10px 4px 16px; }
 .rcom-note { display: flex; align-items: center; gap: 6px; margin: 0 14px 8px; font-size: 13px; }
@@ -939,6 +972,16 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .crow2 { display: flex; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .ch2 { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ctext { font-size: 14px; overflow-wrap: anywhere; }
+/* Reactions on a comment: chips under the text (mine highlighted); the react button shows on hover, always on touch. */
+.c-reacts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.c-rx { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px 0 5px; border: 1px solid var(--line); border-radius: 999px;
+  background: none; color: var(--ink); font-size: 12px; font-weight: 700; line-height: 1; }
+button.c-rx { cursor: pointer; }
+button.c-rx:hover { background: var(--hover); }
+.c-rx.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.c-react { flex: none; opacity: 0; transition: opacity .12s; }
+.crow2:hover .c-react, .crow2:focus-within .c-react, .c-react[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .c-react { opacity: 1; } }
 .iconbtn.xs { width: 30px; height: 30px; color: var(--muted); }
 .iconbtn.xs .i { width: 16px; height: 16px; }
 .rcom-f { display: flex; align-items: flex-end; gap: 6px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
@@ -1001,6 +1044,8 @@ body:has(.dock) main { padding-bottom: 96px; }
 @media (max-width: 700px) {
   .room-d, .room-d.with-panel { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
   .rcom { position: absolute; inset: 0; z-index: 3; width: auto; border: 0; }
+  /* The comments cover the stage here: no reactions floating over them. */
+  .room-d.with-panel .burst-layer { visibility: hidden; }
   .room-t { font-size: 20px; padding: 2px 16px 6px; }
   .room-body { padding: 8px 14px 20px; }
   .vgrid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
@@ -1023,8 +1068,8 @@ body:has(.dock) main { padding-bottom: 96px; }
   .rb.req { width: 40px; padding: 0; }
   .rb.req .rb-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
-@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { animation: rfade 2.2s ease-out forwards; transform: translate(calc(-50% + var(--dx)), calc(-50% - 28px)); } }
-@keyframes rfade { 0%, 100% { opacity: 0; } 15%, 75% { opacity: 1; } }
+/* Reduced motion: a reaction shows still above the avatar for a moment (no rise, no pop). */
+@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { translate: var(--dx, 0px) -24px; } }
 
 /* Relay notifications (views/inbox.js RelayNote) */
 .rnote .rn-link { color: inherit; text-decoration: none; }
