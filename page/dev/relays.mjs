@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 
 const E = (status, code, message) => Object.assign(new Error(message), { status, code });
 const H = 3600e3, MIN = 60e3, DAY = 24 * H;
-const REACTIONS = ['💜', '😂', '👏', '👋', '💯', '🔥', '😢', '🙏'];
+const REACTIONS = ['💜', '😂', '👏', '👍', '👀', '👋', '💯', '🔥', '😢', '🙏'];
 const newId = () => 'r_' + randomBytes(24).toString('base64url');
 
 /** Builds the Relay world on top of `createWorld()` and returns the tool handlers plus test hooks. */

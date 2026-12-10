@@ -67,10 +67,12 @@ test('voice Relay: start, speak (recorded confirm), listener asks, host accepts,
 
   await pg.getByRole('button', { name: 'React' }).click();
   await pg.getByRole('menuitem', { name: 'React 🔥' }).click();
-  await pg.waitForSelector('.burst >> text=🔥');
+  await pg.waitForSelector('.burst img[alt="🔥"]');
+  // A listener rises from their own avatar when it is shown, else from "+N" (never from a corner of the room).
+  const sam = w.accounts.find((a) => a.handle === 'sam_r').key;
+  const from = (await pg.locator(`.lsn-i[data-rk="${sam}"]`).count()) ? 'avatar' : (await pg.locator('.lsn-more').count()) ? 'more' : 'head';
   dev.react(r.id, 'sam_r', '👏');
-  // A listener off stage reacts from the corner of the room-wide reaction layer (never clipped by a tile).
-  await pg.waitForSelector('.burst-layer .burst.corner >> text=👏');
+  await pg.waitForSelector(`.burst-layer .burst.from-${from}[data-who="${sam}"] img[alt="👏"]`);
 
   await pg.getByRole('button', { name: 'Comments', exact: true }).click();
   await pg.waitForSelector('.rcom-empty');

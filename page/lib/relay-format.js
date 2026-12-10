@@ -5,8 +5,12 @@
 export const TITLE_MAX = 70;
 export const MAX_AHEAD_DAYS = 30;
 export const MAX_AHEAD_MS = MAX_AHEAD_DAYS * 24 * 3600e3;
-/** Reactions a Relay accepts (contract §2 relay_react). */
-export const REACTIONS = ['💜', '😂', '👏', '👋', '💯', '🔥', '😢', '🙏'];
+/** Reactions a Relay accepts (contract §2 relay_react, relay_comment_react). */
+export const REACTIONS = ['💜', '😂', '👏', '👍', '👀', '👋', '💯', '🔥', '😢', '🙏'];
+/** Microsoft Fluent Emoji 3D pictures for the reactions (assets/emoji, MIT); the text emoji stands in if one fails. */
+const REACTION_FILE = { '💜': 'purple_heart', '😂': 'tears_of_joy', '👏': 'clapping_hands', '👍': 'thumbs_up', '👀': 'eyes',
+  '👋': 'waving_hand', '💯': 'hundred_points', '🔥': 'fire', '😢': 'crying_face', '🙏': 'folded_hands' };
+export const reactionImg = (emoji) => (REACTION_FILE[emoji] ? 'assets/emoji/' + REACTION_FILE[emoji] + '.png' : null);
 export const ROLE_LABEL = { host: 'Host', cohost: 'Co-host', speaker: 'Speaker', listener: 'Listener' };
 
 const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -226,3 +230,62 @@ function shareError(code) {
 
 /** Link to a recording at a point in it: #/relay/<id>/replay?t=<seconds>. */
 export const replayHref = (id, ms) => '#/relay/' + encodeURIComponent(id) + '/replay' + (ms >= 1000 ? '?t=' + Math.floor(ms / 1000) : '');
+
+/* ---------- reactions: where a burst rises from ---------- */
+const visibleIn = (r, view, m = 8) => !view || (r.bottom > view.top + m && r.top < view.bottom - m);
+/**
+ * Where a reaction rises from, in the layer's coordinates. `tiles`: [{ key, rect, video }] for every avatar in the room
+ * (stage tiles and listener avatars), `more`: the "+N" listeners button, `head`: the Listeners heading, `view`: the
+ * visible part of the scrolling room body, `box`: the burst layer. Rects are DOMRect-like ({ left, top, width, height,
+ * bottom }). The reactor's own avatar when it is on screen; else "+N" (or the heading when there is no "+N"), held
+ * inside the visible part of the room so it never comes out of nowhere. `null` only without any anchor at all.
+ */
+export function burstOrigin(key, { tiles = [], more = null, head = null, view = null, box }) {
+  const at = (r, y) => ({ x: r.left + r.width / 2 - box.left, y: y - box.top });
+  const t = tiles.find((x) => x.key === key && visibleIn(x.rect, view));
+  if (t) return { ...at(t.rect, t.video ? t.rect.bottom - 34 : t.rect.top + 8), from: 'avatar' };
+  const anchor = more || head;
+  if (!anchor) return null;
+  let y = anchor.top + (more ? anchor.height / 2 : 0);
+  // Scrolled away: rise from the edge of the visible room nearest to the listeners.
+  if (view) y = Math.min(Math.max(y, view.top + 24), view.bottom - 24);
+  return { ...at(anchor, y), from: more ? 'more' : 'head' };
+}
+/** A fixed sideways offset per burst (px), so reactions at the same moment rise in separate straight lines. */
+export const burstDx = (id) => [0, -14, 12, -6, 18, -18, 6][id % 7];
+
+/* ---------- reactions on comments ---------- */
+const sameComment = (c, key, id) => c.key === key && c.id === id;
+/** My reaction `emoji` on a comment turned on or off: counts and `mine` as the node will have them. */
+export function toggleCommentReaction(c, emoji, on) {
+  const mine = new Set(c.mine || []);
+  if (mine.has(emoji) === on) return c;
+  on ? mine.add(emoji) : mine.delete(emoji);
+  const counts = new Map((c.reactions || []).map((r) => [r.emoji, r.count]));
+  counts.set(emoji, Math.max(0, (counts.get(emoji) || 0) + (on ? 1 : -1)));
+  const reactions = REACTIONS.filter((e) => counts.get(e) > 0).map((e) => ({ emoji: e, count: counts.get(e) }));
+  return { ...c, reactions, mine: REACTIONS.filter((e) => mine.has(e)) };
+}
+/** Put a comment's reactions (`{ key, comment, reactions, mine? }`: an answer or a live event) into a list. */
+export function applyCommentReaction(list, { key, comment, reactions, mine }) {
+  if (!list || !Array.isArray(reactions)) return list;
+  let hit = false;
+  const out = list.map((c) => {
+    if (!sameComment(c, key, comment)) return c;
+    hit = true;
+    return { ...c, reactions: reactions.filter((r) => r?.count > 0 && REACTIONS.includes(r.emoji)), ...(Array.isArray(mine) && { mine }) };
+  });
+  return hit ? out : list;
+}
+
+/* ---------- tips (TNK) ---------- */
+/** Labels a host can pick for the tip chip (relay_settings tip.label). */
+export const TIP_LABELS = { tip: 'Tip me', coffee: 'Buy me a coffee', support: 'Support the show', tnk: 'Send TNK' };
+export const TIP_ICONS = { tip: 'coin', coffee: 'coffee', support: 'like', tnk: 'coin' };
+export const tipLabel = (label) => TIP_LABELS[label] || TIP_LABELS.tip;
+export const tipIcon = (label) => TIP_ICONS[label] || TIP_ICONS.tip;
+/** "trac1qy3…x7d9k": long addresses keep their start and end. */
+export function middle(s, head = 10, tail = 8) {
+  const t = String(s || '');
+  return t.length <= head + tail + 1 ? t : t.slice(0, head) + '…' + t.slice(-tail);
+}

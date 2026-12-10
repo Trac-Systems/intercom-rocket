@@ -4,7 +4,7 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { pickDevices, BoundedSet } from '../lib/bounded.js';
-import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
+import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref, reactionImg, burstOrigin, burstDx } from '../lib/relay-format.js';
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
@@ -402,7 +402,7 @@ function Listeners({ r }) {
   const more = Math.max(0, (r.listenerCount || 0) - ls.length);
   return html`<div class="lsn">
     <div class="lsn-h"><b>Listeners</b><span class="muted sm num">${count(r.listenerCount) || '0'}</span></div>
-    ${ls.length ? html`<div class="lsn-row" role="list" aria-label="Listeners">${ls.map((p) => html`<div class="lsn-i" role="listitem" key=${p.key}>
+    ${ls.length ? html`<div class="lsn-row" role="list" aria-label="Listeners">${ls.map((p) => html`<div class="lsn-i" role="listitem" key=${p.key} data-rk=${p.key}>
         <${PersonMenu} r=${r} p=${{ ...p, role: 'listener' }} label=${nameOf(p) + ', listener'}><${Avatar} p=${p} size=${40}/><//>
         <span class="sm clamp">${p.key === me?.key ? 'You' : nameOf(p)}</span></div>`)}
       ${more > 0 && html`<button class="lsn-more" onClick=${() => patch({ panel: 'people', peopleTab: 'listeners' })} aria-label=${'Show listeners, ' + count(more) + ' more'}>+${count(more)}</button>`}</div>`
@@ -462,21 +462,38 @@ function KeepSwitch({ r, onDone = refresh }) {
 }
 
 /* ---------- reactions ---------- */
-/** Reactions rise above the reacting person's tile in a layer over the whole room, so neither a video tile nor the
- * scrolling stage clips them. Listeners off stage (or tiles scrolled out of view) react from the corner above the bar. */
+/** A reaction as its Fluent 3D picture (assets/emoji); the text emoji when the picture is missing or fails. */
+export function ReactionImg({ emoji, size = 28 }) {
+  const [bad, setBad] = useState(false);
+  const src = reactionImg(emoji);
+  const st = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.82)}px;line-height:${size}px`;
+  return !src || bad ? html`<span class="remoji" style=${st}>${emoji}</span>`
+    : html`<img class="remoji" src=${src} alt=${emoji} draggable="false" style=${st} onError=${() => setBad(true)}/>`;
+}
+// The pictures load once, before the first reaction rises.
+let preloaded = false;
+const preloadReactions = () => { if (preloaded) return; preloaded = true; for (const e of REACTIONS) { const i = new Image(); i.src = reactionImg(e); } };
+
+/** The 10 reactions (bar and comments). */
+export function ReactionPicker({ onPick, mine = [] }) {
+  return html`<div class="reacts" role="menu">${REACTIONS.map((e) => html`<button role="menuitem" key=${e} aria-label=${'React ' + e}
+    class=${mine.includes(e) ? 'on' : ''} onClick=${() => onPick(e)}><${ReactionImg} emoji=${e} size=${32}/></button>`)}</div>`;
+}
+
+/** Reactions rise straight up from the reacting person's avatar (stage tile or listener), in a layer over the whole
+ * room so neither a video tile nor the scrolling stage clips them. Someone without a visible avatar (behind "+N",
+ * scrolled away) rises from "+N" or the Listeners heading (lib/relay-format.js burstOrigin). */
 const burstSpots = new Map();
+const rectOf = (el) => el?.getBoundingClientRect() || null;
 function burstSpot(b, layer) {
   if (burstSpots.has(b.id)) return burstSpots.get(b.id);
-  let spot = null;
-  const box = layer?.getBoundingClientRect();
-  const tile = layer && [...layer.parentElement.querySelectorAll('[data-rk]')].find((el) => el.dataset.rk === b.key);
-  const body = layer?.parentElement.querySelector('.room-body')?.getBoundingClientRect();
-  if (box && tile) {
-    const t = tile.getBoundingClientRect();
-    const video = tile.classList.contains('vt');
-    const x = t.left + t.width / 2 - box.left, y = (video ? t.bottom - 34 : t.top + 8) - box.top;
-    if (!body || (t.bottom > body.top + 8 && t.top < body.bottom - 8)) spot = { x, y };
-  }
+  const room = layer?.parentElement;
+  const spot = room ? burstOrigin(b.key, {
+    tiles: [...room.querySelectorAll('[data-rk]')].map((el) => ({ key: el.dataset.rk, rect: el.getBoundingClientRect(), video: el.classList.contains('vt') }))
+      .filter((t) => t.rect.width > 0),
+    more: rectOf(room.querySelector('.lsn-more')), head: rectOf(room.querySelector('.lsn-h')),
+    view: rectOf(room.querySelector('.room-body')), box: layer.getBoundingClientRect(),
+  }) : null;
   if (burstSpots.size > 64) burstSpots.delete(burstSpots.keys().next().value);
   burstSpots.set(b.id, spot);
   return spot;
@@ -485,11 +502,13 @@ function Bursts() {
   const s = useSession();
   const layer = useRef(null);
   const [, redraw] = useState(0);
+  useEffect(preloadReactions, []);
   useEffect(() => { if (s.bursts.some((b) => !burstSpots.has(b.id))) redraw((n) => n + 1); }, [s.bursts]);
-  return html`<div class="burst-layer" ref=${layer} aria-hidden="true">${layer.current && s.bursts.map((b, i) => {
+  return html`<div class="burst-layer" ref=${layer} aria-hidden="true">${layer.current && s.bursts.map((b) => {
     const spot = burstSpot(b, layer.current);
-    const style = spot ? `left:${spot.x}px;top:${spot.y}px;--i:${b.id % 4}` : `right:30px;bottom:84px;--i:${b.id % 5}`;
-    return html`<span key=${b.id} class=${'burst' + (spot ? '' : ' corner')} style=${style}>${b.emoji}</span>`;
+    if (!spot) return null;
+    return html`<span key=${b.id} class=${'burst from-' + spot.from} data-who=${b.key} style=${`left:${spot.x}px;top:${spot.y}px;--dx:${burstDx(b.id)}px`}>
+      <${ReactionImg} emoji=${b.emoji} size=${36}/></span>`;
   })}</div>`;
 }
 
@@ -518,8 +537,8 @@ function Bar({ r, onEnd }) {
     ${role === 'host' && html`<${ShareControl} r=${r}/>`}
     <button class="rb icon" aria-label=${'People' + (pending ? `, ${pending} requests` : '')} data-tip="People" onClick=${() => patch({ panel: 'people', peopleTab: pending ? 'requests' : null })}>
       <${Icon} n="users"/>${pending > 0 && html`<span class="nbadge">${pending}</span>`}</button>
-    <${Pop} label="React" tip="React" cls="rb icon" btn=${html`<${Icon} n="smile"/>`}>${(close) => html`<div class="reacts" role="menu">${REACTIONS.map((e) => html`<button role="menuitem" key=${e} aria-label=${'React ' + e}
-      onClick=${() => { act(() => api.tool('relay_react', { id: r.id, emoji: e })); close(false); }}>${e}</button>`)}</div>`}<//>
+    <${Pop} label="React" tip="React" cls="rb icon" pcls="react-pop" btn=${html`<${Icon} n="smile"/>`}>${(close) => html`<${ReactionPicker}
+      onPick=${(e) => { act(() => api.tool('relay_react', { id: r.id, emoji: e })); close(false); }}/>`}<//>
     <button class=${'rb icon' + (s.panel === 'comments' ? ' on' : '')} aria-pressed=${s.panel === 'comments'} aria-label="Comments" data-tip="Comments"
       onClick=${() => patch({ panel: s.panel === 'comments' ? null : 'comments' })}><${Icon} n="reply"/></button>
     ${share && html`<${ShareButton} kind="post" item=${share} cls="rb icon"/>`}

@@ -896,17 +896,16 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .lsn-i { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; text-align: center; }
 .lsn-i .sm { max-width: 100%; color: var(--muted); }
 .lsn-more { align-self: start; justify-self: center; width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--surface-2); color: var(--ink); font-weight: 700; font-size: 12px; cursor: pointer; }
-/* Reactions: one layer over the whole room (tiles and the scrolling stage would clip them). */
+/* Reactions: one layer over the whole room (tiles and the scrolling stage would clip them). Each rises in a straight
+   line (like X): a quick pop, then up with an ease-out, fading at the end. `translate` carries the rise, the picture's
+   `transform` the pop, so the two never fight. */
 .burst-layer { position: absolute; inset: 0; z-index: 6; overflow: hidden; pointer-events: none; }
-.burst { position: absolute; --dx: calc((var(--i, 0) - 1.5) * 14px); font-size: 30px; line-height: 1; white-space: nowrap;
-  text-shadow: 0 2px 6px rgba(0, 0, 0, .25); opacity: 0; animation: rrise 2.2s cubic-bezier(.2, .7, .3, 1) forwards; }
-@keyframes rrise {
-  0% { opacity: 0; transform: translate(calc(-50% + var(--dx)), -50%) scale(.4); }
-  12% { opacity: 1; transform: translate(calc(-50% + var(--dx)), calc(-50% - 10px)) scale(1.25); }
-  24% { transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 24px)) scale(1); }
-  50% { transform: translate(calc(-50% + var(--dx) + 5px), calc(-50% - 56px)) scale(1); }
-  75% { opacity: 1; transform: translate(calc(-50% + var(--dx) - 4px), calc(-50% - 86px)) scale(.95); }
-  100% { opacity: 0; transform: translate(calc(-50% + var(--dx)), calc(-50% - 116px)) scale(.9); } }
+.burst { position: absolute; width: 36px; height: 36px; margin: -18px 0 0 -18px; translate: var(--dx, 0px) 0;
+  animation: rrise 1.45s cubic-bezier(.22, .61, .36, 1) both; will-change: translate, opacity; }
+.burst .remoji { display: block; text-align: center; filter: drop-shadow(0 3px 5px rgba(0, 0, 0, .28)); animation: rpop .32s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes rrise { 0% { translate: var(--dx, 0px) 0; opacity: 0; } 7% { opacity: 1; } 72% { opacity: 1; } 100% { translate: var(--dx, 0px) -150px; opacity: 0; } }
+@keyframes rpop { from { transform: scale(.35); } to { transform: scale(1); } }
+.remoji { flex: none; object-fit: contain; user-select: none; -webkit-user-drag: none; }
 /* Keep a copy: a small switch in the room header, explained in its tooltip. */
 .keep-s { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border-radius: 999px; color: var(--muted); flex: none; }
 .keep-s.on { color: var(--brand-1); }
@@ -922,9 +921,13 @@ a.setrow.lrow:hover b, a.lrow:hover b { text-decoration: underline; }
 .rb.mic.on { background: var(--brand-1); color: #fff; }
 .rb .nbadge { top: -5px; right: -5px; }
 .room-bar .btn { height: 40px; }
-.reacts { display: grid; grid-template-columns: repeat(4, 46px); gap: 4px; }
-.reacts button { height: 46px; border: 0; background: none; border-radius: 10px; font-size: 26px; cursor: pointer; }
+.pop.react-pop { min-width: 0; padding: 6px; }
+.reacts { display: grid; grid-template-columns: repeat(5, 46px); gap: 2px; }
+.reacts button { display: grid; place-items: center; height: 46px; border: 0; padding: 0; background: none; border-radius: 12px; cursor: pointer; }
+.reacts button .remoji { transition: transform .14s cubic-bezier(.34, 1.56, .64, 1); }
 .reacts button:hover, .reacts button:focus-visible { background: var(--hover); }
+.reacts button:hover .remoji, .reacts button:focus-visible .remoji { transform: translateY(-3px) scale(1.12); }
+.reacts button.on { background: var(--accent-soft); }
 .rcom { flex: none; width: 360px; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); }
 .rcom-h { display: flex; align-items: center; padding: 10px 10px 4px 16px; }
 .rcom-note { display: flex; align-items: center; gap: 6px; margin: 0 14px 8px; font-size: 13px; }
@@ -1023,8 +1026,8 @@ body:has(.dock) main { padding-bottom: 96px; }
   .rb.req { width: 40px; padding: 0; }
   .rb.req .rb-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
-@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { animation: rfade 2.2s ease-out forwards; transform: translate(calc(-50% + var(--dx)), calc(-50% - 28px)); } }
-@keyframes rfade { 0%, 100% { opacity: 0; } 15%, 75% { opacity: 1; } }
+/* Reduced motion: a reaction shows still above the avatar for a moment (no rise, no pop). */
+@media (prefers-reduced-motion: reduce) { .t-ring::after { transform: none; } .burst { translate: var(--dx, 0px) -24px; } }
 
 /* Relay notifications (views/inbox.js RelayNote) */
 .rnote .rn-link { color: inherit; text-decoration: none; }

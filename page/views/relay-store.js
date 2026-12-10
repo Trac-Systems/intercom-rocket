@@ -116,7 +116,7 @@ function onEvent(ev) {
   if (ev.type === 'reaction') {
     const b = { id: ++burstId, key: ev.key, emoji: ev.emoji };
     patch({ bursts: [...S.bursts.slice(-11), b] });
-    setTimeout(() => patch({ bursts: S.bursts.filter((x) => x.id !== b.id) }), 2200);
+    setTimeout(() => patch({ bursts: S.bursts.filter((x) => x.id !== b.id) }), 1600);
     return;
   }
   if (ev.type === 'comment') {
