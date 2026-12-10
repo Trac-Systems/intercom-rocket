@@ -4,6 +4,7 @@ import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
 import { BridgeTransport, loadOrCreateKey, SwarmTransport } from '@gator/net';
 import { claimCustomSwarmKey, claimSwarmKey, defaultHandle, identityLockDir, migrations, openSendLedger, Social, withHarness } from '@gator/social';
 import { openStore } from '@gator/store';
+import { checkBootstrap } from '@gator/net/src/bootstrap.js';
 import { BridgeSession } from './bridge-session.js';
 import { startControl, TOKEN_FILES } from './control.js';
 import { acquireLock, createDataDir, readConfig, readPrivate, writeConfig } from './files.js';
@@ -43,6 +44,7 @@ export function checkBridgeUrl(url) {
 export async function startAddon({ dataDir, product = 'gator', transport, bridge, bootstrap, rootKey = ROOT_KEY,
   agentPosting = false, profile, clock, proofs = {}, control = true, lock = true, identityLock, log = () => {},
   onBridgeLost = () => {}, blindRelay, swarmPort, controlPort, batchMs, extraMigrations = [], extend, identityWallet, limits }) {
+  checkBootstrap(bootstrap);
   if (typeof dataDir !== 'string' || !dataDir) throw new TypeError('Expected a data directory');
   if (!PRODUCTS.includes(product)) throw new TypeError('--product must be one of ' + PRODUCTS.join(', '));
   if (transport && bridge) throw new TypeError('Pass a transport or a bridge, not both');

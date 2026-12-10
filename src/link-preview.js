@@ -132,16 +132,18 @@ function metaUrl(value, page) {
   try { return linkCardUrl(new URL(value, page).href); } catch { return null; }
 }
 
-function collectRendition(renditions, name, value) {
+const RENDITION_LIMITS = { image: 32, video: 16 };
+
+function collectRendition(renditions, current, name, value) {
   const match = /^og:(image|video)(?::(url|secure_url|type|width|height))?$/u.exec(name ?? '');
   if (!match) return;
   const [, kind, field = 'url'] = match;
   const list = renditions[kind];
-  const last = list.at(-1);
-  if (field === 'url') {
-    if (last?.url !== value) list.push({ url: value });
-  } else if (field === 'secure_url' && (!last || last.secure_url && last.secure_url !== value)) {
-    list.push({ secure_url: value });
+  const last = current[kind];
+  if (field === 'url' && last?.url !== value ||
+      field === 'secure_url' && (!last || last.secure_url && last.secure_url !== value)) {
+    current[kind] = list.length < RENDITION_LIMITS[kind] ? { [field]: value } : null;
+    if (current[kind]) list.push(current[kind]);
   } else if (last) last[field] ??= value;
 }
 
@@ -209,6 +211,7 @@ export function parsePreview(html, page, original = page) {
   const parser = new SAXParser();
   const meta = new Map();
   const renditions = { video: [], image: [] };
+  const current = { video: null, image: null };
   let title = '', inTitle = false, inTemplate = 0;
   parser.on('startTag', ({ tagName, attrs }) => {
     if (tagName === 'template') inTemplate++;
@@ -220,7 +223,7 @@ export function parsePreview(html, page, original = page) {
     const value = attr.content?.trim();
     if (!value) return;
     if (selectedMeta.has(name) && !meta.has(name)) meta.set(name, value);
-    collectRendition(renditions, name, value);
+    collectRendition(renditions, current, name, value);
   });
   parser.on('endTag', ({ tagName }) => {
     if (tagName === 'title') inTitle = false;

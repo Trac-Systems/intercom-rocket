@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path';
+import { checkBootstrap } from './bootstrap.js';
 import DHT from 'hyperdht';
 import Hyperswarm from 'hyperswarm';
 import { loadOrCreateSwarmKeyPair } from './keys.js';
@@ -16,6 +17,7 @@ export class SwarmTransport extends SidechannelTransport {
    * maxChannels?: number, rootKey?: string, blindRelay?: object|null}} options */
   constructor({ dataDir, wallet, bootstrap, seenDir = join(dataDir, 'seen'), relayTtl, maxChannels, rootKey,
     swarmKeyPair, blindRelay = null, port }) {
+    checkBootstrap(bootstrap);
     if (typeof seenDir !== 'string' || !seenDir.trim()) throw new TypeError('Expected a private seen directory');
     const keyPair = swarmKeyPair ?? (dataDir == null ? DHT.keyPair() : loadOrCreateSwarmKeyPair(dataDir));
     if (!Buffer.isBuffer(keyPair?.publicKey) || keyPair.publicKey.length !== 32 ||

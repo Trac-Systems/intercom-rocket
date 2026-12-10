@@ -1,5 +1,6 @@
 // Post translations by the owner's agent: the page asks for one, the agent's routine translates the queue.
 // Browsers with an on-device translator never get here; the page translates those itself.
+import { STORAGE_LIMITS } from './storage-limits.js';
 import { DAY, UNTRUSTED, digest, iso, requireThat, short } from './shared.js';
 
 export const TRANSLATE_QUEUE_BATCH = 20;
@@ -10,8 +11,8 @@ const PENDING_AGE = 7 * DAY;
 const KEEP_AGE = 30 * DAY;
 
 export class Translations {
-  constructor({ sql, now, changed, post }) {
-    Object.assign(this, { sql, now, changed, post });
+  constructor({ sql, transaction, now, changed, post }) {
+    Object.assign(this, { sql, transaction, now, changed, post });
   }
 
   #text(ref) {
@@ -42,15 +43,14 @@ export class Translations {
       return { status: 'done', lang, from: row.from_lang, text: row.text, at: iso(row.done_at) };
     }
     if (row?.source !== source || row.done_at !== null) {
-      this.#prune();
-      const pending = this.#pending();
-      if (pending.length >= PENDING_CAP) {
-        const oldest = pending[0];
-        this.sql('DELETE FROM rocket_translations WHERE key=? AND id=? AND lang=?').run(oldest.key, oldest.id, oldest.lang);
-      }
-      this.sql(`INSERT INTO rocket_translations(key,id,lang,source,requested_at,text,from_lang,done_at) VALUES(?,?,?,?,?,NULL,NULL,NULL)
-        ON CONFLICT(key,id,lang) DO UPDATE SET source=excluded.source,requested_at=excluded.requested_at,
-        text=NULL,from_lang=NULL,done_at=NULL`).run(key, id, lang, source, this.now());
+      this.transaction(() => {
+        this.#prune();
+        const replacesPending = row && row.done_at === null && row.requested_at >= this.now() - PENDING_AGE;
+        requireThat(replacesPending || this.#pending().length < PENDING_CAP, 'rate_limited', 'Translation queue is full');
+        this.sql(`INSERT INTO rocket_translations(key,id,lang,source,requested_at,text,from_lang,done_at)
+          VALUES(?,?,?,?,?,NULL,NULL,NULL) ON CONFLICT(key,id,lang) DO UPDATE SET source=excluded.source,
+          requested_at=excluded.requested_at,text=NULL,from_lang=NULL,done_at=NULL`).run(key, id, lang, source, this.now());
+      });
       this.changed('translations', 'status');
     }
     return { status: 'pending', lang };
@@ -87,7 +87,13 @@ export class Translations {
     });
     const at = this.now();
     const save = this.sql('UPDATE rocket_translations SET text=?,from_lang=?,done_at=? WHERE key=? AND id=? AND lang=?');
-    for (const t of prepared) save.run(t.text, t.from, at, t.key, t.id, t.lang);
+    this.transaction(() => {
+      for (const t of prepared) save.run(t.text, t.from, at, t.key, t.id, t.lang);
+      this.sql(`DELETE FROM rocket_translations WHERE (key,id,lang) IN (
+        SELECT key,id,lang FROM rocket_translations WHERE done_at IS NOT NULL
+        ORDER BY done_at DESC,key DESC,id DESC,lang DESC LIMIT -1 OFFSET ?
+      )`).run(STORAGE_LIMITS.translations);
+    });
     this.changed('translations', 'status');
     return { saved: prepared.length, queueSize: this.#pending().length };
   }

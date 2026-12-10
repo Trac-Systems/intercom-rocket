@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { position, readPage } from './pagination.js';
 import { checkClassicRecipient, DirectCrypto, HYBRID_PREFIX, LOCAL_PREFIX, MAX_PLAIN, readKeyAdvertisement, usableHybridKey } from './direct-crypto.js';
 import { GROUP_MESSAGE, GROUP_REMOVED, GROUP_STATE, groupId, groupRevision, joinedAt, signGroup,
   validGroupRoom, verifyGroup } from './direct-group.js';
@@ -18,7 +19,68 @@ const EDIT = 'dm_edit';
 const DELETE = 'dm_delete';
 const ROUTE = ['kind', 'sender', 'recipient', 'conversation', 'id'];
 const packetFits = value => Buffer.byteLength(JSON.stringify(value)) <= MAX_PLAIN;
+const PAYLOAD_ITEMS = 64;
+const PAYLOAD_DEPTH = 8;
+function payloadProblem(value) {
+  // Bound work before serializing or visiting the strings in the payload.
+  let remaining = MAX_PLAIN;
+  const walk = (item, depth) => {
+    if (--remaining < 0) return 'too_large';
+    if (typeof item === 'string') {
+      remaining -= item.length;
+      return remaining < 0 ? 'too_large' : null;
+    }
+    if (item === null || typeof item === 'boolean' || Number.isFinite(item)) return null;
+    if (!item || typeof item !== 'object' || depth >= PAYLOAD_DEPTH || typeof item.toJSON === 'function') {
+      return 'invalid_argument';
+    }
+    if (Array.isArray(item)) {
+      if (item.length > PAYLOAD_ITEMS) return 'invalid_argument';
+      for (const child of item) {
+        const problem = walk(child, depth + 1);
+        if (problem) return problem;
+      }
+    } else {
+      const prototype = Object.getPrototypeOf(item);
+      if (prototype !== Object.prototype && prototype !== null) return 'invalid_argument';
+      let fields = 0;
+      for (const name in item) {
+        if (!Object.hasOwn(item, name)) continue;
+        if (++fields > PAYLOAD_ITEMS) return 'invalid_argument';
+        const problem = walk(name, depth + 1) ?? walk(item[name], depth + 1);
+        if (problem) return problem;
+      }
+    }
+    return null;
+  };
+  return walk(value, 0) ?? (Buffer.byteLength(JSON.stringify(value)) > MAX_PLAIN ? 'too_large' : null);
+}
+
+export function checkDirectPayload(payload) {
+  if (payload === undefined) return;
+  const problem = payloadProblem(payload);
+  requireThat(problem !== 'too_large', 'too_large', 'Direct message exceeds the encrypted payload limit');
+  requireThat(!problem, 'invalid_argument',
+    'A direct message payload supports at most 64 items per collection and eight levels of nesting');
+}
+
+// Older retained messages can contain larger collections. Page views get an explicit truncation signal.
+function viewPayload(value) {
+  let payloadMore = false;
+  const trim = (item, depth) => {
+    if (item === null || typeof item !== 'object') return item;
+    if (depth >= PAYLOAD_DEPTH) { payloadMore = true; return null; }
+    const array = Array.isArray(item);
+    const entries = array ? item : Object.entries(item);
+    if (entries.length > PAYLOAD_ITEMS) payloadMore = true;
+    const visible = entries.slice(0, PAYLOAD_ITEMS);
+    return array ? visible.map(value => trim(value, depth + 1)) :
+      Object.fromEntries(visible.map(([key, value]) => [key, trim(value, depth + 1)]));
+  };
+  return { untrustedPayload: trim(value, 0), ...(payloadMore && { payloadMore }) };
+}
 const validText = ({ text, payload }) => (text === undefined || short(text, 1000)) && (text !== undefined || payload !== undefined);
+const validContent = value => validText(value) && (value.payload === undefined || !payloadProblem(value.payload));
 
 function shape(members, group, title) {
   return { members: [...members].sort(), ...(group && { group }), ...(title && { title }) };
@@ -65,13 +127,13 @@ function validMessage(value, from, me, now) {
       value.joined !== undefined && (!groupRevision(value.joined) || value.joined > value.roster)) return false;
     if (value.action === DM) {
       return fields(value, [...common, 'payload']) && time(value.at) &&
-        value.at >= now - MAX_AGE && value.at <= now + 5 * 60_000 && validText(value);
+        value.at >= now - MAX_AGE && value.at <= now + 5 * 60_000 && validContent(value);
     }
     return (value.action === EDIT || value.action === DELETE) &&
       fields(value, [...common, 'target', 'originalAt', 'revision']) && validChange({ ...value, kind: value.action }, now);
   }
   return value.kind === DM && fields(value, [...ROUTE, 'at', 'text', 'payload', 'room']) &&
-    time(value.at) && value.at <= now + 5 * 60_000 && validText(value) &&
+    time(value.at) && value.at <= now + 5 * 60_000 && validContent(value) &&
     validShape(value.room, from, me) && conversationId(value.room) === value.conversation;
 }
 
@@ -222,35 +284,46 @@ export class DirectMessages {
     return this.#row(conversation);
   }
 
-  conversations({ limit = 20, requests = false }, mutedKeys) {
-    const rows = this.sql('SELECT * FROM rocket_dm_conversations WHERE rejected=0 AND request=? ORDER BY last_at DESC,id DESC LIMIT 1000')
-      .all(+requests);
-    const conversations = rows.flatMap(row => {
+  conversations({ limit = 30, cursor, requests = false }, mutedKeys) {
+    const rows = this.sql('SELECT * FROM rocket_dm_conversations WHERE rejected=0 AND request=? ORDER BY last_at DESC,id DESC');
+    const [ts, id] = position(undefined, cursor);
+    const conversations = [];
+    let unread = 0;
+    let more = false;
+    let next = null;
+    for (const row of rows.iterate(+requests)) {
       const room = this.#room(row);
-      return this.#allowed(room) && room.members.length &&
-        !(requests && room.members.some(key => mutedKeys?.has(key))) ? [this.#view(row, room)] : [];
-    });
-    return { conversations: conversations.slice(0, limit), unread: conversations.reduce((sum, row) => sum + row.unread, 0) };
+      if (!this.#allowed(room) || !room.members.length ||
+          requests && room.members.some(key => mutedKeys?.has(key))) continue;
+      unread += row.unread;
+      if (row.last_at > ts || row.last_at === ts && row.id >= id) continue;
+      if (conversations.length === limit) { more = true; continue; }
+      conversations.push(this.#view(row, room));
+      next = { ts: row.last_at, id: row.id };
+    }
+    return { conversations, unread, more, next: more ? next : null };
   }
 
-  messages({ conversation, before = Number.MAX_SAFE_INTEGER, limit = 20 }, mutedKeys) {
+  messages({ conversation, before, cursor, limit = 50 }, mutedKeys) {
     const { row, room } = this.#get(conversation);
     requireThat(!row.request || !room.members.some(key => mutedKeys?.has(key)), 'not_found', 'Unknown conversation');
-    const messages = this.sql(`SELECT m.*,EXISTS(SELECT 1 FROM rocket_dm_outbox o
+    const rows = this.sql(`SELECT m.*,EXISTS(SELECT 1 FROM rocket_dm_outbox o
       WHERE o.conversation=m.conversation AND o.id=m.id) OR EXISTS(SELECT 1 FROM rocket_dm_dispatch d
       WHERE d.conversation=m.conversation AND d.id=m.id AND d.kind='group_message') AS queued FROM rocket_dm_messages m
-      WHERE m.conversation=? AND m.ts<? ORDER BY m.ts DESC,m.id DESC LIMIT ?`).all(conversation, before, limit);
-    return { encryption: this.#encryption(room), messages: messages.flatMap(row => {
+      WHERE m.conversation=? AND (m.ts,m.id)<(?,?) ORDER BY m.ts DESC,m.id DESC`)
+      .iterate(conversation, ...position(before, cursor));
+    const { items: messages, ...page } = readPage(rows, limit, row => {
       const m = this.#crypto.openLocal(row.ciphertext);
-      if (!m) return [];
-      return [{ id: row.id, conversation, key: row.key, at: iso(row.ts),
+      if (!m) return null;
+      return { id: row.id, conversation, key: row.key, at: iso(row.ts),
         ...(row.deleted ? { deleted: true } : {
           ...(row.edited_at !== null && { editedAt: iso(row.edited_at) }),
           ...(m.text !== undefined && { untrustedText: m.text }),
-          ...(m.payload !== undefined && { untrustedPayload: m.payload }),
+          ...(m.payload !== undefined && viewPayload(m.payload)),
         }),
-        ...(row.key === this.me && { delivery: row.queued ? 'queued' : 'delivered' }) }];
-    }) };
+        ...(row.key === this.me && { delivery: row.queued ? 'queued' : 'delivered' }) };
+    }, ({ ts, id }) => ({ ts, id }));
+    return { encryption: this.#encryption(room), messages, ...page };
   }
 
   filterRequestMessage(conversation, id, { mutedKeys }) {
@@ -443,6 +516,7 @@ export class DirectMessages {
 
   send({ conversation, key: to, text, payload }, onQueued) {
     requireThat(Boolean(conversation) !== Boolean(to), 'invalid_argument', 'Give one conversation or recipient key');
+    checkDirectPayload(payload);
     requireThat(validText({ text, payload }), 'invalid_argument', 'A direct message needs text or a JSON payload');
     const room = to ? shape([to, this.me]) : this.#get(conversation).room;
     requireThat(!to || to !== this.me, 'invalid_argument', 'Choose a different recipient');

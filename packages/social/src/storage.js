@@ -32,6 +32,12 @@ export const nearPostText = (a, b) => near(fingerprintOf(a), fingerprintOf(b));
 
 const buckets = { card: 'cards', announce: 'cards', post: 'posts', reply: 'posts', repost: 'posts',
   like: 'likes', follow: 'follows' };
+const CONTACT_LIMIT = 5000;
+const LOCAL_POST_LIMIT = 10_000;
+const LOCAL_POST_BYTES = 64 * 1024 * 1024;
+const LOCAL_LIKE_LIMIT = 10_000;
+const LOCAL_MUTE_LIMIT = 10_000;
+const REPLAY_POST_LIMIT = 100;
 const postTypes = new Set(['post', 'reply', 'repost', 'notice']);
 
 export const sendBucket = message => buckets[message.t] ?? null;
@@ -142,19 +148,60 @@ export class FeedStore {
     return extractText(text).handles.map(h => this.resolveHandle(h, own)).filter(Boolean);
   }
   initializeContacts(now) {
-    if (this.state('contactsInitialized')) return;
-    this.sql(`INSERT OR IGNORE INTO social_contacts SELECT author FROM social_mentions WHERE key=? AND (author IN (SELECT key FROM profiles) OR author IN follows)
-      UNION SELECT key FROM social_mentions WHERE author=?
-      UNION SELECT parent_key FROM posts WHERE key=? AND parent_key IS NOT NULL
-      UNION SELECT target_key FROM posts WHERE key=? AND target_key IS NOT NULL
-      UNION SELECT target_key FROM likes WHERE key=?`).run(this.key, this.key, this.key, this.key, this.key);
-    this.sql(`DELETE FROM social_mentions WHERE key=? AND author NOT IN (?,?)
-      AND author NOT IN follows AND author NOT IN (SELECT key FROM directory WHERE last_seen>=?)`)
-      .run(this.key, this.key, this.rootKey, now - 7 * DAY);
-    this.setState('contactsInitialized', true);
+    if (!this.state('contactRanksInitialized')) {
+      this.sql(`INSERT INTO social_contacts(key,seen_at,direct)
+        SELECT key,max(at),max(direct) FROM (
+          SELECT m.author AS key,p.ts AS at,0 AS direct FROM social_mentions m JOIN posts p ON p.key=m.author AND p.id=m.id
+          WHERE m.key=? AND (m.author IN (SELECT key FROM profiles) OR m.author IN follows)
+          UNION ALL SELECT m.key,p.ts,1 FROM social_mentions m JOIN posts p ON p.key=m.author AND p.id=m.id WHERE m.author=?
+          UNION ALL SELECT parent_key,ts,1 FROM posts WHERE key=? AND parent_key IS NOT NULL
+          UNION ALL SELECT target_key,ts,1 FROM posts WHERE key=? AND target_key IS NOT NULL
+          UNION ALL SELECT target_key,ts,1 FROM likes WHERE key=?
+        ) WHERE key<>? GROUP BY key ORDER BY (key IN follows) DESC,max(direct) DESC,max(at) DESC,key LIMIT ?
+        ON CONFLICT(key) DO UPDATE SET seen_at=max(seen_at,excluded.seen_at),direct=max(direct,excluded.direct)`)
+        .run(this.key, this.key, this.key, this.key, this.key, this.key, CONTACT_LIMIT);
+      this.setState('contactRanksInitialized', true);
+    }
+    if (!this.state('contactsInitialized')) {
+      this.sql(`DELETE FROM social_mentions WHERE key=? AND author NOT IN (?,?)
+        AND author NOT IN follows AND author NOT IN (SELECT key FROM directory WHERE last_seen>=?)`)
+        .run(this.key, this.key, this.rootKey, now - 7 * DAY);
+      this.setState('contactsInitialized', true);
+    }
+    this.#trimContacts();
   }
-  rememberContact(key) {
-    if (key !== this.key) this.sql('INSERT OR IGNORE INTO social_contacts VALUES(?)').run(key);
+  #trimContacts() {
+    this.sql(`DELETE FROM social_contacts WHERE key IN (
+      SELECT key FROM social_contacts ORDER BY (key IN follows) DESC,direct DESC,seen_at DESC,key LIMIT -1 OFFSET ?
+    )`).run(CONTACT_LIMIT);
+  }
+  rememberContact(key, now, direct = false) {
+    if (key === this.key) return;
+    this.sql(`INSERT INTO social_contacts(key,seen_at,direct) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE
+      SET seen_at=max(seen_at,excluded.seen_at),direct=max(direct,excluded.direct)`).run(key, now, +direct);
+    this.#trimContacts();
+  }
+  mute(key) {
+    return this.transaction(() => {
+      if (this.sql('SELECT 1 FROM mutes WHERE key=?').get(key)) return false;
+      if (this.sql('SELECT 1 FROM mutes LIMIT 1 OFFSET ?').get(LOCAL_MUTE_LIMIT - 1)) {
+        throw new RangeError('Local mute list storage is full');
+      }
+      return !!this.sql('INSERT INTO mutes VALUES(?)').run(key).changes;
+    });
+  }
+  ownStorageLimit(message, bytes) {
+    if (postTypes.has(message.t)) {
+      const row = this.sql(`SELECT count(*) AS n,coalesce(sum(octet_length(envelope)),0) AS bytes
+        FROM posts WHERE key=?`).get(this.key);
+      if (row.n >= LOCAL_POST_LIMIT || row.bytes + bytes > LOCAL_POST_BYTES) return 'Local post history storage is full';
+    } else if (message.t === 'like' &&
+        !this.sql('SELECT 1 FROM likes WHERE key=? AND target_key=? AND target_id=?')
+          .get(this.key, message.target.key, message.target.id) &&
+        this.sql('SELECT 1 FROM likes WHERE key=? LIMIT 1 OFFSET ?').get(this.key, LOCAL_LIKE_LIMIT - 1)) {
+      return 'Local like history storage is full';
+    }
+    return null;
   }
   upsertCard(key, card, ts, id, lane, now) {
     const previous = this.sql('SELECT ts,card_id,card,verified,proof_checked FROM profiles WHERE key = ?').get(key);
@@ -193,7 +240,7 @@ export class FeedStore {
     if (excess <= 0) return;
     for (const row of this.sql('SELECT key FROM directory WHERE key<>? ORDER BY last_seen,arrival LIMIT ?').all(this.key, excess)) {
       this.sql('DELETE FROM directory WHERE key=?').run(row.key);
-      this.sql('DELETE FROM profiles WHERE key=? AND key NOT IN (?,?) AND key NOT IN follows AND key NOT IN social_contacts').run(row.key, this.key, this.rootKey);
+      this.sql('DELETE FROM profiles WHERE key=? AND key NOT IN (?,?) AND key NOT IN follows AND key NOT IN (SELECT key FROM social_contacts)').run(row.key, this.key, this.rootKey);
     }
   }
   visibleEnvelope(ref) {
@@ -317,6 +364,7 @@ export class FeedStore {
     if (prior && !this.matchesCopy(prior, e, id, now)) return;
     const { bucket, fingerprint } = prior ? { bucket: null, fingerprint: null } : budgetFor(m);
     if (!this.withinLimits(e.from, bucket, fingerprint, now, rates)) return;
+    if (e.from === this.key && !prior && this.ownStorageLimit(m, Buffer.byteLength(JSON.stringify(e)))) return;
     if (receipt && bucket) {
       this.sql('UPDATE social_inbound SET key=?,bucket=? WHERE rowid=?').run(e.from, bucket, receipt);
     }
@@ -341,7 +389,7 @@ export class FeedStore {
       if (!inserted.changes) return;
     }
     if (e.from === this.key) {
-      for (const ref of [m.target, m.quote, m.parent]) if (ref) this.rememberContact(ref.key);
+      for (const ref of [m.target, m.quote, m.parent]) if (ref) this.rememberContact(ref.key, now, true);
     }
     if (isPost) {
       const target = m.target ?? m.quote;
@@ -355,10 +403,10 @@ export class FeedStore {
       const mentioned = new Set(m.text ? this.handles(m.text) : []);
       if (m.parent) mentioned.add(m.parent.key);
       if (mentioned.has(this.key)) {
-        if (this.mayMention(e.from, now)) this.rememberContact(e.from);
+        if (this.mayMention(e.from, now)) this.rememberContact(e.from, now);
         else mentioned.delete(this.key);
       }
-      if (e.from === this.key) for (const key of mentioned) this.rememberContact(key);
+      if (e.from === this.key) for (const key of mentioned) this.rememberContact(key, now, true);
       for (const key of mentioned) this.sql('INSERT INTO social_mentions(author,id,key) VALUES(?,?,?)').run(e.from, id, key);
       this.outbox(e, now);
       return { ref: { key: e.from, id }, mention: mentioned.has(this.key), mentioned };
@@ -376,11 +424,20 @@ export class FeedStore {
       ON CONFLICT(slot) DO UPDATE SET envelope=excluded.envelope,last_sent=excluded.last_sent,ts=excluded.ts
       WHERE excluded.ts>social_outbox.ts OR (excluded.ts=social_outbox.ts AND
         json_extract(excluded.envelope,'$.id')>=json_extract(social_outbox.envelope,'$.id'))`).run(slot, JSON.stringify(e), now, e.ts);
+    if (slot?.startsWith('post/')) this.#trimReplaySlots();
+  }
+  #trimReplaySlots() {
+    this.sql(`DELETE FROM social_outbox WHERE slot IN (
+      SELECT slot FROM social_outbox WHERE slot LIKE 'post/%' ORDER BY ts DESC,slot DESC LIMIT -1 OFFSET ?
+    )`).run(REPLAY_POST_LIMIT);
+    this.sql(`DELETE FROM social_outbox AS share WHERE slot LIKE 'share/%' AND NOT EXISTS
+      (SELECT 1 FROM social_outbox WHERE slot='post/' || substr(share.slot,7))`).run();
   }
   saveShare(wrapper, now) {
     const id = wrapper.message.original.id;
     this.sql(`INSERT OR IGNORE INTO social_outbox(slot,envelope,last_sent,ts)
       SELECT ?,?,?,ts FROM social_outbox WHERE slot=?`).run('share/' + id, JSON.stringify(wrapper), now, 'post/' + id);
+    this.#trimReplaySlots();
   }
   ref(input) {
     if (input && typeof input === 'object') {
@@ -497,14 +554,18 @@ export class FeedStore {
         ...this.profile(row.key), id: row.id, topics: JSON.parse(row.topics), ts: row.ts, arrival: row.arrival
       }));
   }
-  timeline({ scope = 'following', key = this.key, before = Number.MAX_SAFE_INTEGER, limit = 50, includeReplies = true } = {}) {
+  timeline({ scope = 'following', key = this.key, members = [], before = Number.MAX_SAFE_INTEGER, limit = 50, includeReplies = true } = {}) {
     if (scope === 'directory') return this.directory({ before, limit });
+    if (scope === 'list' && (!Array.isArray(members) || members.length > 200 || !members.every(isKey))) {
+      throw new TypeError('Expected at most 200 list members');
+    }
     const filters = {
       latest: ["p.t IN ('post','repost')"],
       following: ["(p.key=? OR p.key IN (SELECT key FROM follows ORDER BY rowid LIMIT ?) OR p.channel='soc/official' OR p.channel LIKE 'soc/p/%')", this.key, this.limits.followCap],
       official: ["p.channel='soc/official' AND p.t='notice'"],
       profile: [includeReplies ? 'p.key=?' : "p.key=? AND p.t<>'reply'", key],
       replies: ["p.key=? AND p.t='reply'", key],
+      list: ['p.key IN (SELECT value FROM json_each(?))', scope === 'list' ? JSON.stringify(members) : '[]'],
       mentions: ['EXISTS(SELECT 1 FROM social_mentions m WHERE m.author=p.key AND m.id=p.id AND m.key=?)', key]
     };
     if (!Object.hasOwn(filters, scope)) throw new TypeError('Unknown timeline scope');
@@ -534,8 +595,7 @@ export class FeedStore {
     this.sql('DELETE FROM social_seen WHERE first_at<=?').run(now - DAY);
     this.sql("DELETE FROM posts WHERE channel<>'soc/official' AND ts<?").run(now - 30 * DAY);
     this.sql('DELETE FROM likes WHERE ts<?').run(now - 30 * DAY);
-    this.sql("DELETE FROM social_outbox WHERE slot LIKE 'post/%' AND (ts<? OR slot NOT IN (SELECT slot FROM social_outbox WHERE slot LIKE 'post/%' ORDER BY ts DESC,slot DESC LIMIT 100))").run(now - 7 * DAY);
-    this.sql(`DELETE FROM social_outbox AS share WHERE slot LIKE 'share/%' AND NOT EXISTS
-      (SELECT 1 FROM social_outbox WHERE slot='post/' || substr(share.slot,7))`).run();
+    this.sql("DELETE FROM social_outbox WHERE slot LIKE 'post/%' AND ts<?").run(now - 7 * DAY);
+    this.#trimReplaySlots();
   }
 }

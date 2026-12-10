@@ -1,9 +1,10 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { position, readPage } from './pagination.js';
 import { RecordingNetwork, PIECE_BYTES } from './relay-record-network.js';
 import { active, readJson, serial, signValue, uint, verifyValue } from './relay-wire.js';
-import { FRAME_HEADER, MAX_CHUNK, MAX_FRAME, chunkEpoch, packChunk, packRecipe, restoreRecipe, unpackChunk } from './relay-record-format.js';
+import { FRAME_HEADER, MAX_CHUNK, MAX_CHUNK_ITEMS, MAX_FRAME, chunkEpoch, packChunk, packRecipe, restoreRecipe, unpackChunk } from './relay-record-format.js';
 import { digest, fields, key, requireThat } from './shared.js';
 
 export const DEFAULT_RECORD_CAP = 2 * 1024 ** 3;
@@ -178,7 +179,8 @@ export class RelayRecordings {
     const writer = this.#writers.get(data.meta.id);
     if (!writer) return false;
     const now = this.now();
-    if (writer.epoch !== data.meta.epoch || now - writer.chunkAt >= this.chunkMs || writer.size + value.length + 5 > MAX_CHUNK) {
+    if (writer.epoch !== data.meta.epoch || now - writer.chunkAt >= this.chunkMs || writer.parts.length / 2 >= MAX_CHUNK_ITEMS ||
+        writer.size + value.length + 5 > MAX_CHUNK) {
       if (!this.#chunk(data, writer)) {
         this.finish(data);
         return false;
@@ -370,17 +372,19 @@ export class RelayRecordings {
     return result;
   }
 
-  list({ before = Number.MAX_SAFE_INTEGER, limit = 20 } = {}) {
-    const rows = this.sql(`SELECT x.relay FROM rocket_relay_recordings x JOIN rocket_relays r ON r.id=x.relay
-      WHERE r.touched<? ORDER BY r.touched DESC,r.id DESC LIMIT ?`).all(before, limit);
-    const recordings = rows.flatMap(({ relay: id }) => {
+  list({ before, cursor, limit = 20, kept: keptOnly = false } = {}) {
+    const rows = this.sql(`SELECT x.relay AS id,r.touched FROM rocket_relay_recordings x JOIN rocket_relays r ON r.id=x.relay
+      WHERE (r.touched,r.id)<(?,?) AND (?=0 OR x.kept=1) ORDER BY r.touched DESC,r.id DESC`)
+      .iterate(...position(before, cursor), +keptOnly);
+    const { items: recordings, ...page } = readPage(rows, limit, ({ id }) => {
       const data = this.relays.row(id);
-      if (!data || data.removed && !this.retained(id)) return [];
+      if (!data || data.removed && !this.retained(id)) return null;
       const relay = this.relays.view(data);
+      if (!relay.recording) return null;
       const { bytes, kept, seeders } = relay.recording;
-      return [{ relay, bytes, kept, seeders }];
-    });
-    return { recordings, usedBytes: this.#used('kept'), capBytes: this.settings({}).capBytes };
+      return { relay, bytes, kept, seeders };
+    }, ({ touched, id }) => ({ ts: touched, id }));
+    return { recordings, usedBytes: this.#used('kept'), capBytes: this.settings({}).capBytes, ...page };
   }
 
   #answer(id, request) {

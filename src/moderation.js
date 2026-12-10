@@ -1,3 +1,5 @@
+import { requireCallerRoom, requireRoom } from './storage-limits.js';
+import { postCursor, postPosition, readPage } from './pagination.js';
 import { COMMUNITY } from './network.js';
 import { DAY, iso, newerRevision, nextRevision, requireThat } from './shared.js';
 
@@ -5,8 +7,8 @@ const callerOwner = 'owner/owner';
 const trustWeight = (trust, key) => Math.min(1, (trust.get(key) ?? 0) * 20);
 
 export class Moderation {
-  constructor({ sql, me, social, publicEvents, now, post, changed }) {
-    Object.assign(this, { sql, me, social, publicEvents, now, post, changed });
+  constructor({ sql, transaction, me, social, publicEvents, now, post, changed }) {
+    Object.assign(this, { sql, transaction, me, social, publicEvents, now, post, changed });
   }
 
   #publicPost(ref) {
@@ -84,9 +86,12 @@ export class Moderation {
       else {
         const row = this.publicEvents.listRow(key, id);
         requireThat(row?.purpose === 'mute', 'not_found', 'Unknown published mute list');
-        requireThat(!this.sql('SELECT 1 FROM rocket_mute_list_subscriptions WHERE caller=? LIMIT 1 OFFSET 19').get(caller),
-          'rate_limited', 'Mute list subscription limit reached');
-        this.sql('INSERT OR IGNORE INTO rocket_mute_list_subscriptions VALUES(?,?,?)').run(caller, key, id);
+        this.transaction(() => {
+          if (this.sql('SELECT 1 FROM rocket_mute_list_subscriptions WHERE caller=? AND key=? AND id=?').get(caller, key, id)) return;
+          requireCallerRoom(this.sql, 'rocket_mute_list_subscriptions', caller, 'Mute list subscriptions');
+          requireRoom(this.sql, 'rocket_mute_list_subscriptions WHERE caller=?', 20, 'Mute list subscriptions', caller);
+          this.sql('INSERT INTO rocket_mute_list_subscriptions VALUES(?,?,?)').run(caller, key, id);
+        });
       }
       this.changed('feed', 'lists');
     }
@@ -169,17 +174,18 @@ export class Moderation {
       WHERE n.target_key=? AND n.target_id=? AND r.author=? AND r.active=1 AND r.version IS c.event
         AND (c.event IS NULL OR c.text IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.key)
-      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT 100`).all(key, id, this.me)
+      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT 101`).all(key, id, this.me)
       .map(row => ({ ...row, helpful: !!row.helpful }));
-    return { reported: !!this.ownFeedback(key, id)?.active, myNote: note ? { key: this.me, id: note.id } : null, myRating };
+    return { reported: !!this.ownFeedback(key, id)?.active, myNote: note ? { key: this.me, id: note.id } : null, myRating: myRating.slice(0, 100), myRatingMore: myRating.length > 100 };
   }
 
-  notes({ key, id, limit = 20 }, trust) {
+  notes({ key, id, before, cursor, limit = 20 }, trust) {
     this.#publicPost({ key, id });
     const rows = this.sql(`SELECT n.*,c.ts AS edited_at,c.event AS version,coalesce(c.text,n.text) AS body
       FROM rocket_post_notes n LEFT JOIN rocket_note_changes c USING(key,id) WHERE n.target_key=? AND n.target_id=?
       AND (c.event IS NULL OR c.text IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=n.key)
-      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT ?`).all(key, id, limit);
+      AND (n.ts,n.id,n.key)<(?,?,?)
+      ORDER BY n.ts DESC,n.id DESC,n.key DESC LIMIT ?`).all(key, id, ...postPosition(before, cursor), limit + 1);
     const ratings = this.sql(`SELECT r.author,r.helpful,EXISTS(SELECT 1 FROM rocket_follow_edges f
       WHERE f.author=r.author AND following=1 AND f.ts>=?) AS knownGraph,
       EXISTS(SELECT 1 FROM rocket_follow_edges f WHERE f.author=r.author AND f.target=? AND following=1 AND f.ts>=?) AS linked
@@ -187,7 +193,7 @@ export class Moderation {
       AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=r.author)
       LIMIT 256`);
     const since = this.now() - 7 * DAY;
-    const notes = rows.map(row => {
+    const { items: notes, ...page } = readPage(rows, limit, row => {
       const votes = ratings.all(since, key, since, row.key, row.id, row.version);
       let helpful = 0;
       let trustedHelpful = 0;
@@ -210,8 +216,8 @@ export class Moderation {
         ...(row.version && { editedAt: iso(row.edited_at) }),
         helpful, unhelpful: votes.length - helpful, bridging,
         mine: mine?.active && mine.version === row.version ? !!mine.helpful : null };
-    });
-    return { notes };
+    }, postCursor);
+    return { notes, ...page };
   }
 
   expire(now) {

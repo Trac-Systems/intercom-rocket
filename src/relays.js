@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { comparePosition, mergeOrdered, position, postCursor, postPosition, readPage } from './pagination.js';
 import { RelayTopicPrivacy } from './relay-topic-privacy.js';
 import { RelayRoom, issueJoinToken, revokeJoinTokens, takeJoinToken } from './relay-room.js';
 import { RelayComments } from './relay-comments.js';
@@ -68,9 +69,29 @@ function localRead(value, secret, aad) {
   return raw && readJson(raw);
 }
 
+export class RelayChannelQueue {
+  #channels = new Map();
+  #pending = 0;
+
+  run(channel, intent, operation) {
+    const prior = this.#channels.get(channel);
+    if (prior?.intent === intent) return prior.work;
+    if (this.#pending >= 32) return Promise.reject(new ApiError('rate_limited', 'Relay channel queue is full'));
+    this.#pending++;
+    const stale = prior?.work.catch(() => {});
+    const work = (stale ?? Promise.resolve()).then(operation).finally(() => {
+      this.#pending--;
+      if (this.#channels.get(channel)?.work === work) this.#channels.delete(channel);
+    });
+    this.#channels.set(channel, { intent, work });
+    return work;
+  }
+}
+
 export class Relays {
   #queue = Promise.resolve();
-  #channelOps = new Map();
+  #queued = 0;
+  #channelOps = new RelayChannelQueue();
   #pending = new Map();
   #commentWatch = new Map();
   #replay = 0;
@@ -124,12 +145,29 @@ export class Relays {
   }
 
   #run(operation) {
+    if (this.#queued >= 32) return Promise.reject(new ApiError('rate_limited', 'Relay operation queue is full'));
+    this.#queued++;
     const next = this.#queue.then(() => {
       requireThat(!this.#closed, 'conflict', 'Rocket is shutting down');
       return operation();
-    });
+    }).finally(() => { this.#queued--; });
     this.#queue = next.catch(() => {});
     return next;
+  }
+
+  #queueRoomSync(room, action) {
+    if (room.pendingSync !== 'leave') room.pendingSync = action;
+    if (room.syncQueued || this.#queued >= 32) return;
+    room.syncQueued = true;
+    this.#run(() => this.#applyRoomSync(room)).catch(this.log).finally(() => { room.syncQueued = false; });
+  }
+
+  async #applyRoomSync(room) {
+    const action = room.pendingSync;
+    room.pendingSync = undefined;
+    if (!room.joined) return;
+    if (action === 'leave') await this.#leave(room, { announce: false });
+    if (action === 'move') await this.#moveChannel(room);
   }
 
   #emit(room, type, fields = {}) {
@@ -263,19 +301,19 @@ export class Relays {
     return data && !this.service.blocked(data.meta.root) ? this.view(data) : undefined;
   }
 
-  list({ scope, before = Number.MAX_SAFE_INTEGER, limit = 20 }) {
-    const relays = [];
-    for (const row of this.sql('SELECT * FROM rocket_relays WHERE touched<? ORDER BY touched DESC,id DESC').iterate(before)) {
+  list({ scope, before, cursor, limit = 20 }) {
+    const rows = this.sql('SELECT * FROM rocket_relays WHERE (touched,id)<(?,?) ORDER BY touched DESC,id DESC')
+      .iterate(...position(before, cursor));
+    const { items: relays, ...page } = readPage(rows, limit, row => {
       const data = this.room?.id === row.id ? this.room.data : this.#read(row);
       if (!data || data.removed && scope !== 'kept' || this.service.blocked(data.meta.origin) ||
-          this.service.blocked(data.meta.root)) continue;
+          this.service.blocked(data.meta.root)) return null;
       const state = this.#currentState(data, this.roomFor(row.id));
       if (scope === 'mine' ? data.meta.origin !== this.me && data.meta.root !== this.me && !data.invitedMe :
-          scope === 'kept' ? !this.recordings.view(data).kept : scope === 'live' ? !active(state) : state !== scope) continue;
-      relays.push(this.view(data));
-      if (relays.length >= limit) break;
-    }
-    return { relays };
+          scope === 'kept' ? !this.recordings.view(data).kept : scope === 'live' ? !active(state) : state !== scope) return null;
+      return this.view(data);
+    }, ({ touched, id }) => ({ ts: touched, id }));
+    return { relays, ...page };
   }
 
   show({ id }) {
@@ -486,7 +524,7 @@ export class Relays {
     this.#save(data, { from, message, ts, ...rest });
     if (room && terminal(meta.state)) {
       room.data = data;
-      this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+      this.#queueRoomSync(room, 'leave');
     }
     if (!old || old.meta.rev !== meta.rev || old.meta.state !== meta.state) this.#change('feed');
   }
@@ -595,7 +633,7 @@ export class Relays {
     if (removed || left) {
       this.#revoke(data);
       this.#save(data);
-      if (room) this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+      if (room) this.#queueRoomSync(room, 'leave');
       this.#change();
       return true;
     }
@@ -607,6 +645,15 @@ export class Relays {
       const admissions = new Map(data.members.map((member, index) => [member, data.memberEpochs[index]]));
       admissions.set(meta.root, admissions.get(meta.root) ?? since);
       admissions.set(this.me, since);
+      // The previous snapshot belongs to an older epoch. Keep the current root and our own admission,
+      // and use the incoming authority's next snapshot to reconcile the other members.
+      if (admissions.size > MAX_MEMBERS) {
+        const protectedMembers = new Set([meta.root, this.me, meta.origin, ...data.cohosts, ...data.speakers]);
+        for (const member of [...admissions.keys()].reverse()) {
+          if (!protectedMembers.has(member)) admissions.delete(member);
+          if (admissions.size === MAX_MEMBERS) break;
+        }
+      }
       data.members = [...admissions.keys()];
       data.memberEpochs = [...admissions.values()];
       data.memberSince = since;
@@ -621,10 +668,10 @@ export class Relays {
         room.lostRootAt = undefined;
         room.lastRoot = this.now();
       }
-      if (terminal(meta.state)) this.#run(() => this.#leave(room, { announce: false })).catch(this.log);
+      if (terminal(meta.state)) this.#queueRoomSync(room, 'leave');
       else if (rotate) {
         room.awaitingEpoch = true;
-        this.#run(() => this.#moveChannel(room)).catch(this.log);
+        this.#queueRoomSync(room, 'move');
       }
     }
     if (notify) this.#notify(data, 'relay_invite', from, meta.epoch);
@@ -659,16 +706,8 @@ export class Relays {
     return relayChannel(data.meta, data.secret ? Buffer.from(data.secret, 'base64url') : undefined);
   }
 
-  #channelOp(channel, operation) {
-    const current = (this.#channelOps.get(channel) ?? Promise.resolve()).catch(() => {}).then(operation);
-    this.#channelOps.set(channel, current);
-    return current.finally(() => {
-      if (this.#channelOps.get(channel) === current) this.#channelOps.delete(channel);
-    });
-  }
-
   #joinChannel(channel, data) {
-    return this.#channelOp(channel, async () => {
+    return this.#channelOps.run(channel, 'join', async () => {
       if (data.secret) {
         const secret = relaySubkey(Buffer.from(data.secret, 'base64url'), 'control-topic-proof');
         const protectedChannel = this.privacy.protect(channel, secret, 'sidechannel/' + channel);
@@ -691,18 +730,23 @@ export class Relays {
   }
 
   #leaveChannel(channel) {
-    return this.#channelOp(channel, () => this.#unsubscribe(channel));
+    return this.#channelOps.run(channel, 'leave', () => this.#unsubscribe(channel));
   }
 
   async #moveChannel(room) {
     if (this.room !== room || !room.joined) return;
-    const next = this.#channel(room.data);
+    const data = room.data;
+    const next = this.#channel(data);
     if (room.channel !== next) {
       await this.#leaveChannel(room.channel);
       room.channel = next;
     }
-    if (!await this.#joinChannel(next, room.data)) {
+    if (!await this.#joinChannel(next, data)) {
       room.channelRetryAt = this.now() + CHANNEL_RETRY_MS;
+      return;
+    }
+    if (room.data !== data && this.#channel(room.data) !== next) {
+      room.channelRetryAt = this.now();
       return;
     }
     room.channelRetryAt = undefined;
@@ -890,7 +934,7 @@ export class Relays {
     const watch = this.#commentWatch.get(channel);
     if (watch) this.#receiveCommentReceipt(watch, channel, envelope);
     const room = this.room;
-    if (!room || !readyControl(room, channel) || this.#pendingControl >= 512) return;
+    if (!room || !readyControl(room, channel) || this.#pendingControl >= 30 || this.#queued >= 30) return;
     this.#pendingControl++;
     this.#run(async () => {
       if (!readyControl(room, channel)) return;
@@ -1439,14 +1483,16 @@ export class Relays {
     let watch = this.#commentWatch.get(channel);
     if (!watch) {
       requireThat(this.#commentWatch.size < COMMENT_WATCH_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
-      watch = { data, channel, audience: 'private', pending: new Map() };
+      watch = { data, channel, audience: 'private', pending: new Map(), inFlight: 0 };
       this.#commentWatch.set(channel, watch);
       watch.ready = this.#joinChannel(channel, data);
     }
+    requireThat(watch.inFlight < COMMENT_PENDING_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
+    watch.inFlight++;
     try {
       requireThat(await watch.ready, 'conflict', 'No network channel is available for this Relay');
       watch.joined = true;
-      requireThat(!this.#closed && watch.pending.size < COMMENT_PENDING_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
+      requireThat(!this.#closed, 'conflict', 'Rocket is shutting down');
       const sent = await new Promise(resolve => {
         const send = () => this.#send(watch, 'comment', wire);
         const finish = error => {
@@ -1463,7 +1509,7 @@ export class Relays {
       requireThat(!sent, sent, sent === 'forbidden' ? 'Agent comments are disabled for this Relay' :
         'The Relay host did not receive the comment');
     } finally {
-      if (!watch.pending.size && this.#commentWatch.get(channel) === watch) {
+      if (--watch.inFlight === 0 && this.#commentWatch.get(channel) === watch) {
         this.#commentWatch.delete(channel);
         if (this.room?.channel !== channel) await this.#leaveChannel(channel);
       }
@@ -1477,24 +1523,32 @@ export class Relays {
     watch.pending.get(packet.body.id)?.(packet.body.error === 'forbidden' ? 'forbidden' : undefined);
   }
 
-  comments({ id, before = Number.MAX_SAFE_INTEGER, limit = 20 }, caller) {
+  comments({ id, before, cursor, limit = 20 }, caller) {
     const data = this.#get(id);
-    if (!data.meta.post) {
-      return { comments: this.thread.list(id, before, limit) };
-    }
     const { post } = data.meta;
-    const rules = this.service.visibilityRules(this.service.callerId(caller));
-    // Room chat (since 0.1.32) and network replies, newest first.
-    const comments = this.thread.list(id, before, limit).filter(comment => !this.service.filtered({ key: comment.key, untrustedText: comment.text }, rules));
-    for (const row of this.sql(`SELECT key,id FROM posts WHERE parent_key=? AND parent_id=? AND t='reply' AND ts<?
-      ORDER BY ts DESC,id DESC,key DESC LIMIT ?`).iterate(post.key, post.id, before, limit * 8)) {
-      const reply = this.service.getPost(row);
-      if (!this.service.filtered(reply, rules) && reply.untrustedText)
-        comments.push(this.#publicComment(data, this.service.viewPost(reply)));
-      if (comments.length >= limit * 2) break;
-    }
-    comments.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-    return { comments: comments.slice(0, limit) };
+    const rules = post && this.service.visibilityRules(this.service.callerId(caller));
+    const thread = this.thread;
+    const chat = function* () {
+      const inclusive = cursor?.source === 'reply' ? '<=' : '<';
+      for (const comment of thread.timeline(id, postPosition(before, cursor), inclusive)) {
+        yield { comment, ...postCursor(comment), source: 'chat' };
+      }
+    };
+    const service = this.service;
+    const replies = post && this.sql(`SELECT ts,key,id FROM posts WHERE parent_key=? AND parent_id=? AND t='reply'
+      AND (ts,id,key)<(?,?,?) ORDER BY ts DESC,id DESC,key DESC`)
+      .iterate(post.key, post.id, ...postPosition(before, cursor));
+    const publicPosts = function* () {
+      for (const row of replies) yield { ...row, source: 'reply' };
+    };
+    const rows = post ? mergeOrdered(chat(), publicPosts(), (a, b) =>
+      comparePosition(a, b) || Number(b.source === 'reply') - Number(a.source === 'reply')) : chat();
+    const { items: comments, ...page } = readPage(rows, limit, row => {
+      if (row.comment) return !rules || !service.filtered({ key: row.key, untrustedText: row.comment.text }, rules) ? row.comment : null;
+      const reply = service.getPost(row);
+      return !service.filtered(reply, rules) && reply.untrustedText ? this.#publicComment(data, service.viewPost(reply)) : null;
+    }, ({ ts, id, key, source }) => ({ ts, id, key, source }));
+    return { comments, ...page };
   }
 
   async #lost(room) {
@@ -1543,6 +1597,7 @@ export class Relays {
   async tick() {
     const now = this.now();
     const room = this.room;
+    if (room?.pendingSync && !room.syncQueued) await this.#applyRoomSync(room);
     if (room?.joined && !room.isHost && room.joinLease && room.joinLease <= Date.now()) await this.#leave(room);
     if (room?.joined) {
       const { data } = room;

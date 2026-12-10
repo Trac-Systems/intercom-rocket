@@ -129,7 +129,7 @@ export class SocialRetention {
         args.push(s.rootKey);
       }
       if (name === 'profiles') {
-        filters.push('key<>? AND key NOT IN follows AND key NOT IN social_contacts');
+        filters.push('key<>? AND key NOT IN follows AND key NOT IN (SELECT key FROM social_contacts)');
         args.push(s.rootKey);
       }
       const rows = s.sql(`SELECT rowid AS rid,${at} AS at FROM ${name} WHERE ${filters.join(' AND ')}

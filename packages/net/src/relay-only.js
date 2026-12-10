@@ -1,4 +1,5 @@
 import Hyperswarm from 'hyperswarm';
+import { checkBootstrap } from './bootstrap.js';
 import BlindRelay from '../vendor/intercom-blind-relay/index.js';
 import { loadOrCreateSwarmKeyPair } from './keys.js';
 
@@ -21,6 +22,7 @@ export const MEDIA_RELAY_LIMITS = Object.freeze({
  */
 export async function startRelayOnly({ dataDir, port, bootstrap, limits = MEDIA_RELAY_LIMITS,
   createSwarm = options => new Hyperswarm(options) }) {
+  checkBootstrap(bootstrap);
   const keyPair = loadOrCreateSwarmKeyPair(dataDir);
   const swarm = createSwarm({ keyPair, ...(port !== undefined && { port }), ...(bootstrap && { bootstrap }) });
   const relay = new BlindRelay({ swarm }, { ...limits, serve: true, relays: [] });

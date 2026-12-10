@@ -46,6 +46,7 @@ const BATCH_MS = 90;
 const ASSIGN_BATCH = 5;
 const PRIVATE_OVERHEAD = 36;
 const MAX_MEMBERS = 1600;
+const CHECKPOINT_PROOFS = 24;
 const speakerRoles = new Set(['host', 'cohost', 'speaker']);
 const isKey = key => typeof key === 'string' && keyPattern.test(key);
 const isSpeaker = (room, key) => {
@@ -144,9 +145,10 @@ class MediaRoom extends EventEmitter {
       peers: [...this.links.values()].filter(link => link.ready).length, relayed: this.relayed };
   }
 
-  hello(caps, viewer) {
+  hello({ audio, video, share, max }, viewer) {
+    const caps = { audio: audio === true, video: video === true, share: share === true };
     this.viewerCaps.set(viewer, caps);
-    this.viewers.set(viewer, this.wanted(caps, VIEW_TIERS[caps?.max] ?? 3));
+    this.viewers.set(viewer, this.wanted(caps, typeof max === 'string' && Object.hasOwn(VIEW_TIERS, max) ? VIEW_TIERS[max] : 3));
     this.updateViewers();
     this.emitStatus();
   }
@@ -211,6 +213,7 @@ class MediaRoom extends EventEmitter {
     this.rootKey = next;
     if (this.root) this.relayed = false;
     this.edges.clear();
+    this.progress.clear();
     this.edgeRevisions.clear();
     this.revision = 0;
     this.parent = null;
@@ -366,6 +369,7 @@ class MediaRoom extends EventEmitter {
       for (const link of this.links.values()) link.proofs.delete(slot);
     }
     this.slots = slots;
+    for (const key of this.progress.keys()) if (!slots.includes(key)) this.progress.delete(key);
     this.emit('event', this.streamEvent());
     return true;
   }
@@ -389,22 +393,26 @@ class MediaRoom extends EventEmitter {
     if (!isKey(key) || parent !== null && !isKey(parent) || standby !== null && !isKey(standby) ||
         parent === key || standby === key || parent && parent === standby) return;
     if ((this.edgeRevisions.get(key) ?? 0) >= revision) return;
+    this.edgeRevisions.delete(key);
+    if (this.edgeRevisions.size >= MAX_MEMBERS) this.edgeRevisions.delete(this.edgeRevisions.keys().next().value);
     this.edgeRevisions.set(key, revision);
-    if (this.edgeRevisions.size > MAX_MEMBERS) this.edgeRevisions.delete(this.edgeRevisions.keys().next().value);
     const before = this.edges.get(key);
     const me = this.room.me;
-    if (key !== me && parent !== me && standby !== me && !before) return;
-    if (Array.isArray(body.peers) && body.peers.length <= 3) {
+    const relevant = key === me || parent === me || standby === me;
+    if (!relevant && !before || relevant && !before && this.edges.size >= MAX_MEMBERS) return;
+    const now = Date.now();
+    if (relevant && Array.isArray(body.peers) && body.peers.length <= 3) {
       for (const pair of body.peers) {
-        if (!Array.isArray(pair)) continue;
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
         const [peer, swarmKey] = pair;
-        if (isKey(peer) && isKey(swarmKey) && [key, parent, standby].includes(peer) && !this.members.has(peer)) {
-          this.members.set(peer, { swarmKey, at: Date.now() });
+        if (isKey(peer) && isKey(swarmKey) && [key, parent, standby].includes(peer) &&
+            !this.members.has(peer) && this.members.size < MAX_MEMBERS) {
+          this.members.set(peer, { swarmKey, at: now });
         }
       }
     }
     if (key === me) debug('assigned', 'parent', short(parent), 'standby', short(standby), 'rev', revision);
-    if (key === me || parent === me || standby === me) this.edges.set(key, { parent, standby });
+    if (relevant) this.edges.set(key, { parent, standby, assignedAt: now });
     else this.edges.delete(key);
     if (key === me && before?.parent !== parent) this.failedParent = null;
     this.sync();
@@ -600,10 +608,13 @@ class MediaRoom extends EventEmitter {
       // Keep a few recent batches: voice can be forwarded ahead of older queued video from the same speaker.
       const recent = (link.proofs.get(batch.stream) ?? []).filter(old => old.seq !== batch.seq).slice(-3);
       link.proofs.set(batch.stream, [...recent, batch]);
-      if (!this.progress.has(key)) this.progress.set(key, new Map());
+      if (!this.progress.has(key)) {
+        if (this.progress.size >= MAX_STREAMS) return;
+        this.progress.set(key, new Map());
+      }
       const progress = this.progress.get(key);
       progress.set(batch.seq, wire);
-      if (progress.size > 24) progress.delete(progress.keys().next().value);
+      if (progress.size > CHECKPOINT_PROOFS) progress.delete(progress.keys().next().value);
       return;
     }
     const frame = decodeFrame(wire);
@@ -729,6 +740,7 @@ class MediaRoom extends EventEmitter {
       bytes => this.media.transport.sign(bytes));
     this.checkpoint.push(proof);
     for (const entry of entries) this.sendPublished({ ...entry, proof }, entry.wire);
+    if (this.checkpoint.length === CHECKPOINT_PROOFS) this.flushCheckpoint(Date.now());
   }
 
   sendPublished(entry, plain) {
@@ -812,7 +824,7 @@ class MediaRoom extends EventEmitter {
   verifyCheckpoint(from, body) {
     const { first, last, count, hash } = body;
     const progress = this.progress.get(from);
-    if (!progress?.has(first) || !progress.has(last) || !Number.isInteger(count) || count < 1 || count > 24 ||
+    if (!progress?.has(first) || !progress.has(last) || !Number.isInteger(count) || count < 1 || count > CHECKPOINT_PROOFS ||
         !/^[a-f0-9]{64}$/u.test(hash)) return;
     const proofs = [...progress].filter(([seq]) => first <= seq && seq <= last).sort((a, b) => a[0] - b[0]);
     if (proofs.length !== count) return;
@@ -820,6 +832,14 @@ class MediaRoom extends EventEmitter {
       const link = this.links.get(this.parent);
       if (link) this.badLink(this.parent, link, 'checkpoint hash');
     }
+  }
+
+  flushCheckpoint(now) {
+    if (!this.checkpoint.length) return;
+    this.checkpointAt = now + 1000;
+    const proofs = this.checkpoint.splice(0);
+    control(this, 'media_sig', { first: proofs[0].readUInt32LE(1), last: proofs.at(-1).readUInt32LE(1),
+      count: proofs.length, hash: createHash('sha256').update(Buffer.concat(proofs)).digest('hex') });
   }
 
   tick(now = Date.now()) {
@@ -830,12 +850,7 @@ class MediaRoom extends EventEmitter {
       const want = !this.root && (!this.links.get(edge?.parent)?.ready || !this.slotsReceived);
       this.announce({ want });
     }
-    if (this.checkpoint.length && now >= (this.checkpointAt ?? 0)) {
-      this.checkpointAt = now + 1000;
-      const proofs = this.checkpoint.splice(0);
-      control(this, 'media_sig', { first: proofs[0].readUInt32LE(1), last: proofs.at(-1).readUInt32LE(1),
-        count: proofs.length, hash: createHash('sha256').update(Buffer.concat(proofs)).digest('hex') });
-    }
+    if (now >= (this.checkpointAt ?? 0)) this.flushCheckpoint(now);
     if (this.lastTick !== undefined && now - this.lastTick > SELF_STALL_MS) {
       note('this computer paused', now - this.lastTick, 'ms: links get a fresh timeout');
       for (const link of this.links.values()) link.lastHeard = Math.max(link.lastHeard, now);
@@ -917,7 +932,17 @@ class MediaRoom extends EventEmitter {
     }
     if (this.root && ([...this.members.values()].some(member => now - member.at > STALE_MS) ||
         [...this.failures.values()].some(failure => failure.until <= now))) this.scheduleTree();
-    for (const [key, member] of this.members) if (now - member.at > STALE_MS) this.members.delete(key);
+    for (const [key, member] of this.members) {
+      if (key === this.room.me || now - member.at <= STALE_MS) continue;
+      this.members.delete(key);
+      this.progress.delete(key);
+      this.failures.delete(key);
+    }
+    if (!this.root) {
+      for (const [key, edge] of this.edges) {
+        if (key !== this.room.me && !this.members.has(key) && now - edge.assignedAt > STALE_MS) this.edges.delete(key);
+      }
+    }
     for (const [key, failure] of this.failures) if (failure.until <= now) this.failures.delete(key);
     for (const [key, next] of this.nextDial) if (next <= now) this.nextDial.delete(key);
   }

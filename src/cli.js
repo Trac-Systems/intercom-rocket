@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { join, resolve, win32 } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
+import { MAX_BOOTSTRAP, splitOptions } from '../packages/net/src/bootstrap.js';
+import { MAX_RELAY_KEYS } from '../packages/net/vendor/intercom-blind-relay/config.js';
 import { readKeyInfo } from '../packages/net/src/keys.js';
 import { importIdentity } from '../packages/social-addon/src/identity.js';
 import { serveMcp } from '../packages/social-addon/src/mcp.js';
@@ -74,7 +76,7 @@ export async function main(argv) {
       // Relay-only: forwards end-to-end encrypted links for peers that cannot connect directly; runs until stopped.
       const { startRelayOnly } = await import('../packages/net/src/relay-only.js');
       const swarmPort = port(values['swarm-port']);
-      const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
+      const bootstrap = splitOptions(values.bootstrap, MAX_BOOTSTRAP, 'swarm bootstrap addresses');
       const relay = await startRelayOnly({ dataDir, port: swarmPort, bootstrap });
       const bound = relay.port();
       console.log('Blind relay ' + relay.key + ' is serving on UDP port ' + bound +
@@ -92,8 +94,8 @@ export async function main(argv) {
       return;
     }
     case 'start': {
-      const bootstrap = values.bootstrap?.flatMap(item => item.split(','));
-      const blindRelays = values['blind-relay']?.flatMap(item => item.split(','));
+      const bootstrap = splitOptions(values.bootstrap, MAX_BOOTSTRAP, 'swarm bootstrap addresses');
+      const blindRelays = splitOptions(values['blind-relay'], MAX_RELAY_KEYS, 'blind relay keys');
       if (blindRelays?.some(item => !key(item))) throw new Error('Invalid blind relay public key');
       const httpPort = port(values.port);
       const swarmPort = port(values['swarm-port']);

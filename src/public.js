@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { position, postPosition, readPage } from './pagination.js';
 import { nearPostText } from '../packages/social/src/storage.js';
 import { extractText, firstHttpUrl, isLinkCard, isRef, isText, linkCardUrl, textProblem } from '../packages/social/src/validate.js';
 import { COMMUNITY, PUBLIC } from './network.js';
 import { filterDetailsValid, filterListCategory, filterListId, filterListParts, filterListView, preserveFilterDetails,
   receiveFilterDetails } from './filter-lists.js';
+import { hasRoom, requireCallerRoom, requireRoom } from './storage-limits.js';
 import { DAY, EDIT_WINDOW, authorKind, digest, fields, id, iso, keys, newerRevision, nextRevision, requireThat,
   revisionValid, short, time } from './shared.js';
 
@@ -21,6 +23,15 @@ const kinds = {
 };
 const cap = 30 * DAY;
 const RECEIPT_WINDOW = 300_000;
+const OWN_EXTENSION_ROWS = 12_000;
+const OWN_EXTENSION_BYTES = 32 * 1024 * 1024;
+const PEER_COMMUNITIES = 5000;
+const OWN_COMMUNITIES = 512;
+const PIN_ROWS = 5000;
+const PUBLISHED_LISTS = 5000;
+const LISTS_PER_PUBLISHER = 100;
+const OWN_LIST_IDS = 2500;
+const COMMUNITY_JOBS = 40;
 const communityId = (author, nonce) => digest(JSON.stringify(['rocket-community-v1', author, nonce]));
 export const optionsValid = options => Array.isArray(options) && options.length >= 2 && options.length <= 4 &&
   options.every(option => short(option, 80)) && options.length === new Set(options.map(text => text.trim().toLowerCase())).size;
@@ -80,9 +91,11 @@ function closedAt(community, ts, includeClosingTick = false) {
 
 export class PublicEvents {
   #subscriptions = Promise.resolve();
+  #reservedOwnRows = 0;
+  #reservedOwnBytes = 0;
 
-  constructor({ social, sql, now, blocked, receiveBlocked = blocked, notify, changed, rowLimit, byteLimit, onCommit, log }) {
-    Object.assign(this, { social, sql, now, blocked, receiveBlocked, notify, changed, rowLimit, byteLimit, onCommit, log });
+  constructor({ social, sql, transaction, now, blocked, receiveBlocked = blocked, notify, changed, rowLimit, byteLimit, onCommit, log }) {
+    Object.assign(this, { social, sql, transaction, now, blocked, receiveBlocked, notify, changed, rowLimit, byteLimit, onCommit, log });
     this.me = social.publicKey;
   }
 
@@ -106,7 +119,9 @@ export class PublicEvents {
       const poll = this.sql('SELECT ts,closes,options FROM rocket_polls WHERE key=? AND id=?').get(m.post.key, m.post.id);
       if (poll && (ts < poll.ts || ts > poll.closes || m.option >= JSON.parse(poll.options).length)) return;
     }
+    if (!this.#stateRoom(m, from, community?.id)) return;
     const text = JSON.stringify(envelope);
+    if (from === this.me && !this.#ownEnvelopeRoom(Buffer.byteLength(text))) return;
     let window = null;
     if (from !== this.me) {
       if (this.sql('SELECT 1 FROM rocket_extensions WHERE key=? AND id=?').get(from, event)) return;
@@ -174,6 +189,9 @@ export class PublicEvents {
           DO UPDATE SET name=excluded.name,description=excluded.description,moderators=excluded.moderators,
           ts=excluded.ts,event=excluded.event WHERE ${newer('rocket_communities')}`)
           .run(m.id, from, m.name, m.description ?? null, JSON.stringify(m.moderators), ts, event);
+        if (from !== this.me) this.sql(`DELETE FROM rocket_communities WHERE id IN (
+          SELECT id FROM rocket_communities WHERE key<>? ORDER BY joined DESC,ts DESC,id DESC LIMIT -1 OFFSET ?
+        )`).run(this.me, PEER_COMMUNITIES);
         this.changed('communities');
         return;
       case 'community_state': {
@@ -184,11 +202,7 @@ export class PublicEvents {
           WHERE (excluded.deleted,excluded.revision,excluded.ts,excluded.event)>
             (rocket_community_state.deleted,rocket_community_state.revision,rocket_community_state.ts,rocket_community_state.event)`)
           .run(m.id, from, +m.closed, +!!m.deleted, ts, event, m.revision);
-        if (m.deleted && state.changes && this.sql('UPDATE rocket_communities SET joined=0 WHERE id=? AND joined=1').run(m.id).changes) {
-          this.onCommit(() => {
-            this.#subscription(() => this.network.leave(COMMUNITY + m.id)).catch(this.log);
-          });
-        }
+        if (m.deleted && state.changes) this.onCommit(() => this.#syncDeletedCommunities());
         this.changed('communities', 'feed');
         return;
       }
@@ -233,6 +247,72 @@ export class PublicEvents {
         key: from, ts, post: { key: from, id: event } });
     }
     this.changed('feed', 'notifications');
+  }
+
+  #ownEnvelopeRoom(bytes) {
+    const { n, used } = this.sql(`SELECT count(*) AS n,coalesce(sum(octet_length(envelope)),0) AS used
+      FROM rocket_extensions WHERE key=? AND receipt_window IS NULL`).get(this.me);
+    return n + this.#reservedOwnRows < OWN_EXTENSION_ROWS &&
+      used + this.#reservedOwnBytes + bytes <= OWN_EXTENSION_BYTES;
+  }
+
+  reserveOwnEvent(message) {
+    const bytes = Buffer.byteLength(JSON.stringify(message)) + 768;
+    requireThat(this.#ownEnvelopeRoom(bytes), 'rate_limited', 'Local signed event storage is full');
+    this.#reservedOwnRows++;
+    this.#reservedOwnBytes += bytes;
+    let reserved = true;
+    return () => {
+      if (!reserved) return;
+      reserved = false;
+      this.#reservedOwnRows--;
+      this.#reservedOwnBytes -= bytes;
+    };
+  }
+
+  #stateRoom(message, author, community) {
+    const { kind, id, post, note } = message;
+    const own = author === this.me;
+    const check = (table, owner, identity, values, ownLimit, peerLimit, scope) => {
+      if (this.sql('SELECT 1 FROM ' + table + ' WHERE ' + identity).get(...values)) return true;
+      const lane = table + ' WHERE ' + owner + (own ? '=?' : '<>?');
+      if (scope && !hasRoom(this.sql, lane + ' AND ' + scope.where, scope.limit, this.me, ...scope.values)) return false;
+      return hasRoom(this.sql, lane, own ? ownLimit : peerLimit, this.me);
+    };
+    switch (kind) {
+      case 'community':
+        return !own || this.sql('SELECT 1 FROM rocket_communities WHERE id=?').get(id) ||
+          hasRoom(this.sql, 'rocket_communities WHERE key=?', OWN_COMMUNITIES, this.me);
+      case 'list':
+        if (this.sql('SELECT 1 FROM rocket_lists WHERE key=? AND id=?').get(author, id)) return true;
+        return own ? hasRoom(this.sql, 'rocket_lists WHERE key=?', OWN_LIST_IDS, this.me) :
+          hasRoom(this.sql, 'rocket_lists WHERE key=?', LISTS_PER_PUBLISHER, author) &&
+          hasRoom(this.sql, 'rocket_lists WHERE key<>?', PUBLISHED_LISTS, this.me);
+      case 'pin':
+        return check('rocket_pins', 'key', 'key=?', [author], 1, PIN_ROWS);
+      case 'vote':
+        return check('rocket_votes', 'voter', 'key=? AND id=? AND voter=?', [post.key, post.id, author], 5000, 30_000,
+          { where: 'key=? AND id=?', values: [post.key, post.id], limit: 2000 });
+      case 'community_reaction':
+        return check('rocket_community_reactions', 'author', 'community=? AND key=? AND id=? AND author=? AND kind=?',
+          [community, post.key, post.id, author, message.reaction], 5000, 30_000,
+          { where: 'community=?', values: [community], limit: 4000 });
+      case 'feedback':
+        return check('rocket_peer_feedback', 'author', 'target=? AND id=? AND author=?',
+          [message.key, id ?? '', author], 5000, 20_000,
+          { where: 'target=?', values: [message.key], limit: 1024 });
+      case 'note':
+        return check('rocket_post_notes', 'key', 'target_key=? AND target_id=? AND key=?', [post.key, post.id, author], 5000, 20_000,
+          { where: 'target_key=? AND target_id=?', values: [post.key, post.id], limit: 256 });
+      case 'note_rate':
+      case 'note_rate_version':
+        return check('rocket_note_ratings', 'author', 'key=? AND id=? AND author=?', [note.key, note.id, author], 5000, 30_000,
+          { where: 'key=? AND id=?', values: [note.key, note.id], limit: 1024 });
+      case 'edit':
+        return check('rocket_edits', 'key', 'key=? AND id=?', [author, id], 5000, 20_000);
+      default:
+        return true;
+    }
   }
 
   #reserve(window, bytes) {
@@ -304,19 +384,19 @@ export class PublicEvents {
     return post;
   }
 
-  extras({ channel, repliesBy, before = Number.MAX_SAFE_INTEGER, limit = 100, hidden = false }) {
+  extras({ channel, repliesBy, before, cursor, limit = 100, hidden = false }) {
     const source = repliesBy
       ? `p.key=? AND p.parent_id IS NOT NULL
         AND EXISTS(SELECT 1 FROM rocket_communities c WHERE c.id=substr(p.channel,7) AND c.joined=1)
         AND NOT EXISTS(SELECT 1 FROM rocket_community_state c WHERE c.id=substr(p.channel,7) AND c.deleted=1)`
       : 'p.channel=?';
     return this.sql(`SELECT p.*,e.envelope FROM rocket_extra_posts p JOIN rocket_extensions e USING(key,id)
-      WHERE ${source} AND p.ts<? AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
+      WHERE ${source} AND (p.ts,p.id,p.key)<(?,?,?) AND NOT EXISTS(SELECT 1 FROM social_hidden h WHERE h.key=p.key)
       AND NOT EXISTS(SELECT 1 FROM rocket_tombstones t WHERE t.key=p.key AND t.id=p.id)
       AND ${hidden ? '' : 'NOT '}EXISTS(SELECT 1 FROM rocket_community_moderation m WHERE m.community=substr(p.channel,7)
         AND m.key=p.key AND m.id=p.id AND m.hidden=1)
       AND ${closedAt('substr(p.channel,7)', 'p.ts')}=0
-      ORDER BY p.ts DESC,p.id DESC,p.key DESC LIMIT ?`).all(repliesBy ?? channel, before, limit).map(row => this.extra(row));
+      ORDER BY p.ts DESC,p.id DESC,p.key DESC LIMIT ?`).all(repliesBy ?? channel, ...postPosition(before, cursor), limit).map(row => this.extra(row));
   }
 
   extraByRef({ key, id }) {
@@ -359,9 +439,15 @@ export class PublicEvents {
       requireThat(!problem, 'invalid_argument', problem);
     }
     requireThat(valid({ t: 'rocket_event', v: 1, ...message }, fixture), 'invalid_argument', 'Invalid ' + message.kind);
-    const envelope = this.network.send(message, channel);
-    requireThat(envelope, 'rate_limited', 'The network did not admit the message');
-    return envelope;
+    return this.transaction(() => {
+      requireThat(this.#stateRoom(message, this.me, channel?.startsWith(COMMUNITY) ? channel.slice(COMMUNITY.length) : undefined),
+        'rate_limited', 'Local ' + message.kind + ' storage is full');
+      requireThat(this.#ownEnvelopeRoom(Buffer.byteLength(JSON.stringify(message)) + 768),
+        'rate_limited', 'Local signed event storage is full');
+      const envelope = this.network.send(message, channel);
+      requireThat(envelope, 'rate_limited', 'The network did not admit the message');
+      return envelope;
+    });
   }
 
   edit({ key, id, text }) {
@@ -429,9 +515,15 @@ export class PublicEvents {
   }
 
   followEdge({ author, target, ts, id, following = true }) {
-    const updated = this.sql(`INSERT INTO rocket_follow_edges VALUES(?,?,?,?,?) ON CONFLICT(author,target)
-      DO UPDATE SET ts=excluded.ts,following=excluded.following,event=excluded.event WHERE ${newer('rocket_follow_edges')}`)
-      .run(author, target, ts, +following, id);
+    const updated = this.transaction(() => {
+      const own = author === this.me;
+      if (!this.sql('SELECT 1 FROM rocket_follow_edges WHERE author=? AND target=?').get(author, target) &&
+          (!hasRoom(this.sql, 'rocket_follow_edges WHERE author=?', own ? 5000 : 500, author) ||
+           !own && !hasRoom(this.sql, 'rocket_follow_edges WHERE author<>?', 30_000, this.me))) return { changes: 0 };
+      return this.sql(`INSERT INTO rocket_follow_edges VALUES(?,?,?,?,?) ON CONFLICT(author,target)
+        DO UPDATE SET ts=excluded.ts,following=excluded.following,event=excluded.event WHERE ${newer('rocket_follow_edges')}`)
+        .run(author, target, ts, +following, id);
+    });
     if (updated.changes && following && target === this.me && author !== this.me) {
       this.notify({ id: author + '/' + id + '/follow', kind: 'follow', key: author, ts });
     }
@@ -447,19 +539,30 @@ export class PublicEvents {
       published: !!row.published, purpose: row.purpose, ...filterListView(this.sql, { ...row, key: row.key ?? this.me }) };
   }
 
-  lists(caller, { key, limit = 20 }) {
-    if (key && this.blocked(key)) return { items: [] };
-    const rows = key ? this.sql('SELECT * FROM rocket_lists WHERE key=? AND removed=0 ORDER BY ts DESC,id DESC LIMIT ?').all(key, limit)
-      : this.sql('SELECT * FROM rocket_local_lists WHERE caller=? ORDER BY ts DESC,id DESC LIMIT ?').all(caller, limit);
-    return { items: rows.map(row => this.listView(row)) };
+  lists(caller, { key, id, before, cursor, limit = 20 }) {
+    if (key && this.blocked(key)) return { items: [], more: false, next: null };
+    if (id) {
+      const row = key ? this.listRow(key, id) : this.localListRow(caller, id);
+      return { items: row ? [this.listView(row)] : [], more: false, next: null };
+    }
+    const source = key ? 'rocket_lists WHERE key=? AND removed=0' : 'rocket_local_lists WHERE caller=?';
+    const rows = this.sql(`SELECT * FROM ${source} AND (ts,id)<(?,?) ORDER BY ts DESC,id DESC LIMIT ?`)
+      .all(key ?? caller, ...position(before, cursor), limit + 1);
+    return readPage(rows, limit, row => this.listView(row), ({ ts, id }) => ({ ts, id }));
   }
 
-  setList(caller, { id, name, members, publish, remove, purpose }, filter) {
+  setList(caller, args, filter) {
+    return this.transaction(() => this.#setList(caller, args, filter));
+  }
+
+  #setList(caller, { id, name, members, publish, remove, purpose }, filter) {
     requireThat(!id || !!filter === !!filterListCategory(id), 'invalid_argument', 'Use the filter list publishing tool for categorized lists');
     const prior = id && this.localListRow(caller, id);
     if (id) requireThat(prior, 'not_found', 'Unknown list');
-    else requireThat(!this.sql('SELECT 1 FROM rocket_local_lists WHERE caller=? LIMIT 1 OFFSET 99').get(caller),
-      'rate_limited', 'Local list limit reached');
+    else {
+      requireCallerRoom(this.sql, 'rocket_local_lists', caller, 'Local lists');
+      requireRoom(this.sql, 'rocket_local_lists WHERE caller=?', 100, 'Local list', caller);
+    }
     id ??= filter ? filterListId(filter.category, randomUUID()) : randomUUID();
     const sendList = message => {
       const event = this.send({ kind: 'list', id, ...message });
@@ -481,6 +584,7 @@ export class PublicEvents {
     name = parts.name;
     requireThat(short(name, 80) && keys(members, published ? 20 : 200), 'invalid_argument', 'A list needs a name and distinct member keys');
     const detailsRow = { key: this.me, id, name, purpose };
+    if (published) requireThat(this.#stateRoom({ kind: 'list', id }, this.me), 'rate_limited', 'Local published list storage is full');
     if (parts.details && filterListView(this.sql, detailsRow).detailsPending) {
       this.send(parts.details);
       requireThat(!filterListView(this.sql, detailsRow).detailsPending, 'rate_limited', 'The signed filter details were not accepted locally');
@@ -527,16 +631,42 @@ export class PublicEvents {
 
   #syncing = new Map();
 
-  #subscription(job) {
-    const result = this.#subscriptions.then(job);
-    this.#subscriptions = result.catch(() => {});
-    return result;
+  #queueSubscription(id) {
+    const current = this.#syncing.get(id);
+    if (current) { current.revision++; return; }
+    const job = { revision: 0 };
+    job.work = this.#subscriptions.then(async () => {
+      let revision;
+      do {
+        revision = job.revision;
+        await this.#syncCommunity(id, () => revision === job.revision);
+      } while (revision !== job.revision);
+    }).catch(this.log ?? (() => {})).finally(() => {
+      this.#syncing.delete(id);
+      this.#syncDeletedCommunities();
+    });
+    this.#syncing.set(id, job);
+    this.#subscriptions = job.work;
   }
 
-  settle() { return this.#subscriptions; }
+  #syncDeletedCommunities() {
+    const rows = this.sql(`SELECT c.id FROM rocket_communities c JOIN rocket_community_state s USING(id)
+      WHERE c.joined=1 AND s.deleted=1 LIMIT 20`).all();
+    for (const { id } of rows) {
+      if (!this.#syncing.has(id) && this.#syncing.size >= COMMUNITY_JOBS) continue;
+      this.sql('UPDATE rocket_communities SET joined=0 WHERE id=?').run(id);
+      this.#queueSubscription(id);
+    }
+  }
+
+  async settle() {
+    let tail;
+    do { tail = this.#subscriptions; await tail; } while (tail !== this.#subscriptions);
+  }
 
   createCommunity({ name, description, moderators = [] }) {
     this.#subscriptionRoom();
+    requireThat(this.#syncing.size < COMMUNITY_JOBS, 'rate_limited', 'Community subscription queue is full');
     const nonce = randomUUID();
     const id = communityId(this.me, nonce);
     this.send({ kind: 'community', id, nonce, name, ...(description && { description }), moderators });
@@ -554,16 +684,15 @@ export class PublicEvents {
     requireThat(row && !this.blocked(row.key), 'not_found', 'Unknown community');
     if (!!row.joined === !leave) return { joined: !leave };
     if (!leave) this.#subscriptionRoom();
+    requireThat(this.#syncing.has(id) || this.#syncing.size < COMMUNITY_JOBS, 'rate_limited', 'Community subscription queue is full');
     this.sql('UPDATE rocket_communities SET joined=? WHERE id=?').run(+!leave, id);
     this.changed('communities', 'feed');
-    const work = this.#subscription(() => this.#syncCommunity(id)).catch(this.log ?? (() => {}));
-    this.#syncing.set(id, work);
-    work.finally(() => { if (this.#syncing.get(id) === work) this.#syncing.delete(id); });
+    this.#queueSubscription(id);
     return { joined: !leave };
   }
 
   /** Resolves once a just-made join or leave of this community reached the network (posting right after joining). */
-  communityReady(id) { return id ? this.#syncing.get(id) ?? Promise.resolve() : Promise.resolve(); }
+  communityReady(id) { return id ? this.#syncing.get(id)?.work ?? Promise.resolve() : Promise.resolve(); }
 
 
   #subscriptionRoom() {
@@ -572,14 +701,14 @@ export class PublicEvents {
   }
 
   /** Bring the network subscription in line with the saved choice (runs in the subscription queue). */
-  async #syncCommunity(id) {
+  async #syncCommunity(id, current) {
     const channel = COMMUNITY + id;
     if (!this.communityRow(id)?.joined) return this.network.leave(channel);
     const joined = await this.network.join(channel);
     const row = this.communityRow(id);
     if (joined && row?.joined) return this.network.requestCommunity(channel);
     if (joined) return this.network.leave(channel);
-    if (row?.joined) {
+    if (row?.joined && current()) {
       this.sql('UPDATE rocket_communities SET joined=0 WHERE id=?').run(id);
       this.changed('communities', 'feed');
     }

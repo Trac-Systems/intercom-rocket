@@ -133,4 +133,10 @@ export const migrations = [{
   up(db) {
     db.exec('CREATE INDEX social_posts_author_time ON posts(key,ts DESC,id DESC)');
   }
+}, {
+  id: 'social-011',
+  up(db) {
+    db.exec(`ALTER TABLE social_contacts ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE social_contacts ADD COLUMN direct INTEGER NOT NULL DEFAULT 0;`);
+  }
 }];

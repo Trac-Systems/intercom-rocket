@@ -3,6 +3,7 @@
 // next slot: a random minute inside one of the day's equal parts of the owner's time window, so posts never land at
 // the same minute and never more often than the owner chose. Replies are not scheduled.
 import { createHash } from 'node:crypto';
+import { readPage } from './pagination.js';
 import { DAY, iso, requireThat } from './shared.js';
 
 const MINUTE = 60_000;
@@ -24,13 +25,24 @@ const minutes = value => {
 };
 
 const formatters = new Map();
-function localParts(ts, timeZone) {
-  let format = formatters.get(timeZone);
+const FORMATTER_LIMIT = 32;
+function formatter(timeZone) {
+  let name = timeZone;
+  let format = formatters.get(name);
   if (!format) {
-    format = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', weekday: 'short' });
-    formatters.set(timeZone, format);
+    const candidate = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short' });
+    name = candidate.resolvedOptions().timeZone;
+    format = formatters.get(name) ?? candidate;
   }
+  formatters.delete(name);
+  if (formatters.size >= FORMATTER_LIMIT) formatters.delete(formatters.keys().next().value);
+  formatters.set(name, format);
+  return format;
+}
+
+function localParts(ts, timeZone) {
+  const format = formatter(timeZone);
   const parts = Object.fromEntries(format.formatToParts(new Date(ts)).map(part => [part.type, part.value]));
   return { y: +parts.year, m: +parts.month, d: +parts.day, minute: +parts.hour * 60 + +parts.minute, weekday: WEEKDAYS.indexOf(parts.weekday) };
 }
@@ -189,23 +201,24 @@ export class Posting {
   }
 
   /** Recent scheduled posts with their engagement, so the agent and owner see what lands. */
-  results(limit = 10) {
+  results() {
     const rows = this.sql(`SELECT ts,details FROM rocket_agent_activity WHERE agent='default' AND action IN ('post','quote')
-      ORDER BY ts DESC,sequence DESC LIMIT ?`).all(limit);
-    return rows.map(row => {
+      ORDER BY ts DESC,sequence DESC`).iterate();
+    return readPage(rows, 10, row => {
       const { post } = JSON.parse(row.details);
       const value = post && this.post(post);
       return value ? { key: value.key, id: value.id, at: value.at, untrustedText: value.untrustedText,
         likes: value.likes ?? 0, replies: value.replies ?? 0, reposts: value.reposts ?? 0 } : null;
-    }).filter(Boolean);
+    });
   }
 
   read(followers = null) {
     const plan = this.plan();
     const { queue, published, askedVersion, ...visible } = plan;
+    const { items: recent, more: recentMore } = this.results();
     return { ...visible, ...this.status(plan), examples: INTEREST_EXAMPLES, ...(followers !== null && { followers }),
       queuedPost: queue ? { at: iso(queue.at), text: queue.text, ...(queue.quote && { quote: queue.quote }) } : null,
-      recent: this.results() };
+      recent, recentMore };
   }
 
   /** Owner answers and plan edits. Turning posting on needs the owner's explicit yes. */
@@ -224,6 +237,7 @@ export class Posting {
     if (args.schedule) {
       const next = { ...plan.schedule, ...args.schedule };
       requireThat(validTimeZone(next.timeZone), 'invalid_argument', 'Unknown time zone');
+      next.timeZone = formatter(next.timeZone).resolvedOptions().timeZone;
       next.days = [...new Set(next.days)].sort();
       requireThat(next.days.length > 0, 'invalid_argument', 'Choose at least one day');
       plan.schedule = next;
