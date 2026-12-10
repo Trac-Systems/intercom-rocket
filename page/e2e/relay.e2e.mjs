@@ -684,3 +684,64 @@ test('Copy link inside the Relay room puts the link on the clipboard (AgentHub f
   assert.ok(await pg.getByText('Link copied').isVisible());
   await close();
 });
+
+test('tips: Settings → Relays saves a TNK address and label (node errors inline); the host chip opens address, QR and Copy', async () => {
+  const { pg, ids, w, close } = await fresh();
+  const mara = w.relayTips.get(w.accounts.find((a) => a.handle === 'mara').key);
+  await go(pg, 'settings/relays');
+  await pg.locator('.tip-set').scrollIntoViewIfNeeded();
+  assert.equal(await pg.getByRole('button', { name: 'Save', exact: true }).isDisabled(), true, 'nothing to save yet');
+  assert.equal(await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).count(), 0);
+  // The preview follows the label.
+  await pg.getByRole('radio', { name: 'Send TNK' }).click();
+  assert.equal((await pg.locator('.tip-chip.demo').innerText()).trim(), 'Send TNK');
+  await pg.fill('#rs-tip', 'trac1nope');
+  await pg.getByRole('button', { name: 'Save', exact: true }).click();
+  await pg.waitForSelector('#rs-tip-err >> text=Not a Trac mainnet address');
+  assert.equal(await pg.locator('#rs-tip').getAttribute('aria-invalid'), 'true');
+  assert.equal(w.relaySettings.tip, null);
+  const mine = 'trac1' + 'q'.repeat(58);
+  await pg.fill('#rs-tip', mine);
+  assert.equal(await pg.locator('#rs-tip-err').count(), 0, 'typing clears the error');
+  await pg.getByRole('radio', { name: 'Buy me a coffee' }).click();
+  await pg.getByRole('button', { name: 'Save', exact: true }).click();
+  await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).waitFor();
+  assert.deepEqual(w.relaySettings.tip, { address: mine, label: 'coffee' });
+
+  // A host with a tip address: the chip on their avatar; the popover has the address, a QR code and Copy.
+  await pg.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await pg.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); });
+  await join(pg, ids.voice);
+  const host = pg.locator('.vgrid .rtile').first();
+  assert.equal((await host.locator('.tip-chip').innerText()).trim(), 'Buy me a coffee');
+  assert.equal(await pg.locator('.room-d .tip-chip').count(), 1, 'only the host has a chip');
+  await host.locator('.tip-chip').click();
+  await pg.waitForSelector('.tip-pop .tip-qr path');
+  assert.equal(await pg.locator('.tip-pop .tip-addr').getAttribute('title'), mara.address);
+  assert.match(await pg.locator('.tip-pop code').innerText(), /^trac1\w{5}…\w{8}$/);
+  await pg.getByRole('button', { name: 'Copy address' }).click();
+  await pg.waitForTimeout(300);
+  assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), mara.address);
+  assert.ok(await pg.getByText('Address copied').isVisible());
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.tip-pop', { state: 'detached' });
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.dock');
+  // No tip address, no chip (private room host).
+  await join(pg, ids.priv);
+  assert.equal(await pg.locator('.room-d .tip-chip').count(), 0);
+  await pg.keyboard.press('Escape');
+  await pg.waitForSelector('.dock');
+  // Video: the chip sits on the host's video tile.
+  await join(pg, ids.video);
+  await pg.waitForSelector('.vidgrid .vt .tip-chip >> text=Tip me');
+
+  // Remove.
+  await pg.keyboard.press('Escape');
+  await go(pg, 'settings/relays');
+  await pg.locator('.tip-set').getByRole('button', { name: 'Remove' }).click();
+  await pg.waitForFunction(() => document.querySelector('#rs-tip')?.value === '');
+  assert.equal(w.relaySettings.tip, null);
+  assert.deepEqual(pg.errors.filter((e) => !/400/.test(e)), []);
+  await close();
+});

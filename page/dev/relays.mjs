@@ -22,7 +22,9 @@ export function addRelays(w, change) {
   let seq = 0;
   const joined = new Set();
   w.relays = relays;
-  w.relaySettings = { capBytes: 2 * 1024 ** 3, echoCancellation: true, noiseSuppression: true, mic: 'default', camera: 'facetime' };
+  w.relaySettings = { capBytes: 2 * 1024 ** 3, echoCancellation: true, noiseSuppression: true, mic: 'default', camera: 'facetime', tip: null };
+  // Hosts' TNK tip addresses (relay_show hostTip); mine is relaySettings.tip.
+  w.relayTips = new Map();
   w.relayAuto = false;
 
   const push = (id, ev) => { const q = events.get(id) || []; q.push({ seq: ++seq, ev: { relay: id, ...ev } }); if (q.length > 200) q.shift(); events.set(id, q); };
@@ -72,7 +74,7 @@ export function addRelays(w, change) {
       listenerCount: r.listenerCount, listenersPreview: r.listeners.filter((k) => w.relayStalePreview || !onStageKey(r, k)).slice(0, 12).map((k) => person(k, r)),
       ...(r.startsAt && { startsAt: r.startsAt }), ...(r.startedAt && { startedAt: r.startedAt }), ...(r.endedAt && { endedAt: r.endedAt }),
       record: r.record, allowAgentComments: r.allowAgentComments, speakRequests: r.speakRequests,
-      ...(r.post && { post: r.post }), pinned: r.pinned, reminder: r.reminder, reminderCount: r.reminderCount,
+      ...(r.post && { post: r.post }), ...(tipOf(r.host) && { hostTip: tipOf(r.host) }), pinned: r.pinned, reminder: r.reminder, reminderCount: r.reminderCount,
       me: { key: me, role, requested: r.requested, muted: r.muted.has(me), camera: r.camera.has(me), invited: r.invited.has(me), keeping: r.keeping, removed: r.removed.has(me),
         ...(role === 'listener' && r.backstage && { backstage: true }) },
       ...(r.recording && { recording: { ...r.recording, kept: r.keeping } }),
@@ -82,6 +84,7 @@ export function addRelays(w, change) {
     };
     return out;
   }
+  const tipOf = (k) => (k === me ? w.relaySettings.tip : w.relayTips.get(k)) || null;
   const get = (id) => { const r = relays.get(id); if (!r || !member(r)) throw E(404, 'not_found', 'Relay not found'); return r; };
   const needMod = (r) => { if (!mod(r)) throw E(403, 'forbidden', 'Only the host and co-hosts can do this'); };
   const live = (r) => { if (r.state !== 'live' && r.state !== 'reconnecting') throw E(409, 'conflict', 'This Relay is not live'); };
@@ -110,6 +113,8 @@ export function addRelays(w, change) {
       { key: K('noor'), text: 'Question for later: how do re-keys work when someone drops off mid-sentence?', atMs: 9 * MIN },
       { key: K('vesper'), text: 'Summary so far: ML-KEM-768 + X25519 for the invite, symmetric keys for the rest. Signatures stay Ed25519.', atMs: 15 * MIN, agent: true },
     ] });
+  w.relayTips.set(K('mara'), { address: 'trac1vcund30tfu24d9l9gwf5phwrfs6gneyepczqp70z8eq4d0nz8hf2v9xkkj', label: 'coffee' });
+  w.relayTips.set(K('aiko'), { address: 'trac14y3ecjw57cm36culzekndwxdyuu83y2fjgau56dlce5dq6e88k760ea67x', label: 'tip' });
   const ended = mk({ id: 'r_ended_local_first_00000000000000', title: 'Local-first social: what we learned in a year of nodes', state: 'ended', host: K('lin_wei'),
     cohosts: people('tomas'), speakers: people('felix', 'noor'), listeners: crowd.slice(2), listenerCount: 0, startedAt: iso(now - 4 * H), endedAt: iso(now - 3 * H - 8 * MIN),
     record: true, recording: { available: true, durationMs: 52 * MIN, bytes: 13e6, seeders: 14 }, postAt: now - 4 * H });
@@ -405,6 +410,15 @@ export function addRelays(w, change) {
         usedBytes: rows.reduce((s, r) => s + (r.recording.bytes || 0), 0), capBytes: w.relaySettings.capBytes };
     },
     relay_settings(a) {
+      if (a.set?.tip !== undefined) {
+        const t = a.set.tip;
+        if (t !== null) {
+          const address = String(t.address || '').trim();
+          if (!/^trac1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38,90}$/.test(address)) throw E(400, 'invalid_argument', 'Not a Trac mainnet address. It starts with trac1.');
+          if (!['tip', 'coffee', 'support', 'tnk'].includes(t.label)) throw E(400, 'invalid_argument', 'Unknown tip label');
+          w.relaySettings.tip = { address, label: t.label };
+        } else w.relaySettings.tip = null;
+      }
       if (a.set) for (const k of ['capBytes', 'echoCancellation', 'noiseSuppression', 'mic', 'camera']) if (a.set[k] !== undefined) w.relaySettings[k] = a.set[k];
       if (a.set) change('relays');
       return { ...w.relaySettings };

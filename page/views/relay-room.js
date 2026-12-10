@@ -1,14 +1,15 @@
 // Relays: the room sheet (voice and video), host controls, people, comments, private info, the dock (mini player)
 import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // and local reminders. One Relay at a time (relay-store.js).
-import { html, useApp, useState, useEffect, useRef, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useRef, useMemo, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
 import { pickDevices, BoundedSet } from '../lib/bounded.js';
-import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref, reactionImg, burstOrigin, burstDx, toggleCommentReaction, applyCommentReaction } from '../lib/relay-format.js';
+import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref, reactionImg, burstOrigin, burstDx, toggleCommentReaction, applyCommentReaction, tipLabel, tipIcon, middle } from '../lib/relay-format.js';
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive, reactComment } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
 import { Rich } from './post.js';
-import { ShareButton, copyLink } from './share.js';
+import { ShareButton, copyLink, copyText } from './share.js';
+import { qrEncode, qrPath } from '../vendor/qr.js';
 import { shareInfo } from '../lib/share-link.js';
 
 const nameOf = (p) => sharedName(p, { atHandle: true });
@@ -319,7 +320,7 @@ function VoiceGrid({ r }) {
   return html`<div class="vgrid" role="list" aria-label="Speakers">${people.map((p) => html`<${Tile} key=${p.key} r=${r} p=${p}/>`)}</div>`;
 }
 
-function Tile({ r, p, size = 64 }) {
+function Tile({ r, p, size = 64, tip = true }) {
   const { me } = useApp();
   const s = useSession();
   const ring = useLevelRef(p.key);
@@ -331,6 +332,7 @@ function Tile({ r, p, size = 64 }) {
         <${Avatar} p=${p} size=${size}/>
       <//>
       ${muted && html`<span class="t-mute" aria-hidden="true"><${Icon} n="micoff"/></span>`}
+      ${tip && p.role === 'host' && html`<${HostTip} r=${r}/>`}
     </div>
     <span class="t-name clamp">${mine ? 'You' : nameOf(p)}${p.authorKind === 'agent' ? '' : ''}</span>
     <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>
@@ -355,7 +357,7 @@ function VideoGrid({ r }) {
   }, [speaking.join(','), cams.join(',')]);
   return html`<div class=${'vidgrid' + (active && !sharing ? ' has-main' : '')} role="list" aria-label="Speakers">${people.map((p) => camOn(p)
     ? html`<${VideoTile} key=${p.key} r=${r} p=${p} main=${!sharing && p.key === active}/>`
-    : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${40}/></div>`)}</div>`;
+    : html`<div key=${p.key} class="vt off"><${Tile} r=${r} p=${p} size=${40} tip=${false}/>${p.role === 'host' && html`<${HostTip} r=${r}/>`}</div>`)}</div>`;
 }
 
 /** True while this person's video is arriving (new frames in the last second or so); my own preview always draws. */
@@ -392,6 +394,34 @@ function VideoTile({ r, p, main }) {
     ${!live && html`<div class="vt-wait"><${Avatar} p=${p} size=${56}/></div>`}
     <div class="vt-cap"><${PersonMenu} r=${r} p=${p} cls="vt-name" label=${`${nameOf(p)}, ${ROLE_LABEL[p.role]}`}><span class="clamp">${mine ? 'You' : nameOf(p)}</span><//>
       <span class=${'t-role r-' + p.role}>${ROLE_LABEL[p.role]}</span>${muted && html`<${Icon} n="micoff"/>`}</div>
+    ${p.role === 'host' && html`<${HostTip} r=${r}/>`}
+  </div>`;
+}
+
+/* ---------- tips (TNK) ---------- */
+/** The chip itself (also the preview in Settings → Relays). */
+export const TipChip = ({ label }) => html`<${Icon} n=${tipIcon(label)}/><span>${tipLabel(label)}</span>`;
+
+/** On the host's avatar or video: their TNK address with Copy and a QR code. Only when the host set one; Rocket
+ * moves no money, the listener pays from their own wallet. */
+function HostTip({ r }) {
+  const t = r.hostTip;
+  if (!t?.address) return null;
+  const who = nameOf(r.host);
+  return html`<${Pop} label=${tipLabel(t.label) + ': ' + who + '’s TNK address'} tip=${'Send TNK to ' + who + ' from your wallet'} cls="tip-chip" pcls="tip-pop" start
+      btn=${html`<${TipChip} label=${t.label}/>`}>${() => html`<${TipCard} t=${t} who=${who}/>`}<//>`;
+}
+
+function TipCard({ t, who }) {
+  const qr = useMemo(() => { try { return qrEncode(t.address, 'M'); } catch { return null; } }, [t.address]);
+  const n = qr ? qr.size + 4 : 0;
+  const copy = async () => toast((await copyText(t.address)) ? 'Address copied' : 'Could not copy the address');
+  return html`<div class="tip-card">
+    <b class="clamp">${tipLabel(t.label)} · ${who}</b>
+    ${qr && html`<svg class="tip-qr" viewBox=${`0 0 ${n} ${n}`} role="img" aria-label="QR code of the TNK address" shape-rendering="crispEdges">
+      <rect width=${n} height=${n} fill="#fff"/><path d=${qrPath(qr, 2)} fill="#000"/></svg>`}
+    <div class="tip-addr" title=${t.address}><span class="muted sm">TNK</span><code>${middle(t.address, 10, 8)}</code></div>
+    <button class="btn primary sm" onClick=${copy}><${Icon} n="copy"/>Copy address</button>
   </div>`;
 }
 
