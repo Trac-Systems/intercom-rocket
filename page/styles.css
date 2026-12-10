@@ -1044,6 +1044,8 @@ body:has(.dock) main { padding-bottom: 96px; }
 @media (max-width: 700px) {
   .room-d, .room-d.with-panel { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
   .rcom { position: absolute; inset: 0; z-index: 3; width: auto; border: 0; }
+  /* The comments cover the stage here: no reactions floating over them. */
+  .room-d.with-panel .burst-layer { visibility: hidden; }
   .room-t { font-size: 20px; padding: 2px 16px 6px; }
   .room-body { padding: 8px 14px 20px; }
   .vgrid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }

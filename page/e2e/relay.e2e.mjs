@@ -259,6 +259,18 @@ test('reactions rise from the reactor: a listener from their avatar, a hidden li
   }
 });
 
+test('a reaction picture that fails to load falls back to the text emoji', async () => {
+  const { pg, ids, dev, close } = await fresh();
+  await pg.route('**/assets/emoji/fire.png', (r) => r.abort());
+  await join(pg, ids.voice);
+  await pg.waitForTimeout(400);
+  dev.react(ids.voice, 'mara', '🔥');
+  await pg.waitForSelector('.burst span.remoji >> text=🔥');
+  dev.react(ids.voice, 'mara', '💯');
+  await pg.waitForSelector('.burst img.remoji[alt="💯"]');
+  await close();
+});
+
 test('reactions on comments: chips with counts, mine highlighted, toggle, react from the comment, live from others', async () => {
   const { pg, ids, w, dev, close } = await fresh();
   await join(pg, ids.voice);
