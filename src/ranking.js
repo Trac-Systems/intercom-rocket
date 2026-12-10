@@ -8,6 +8,8 @@ export const WEIGHTS = Object.freeze({
 const AGE = 48 * 60 * 60_000;
 const CANDIDATES = 300;
 const TELEPORT = 0.2;
+// min(4, log2(1 + n)) without SQLite math functions: Node 22.13's bundled SQLite has no log2. The value reaches 4 at n = 15.
+const ENGAGEMENT_LOG = `CASE ${Array.from({ length: 14 }, (_, i) => `WHEN e.n<=${i + 1} THEN ${Math.log2(i + 2)}`).join(' ')} ELSE 4.0 END`;
 
 function trustFrom(edges, seeds) {
   const outgoing = new Map();
@@ -250,7 +252,7 @@ export class Ranking {
     ), engagement AS (
       SELECT key,count(*) AS n FROM received GROUP BY key
     ), active AS (
-      SELECT p.key,min(count(DISTINCT p.ts/86400000),7)/7.0*min(4,log2(1+e.n)) AS score
+      SELECT p.key,min(count(DISTINCT p.ts/86400000),7)/7.0*${ENGAGEMENT_LOG} AS score
       FROM social_visible_posts p JOIN engagement e USING(key) WHERE p.ts>=? AND p.t='post' GROUP BY p.key
     ), top AS (
       SELECT key,score FROM active ORDER BY score DESC,key LIMIT 50
