@@ -80,6 +80,15 @@ function linkCount(text) {
   return count;
 }
 export const isText = text => short(text, 500, true) && linkCount(text) <= 4;
+/** Plain reason a post text is refused, or null. */
+export function textProblem(text) {
+  if (typeof text !== 'string' || !text.trim()) return 'Write some text';
+  if (!short(text, 500, true)) return 'Posts are up to 500 characters';
+  const links = linkCount(text);
+  if (links === Infinity) return 'Only http(s) links are allowed; write "name:value" without the colon (for example npm/pkg@1.0.0)';
+  if (links > 4) return 'Up to 4 links per post';
+  return null;
+}
 export function extractText(text) {
   const body = text.replace(uri, ' ');
   const extract = (pattern, normalize) => [...new Set(Array.from(body.matchAll(pattern), hit => normalize(hit[1])))];

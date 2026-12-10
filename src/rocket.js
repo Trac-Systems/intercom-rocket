@@ -158,7 +158,7 @@ class RocketService extends EventEmitter {
       ownPosts: limit => this.social.timeline({ scope: 'profile', key: this.me, limit, includeReplies: false })
         .map(row => gatorPost(row, this.me)),
       publish: async (args, caller) => {
-        this.permit(caller, 'posting');
+        this.permit(caller, 'posting', 'feed_post', args);
         return this.publish(args, caller);
       } });
     this.baseTools = new Map(tools.map(tool => [tool.name, tool.call.bind(tool)]));
@@ -289,13 +289,27 @@ class RocketService extends EventEmitter {
     return updated;
   }
 
-  permit(caller, kind) {
+  // Whether a posting action stays inside the allowed communities: a new community post names one, and actions on an
+  // existing post (reply, like, repost, edit, delete, vote, note) target a post whose channel is one of them.
+  #inCommunities(name, args, allowed) {
+    const ids = new Set(allowed);
+    if (name === 'feed_post') return typeof args?.community === 'string' && ids.has(args.community);
+    if (typeof args?.key !== 'string' || typeof args?.id !== 'string') return false;
+    const row = this.sql('SELECT channel FROM rocket_extra_posts WHERE key=? AND id=?').get(args.key, args.id);
+    return typeof row?.channel === 'string' && row.channel.startsWith(COMMUNITY) && ids.has(row.channel.slice(COMMUNITY.length));
+  }
+
+  permit(caller, kind, name, args) {
     const permissions = this.#currentRules();
     const rules = caller.kind === 'agent' ? permissions.agents : permissions.apps;
     const rule = caller.kind === 'owner' ? { posting: true, replies: true, follows: true, dm: true, postsPerHour: 240, dmsPerHour: 240 } :
       Object.hasOwn(rules, caller.id) ? rules[caller.id] : {};
     const actions = { posting: 'Posting', replies: 'Replying', follows: 'Following', dm: 'Direct messaging' };
     requireThat(rule[kind] === true, 'forbidden', actions[kind] + ' is off for this caller');
+    if (caller.kind !== 'owner' && (kind === 'posting' || kind === 'replies') && Array.isArray(rule.communities) && rule.communities.length) {
+      requireThat(this.#inCommunities(name, args, rule.communities), 'forbidden',
+        'This caller may post only in ' + (rule.communities.length === 1 ? 'one community' : rule.communities.length + ' communities'));
+    }
     const max = rule[kind === 'dm' ? 'dmsPerHour' : 'postsPerHour'] ?? 30;
     requireThat(max > 0, 'rate_limited', 'Local hourly action rate reached');
     const hour = Math.floor(this.now() / HOUR);

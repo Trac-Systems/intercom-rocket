@@ -1028,3 +1028,6 @@ body:has(.dock) main { padding-bottom: 96px; }
 .vol-row input { grid-area: r; width: 100%; }
 .vol-n { grid-area: n; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted, inherit); font-size: 13px; }
 .vol .i { width: 16px; height: 16px; padding: 0; border-radius: 0; background: none; }
+.setrow.where { align-items: flex-start; }
+.where-opts { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+.where-opts label { display: flex; gap: 6px; align-items: center; }

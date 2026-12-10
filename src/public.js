@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { nearPostText } from '../packages/social/src/storage.js';
-import { extractText, firstHttpUrl, isLinkCard, isRef, isText, linkCardUrl } from '../packages/social/src/validate.js';
+import { extractText, firstHttpUrl, isLinkCard, isRef, isText, linkCardUrl, textProblem } from '../packages/social/src/validate.js';
 import { COMMUNITY, PUBLIC } from './network.js';
 import { filterDetailsValid, filterListCategory, filterListId, filterListParts, filterListView, preserveFilterDetails,
   receiveFilterDetails } from './filter-lists.js';
@@ -354,6 +354,10 @@ export class PublicEvents {
 
   send(message, channel) {
     const fixture = { from: this.me, ts: this.now() };
+    if (typeof message.text === 'string') {
+      const problem = textProblem(message.text);
+      requireThat(!problem, 'invalid_argument', problem);
+    }
     requireThat(valid({ t: 'rocket_event', v: 1, ...message }, fixture), 'invalid_argument', 'Invalid ' + message.kind);
     const envelope = this.network.send(message, channel);
     requireThat(envelope, 'rate_limited', 'The network did not admit the message');

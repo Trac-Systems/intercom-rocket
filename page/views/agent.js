@@ -86,6 +86,7 @@ function Owner() {
       <div class="card-h"><${Icon} n=${kind === 'agents' ? 'bot' : 'link'}/><b>${name}</b></div>
       ${RULES.map(([k, l, tip]) => html`<div class="setrow" key=${k}>
         <b tabindex="0" data-tip=${tip}>${l}</b><${Switch} on=${r[k] === true} label=${name + ' ' + l} onChange=${(v) => save(kind, name, { [k]: v })}/></div>`)}
+      <${Where} r=${r} label=${name} onSave=${(communities) => save(kind, name, { communities })}/>
       <div class="caps">
         <${Cap} label="Public actions per hour" tip="Posts, replies, reactions and follows share this cap" value=${r.postsPerHour} onSave=${(v) => save(kind, name, { postsPerHour: v })}/>
         <${Cap} label="Messages per hour" value=${r.dmsPerHour} onSave=${(v) => save(kind, name, { dmsPerHour: v })}/>
@@ -96,6 +97,21 @@ function Owner() {
     ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => card('agents', name, r)) : html`<p class="muted pad">No agents yet.</p>`}
     <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that act through Rocket"><${Icon} n="info"/></span></h2>
     ${Object.keys(apps).length ? Object.entries(apps).map(([name, r]) => card('apps', name, r)) : html`<p class="muted pad">No apps yet.</p>`}`;
+}
+
+// Where posts and replies may go: everywhere, or only inside chosen communities (for example Kempt's community).
+function Where({ r, label, onSave }) {
+  const c = useTool('communities', { limit: 100 }, ['communities']);
+  const items = (c.data?.items || []).filter((x) => x.joined);
+  const chosen = Array.isArray(r.communities) ? r.communities : [];
+  if (!(r.posting || r.replies)) return null;
+  const toggle = (id, on) => onSave(on ? [...new Set([...chosen, id])] : chosen.filter((x) => x !== id));
+  return html`<div class="setrow where"><b tabindex="0" data-tip="With communities picked, posts, replies, likes and reposts work only inside them">Where</b>
+    <div class="where-opts">
+      <label class="sm"><input type="radio" name=${'where-' + label} checked=${!chosen.length} onChange=${() => onSave([])}/> Everywhere</label>
+      ${items.map((x) => html`<label class="sm" key=${x.id}><input type="checkbox" checked=${chosen.includes(x.id)} onChange=${(e) => toggle(x.id, e.target.checked)}/> Only in ${x.untrustedName}</label>`)}
+      ${chosen.filter((id) => !items.some((x) => x.id === id)).map((id) => html`<label class="sm muted" key=${id}><input type="checkbox" checked onChange=${() => toggle(id, false)}/> Community ${id.slice(0, 8)}…</label>`)}
+    </div></div>`;
 }
 
 function Cap({ label, tip, value, onSave }) {
