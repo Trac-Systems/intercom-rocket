@@ -20,6 +20,8 @@ const tierOf = layer => layer & (LOW | SHARE_LOW) ? 1 : layer & (HIGH | SHARE_HI
 const frameLimit = layer => layer <= HIGH ? LEGACY_FRAME : MAX_FRAME;
 /** Playback and canvas id of a person's shared screen or sound, next to their camera and voice under their key. */
 const shareId = key => key + '#share';
+// Timestamps waiting to pair with decoder outputs, per audio decoder (the decode queue itself stays under 48).
+const SENT_MAX = 64;
 const AUDIO_DECODE = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 };
 // Shared sound is music or a game: stereo, no voice processing, no DTX.
 const SHARE_AUDIO_CODEC = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 };
@@ -207,6 +209,8 @@ class Playback {
   resetKey(key) {
     for (const id of [key, shareId(key)]) {
       this.videoWait.delete(id);
+      // Per-speaker diagnostics go with the slot: a long Relay with many speakers keeps only the current ones.
+      delete this.videoHold[id]; delete this.videoAt[id]; delete this.videoFrames[id]; delete this.audioFrames[id];
       closeCodec(this.audio.get(id));
       closeCodec(this.video.get(id)?.decoder);
       this.audio.delete(id);
@@ -330,6 +334,12 @@ class Playback {
         return;
       }
       this.audio.set(key, decoder);
+    }
+    // Outputs fell this far behind the inputs (the pairing list is capped at SENT_MAX): start a new decoder instead.
+    if (decoder.sent.length >= SENT_MAX) {
+      closeCodec(decoder);
+      if (this.audio.get(key) === decoder) this.audio.delete(key);
+      return;
     }
     if (decoder.decodeQueueSize < 48) {
       this.audioFrames[key] = (this.audioFrames[key] ?? 0) + 1;

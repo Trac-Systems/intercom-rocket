@@ -3,7 +3,7 @@ import { nameOf as sharedName, handleOf } from '../lib/names.js';
 // and local reminders. One Relay at a time (relay-store.js).
 import { html, useApp, useState, useEffect, useRef, useTool, useAreas, usePage, Icon, Avatar, Pop, Modal, Confirm, Switch, Loading, act, toast, go, Fragment } from '../lib/ui.js';
 import { ago, count, at } from '../lib/format.js';
-import { pickDevices, tail } from '../lib/bounded.js';
+import { pickDevices, BoundedSet } from '../lib/bounded.js';
 import { REACTIONS, ROLE_LABEL, stage, listeners, canModerate, onStage, listening, mediaError, loudest, whenLabel, clock, replayHref } from '../lib/relay-format.js';
 import { useSession, patch, session, useLevelRef, useSpeaking, currentLevels, getEngine, leaveRelay, refresh, setMic, setCamera, setShare, setShareParts, setShareSound, setVolume, setListenVolume, setPip, rememberRec, loadSupport, mergeComments, withLive } from './relay-store.js';
 import { RelayBadges, RelayStartModal, InvitePicker, Faces } from './relay.js';
@@ -706,7 +706,8 @@ function Dock() {
 /** Local reminders: a toast (and a browser notification when allowed) when a Relay I set a reminder for starts. */
 function useReminders() {
   const { api } = useApp();
-  const seen = useRef(new Set());
+  // Bounded: the last 512 reminded Relays (the node keeps 512 reminders).
+  const seen = useRef(new BoundedSet(512));
   useEffect(() => {
     let stop = false;
     const check = async () => {

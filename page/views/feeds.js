@@ -10,23 +10,31 @@ import { profileOf } from '../lib/accounts.js';
 import { ShareButton, copyText } from './share.js';
 import { LiveBar } from './relay.js';
 import { groupReposts } from '../lib/group.js';
+import { BoundedSet, chunks } from '../lib/bounded.js';
 
 const pkey = (p) => p.key + '/' + p.id + (p.kind === 'repost' ? '/r' : '');
 
-/** Seen-acknowledgement batching for For You (feed_seen). */
+/** Seen-acknowledgement batching for For You (feed_seen). Bounded: at most SEEN_QUEUE waiting (the oldest give way),
+ * sent in requests of up to 100 (the tool's limit), and the last SEEN_SENT sent refs remembered. */
+const SEEN_QUEUE = 200, SEEN_SENT = 1000;
 function useSeen(on) {
   const { api } = useApp();
-  const q = useRef(new Map()), sent = useRef(new Set()), t = useRef(0);
+  const q = useRef(new Map()), sent = useRef(new BoundedSet(SEEN_SENT)), t = useRef(0);
   return (posts) => {
     if (!on) return;
-    for (const p of posts) { const k = p.key + '/' + p.id; if (!sent.current.has(k)) q.current.set(k, { key: p.key, id: p.id }); }
+    for (const p of posts) {
+      const k = p.key + '/' + p.id;
+      if (sent.current.has(k)) continue;
+      q.current.delete(k); q.current.set(k, { key: p.key, id: p.id });
+      if (q.current.size > SEEN_QUEUE) q.current.delete(q.current.keys().next().value);
+    }
     clearTimeout(t.current);
     t.current = setTimeout(() => {
       const list = [...q.current.values()];
       q.current.clear();
       if (!list.length) return;
       for (const p of list) sent.current.add(p.key + '/' + p.id);
-      api.tool('feed_seen', { posts: list }).catch(() => {});
+      for (const posts of chunks(list, 100)) api.tool('feed_seen', { posts }).catch(() => {});
     }, 1500);
   };
 }
@@ -56,7 +64,8 @@ export function Feed({ args, empty, label = 'Posts', top, exclude, filter }) {
     ${f.pending && html`<button class="newposts" onClick=${takeNew}><${Icon} n="up"/>New posts</button>`}
     ${rows.length ? html`<${VList} items=${rows} keyOf=${pkey} label=${label} onEnd=${ranked ? undefined : f.more} onVisible=${seen} row=${(p) => html`<${Post} post=${p}/>`}/>`
       : thin ? null : html`<${Empty} ...${empty}/>`}
-    ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
+    ${!ranked && !f.done && f.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}
+    ${f.capped && html`<p class="muted sm pad end-note">That’s the newest ${f.rows.length} here. Older ones stay on your node.</p>`}`;
 }
 
 const TABS = [['for_you', 'For you'], ['following', 'Following'], ['latest', 'Latest']];

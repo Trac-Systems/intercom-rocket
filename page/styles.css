@@ -1063,3 +1063,4 @@ body:has(.dock) main { padding-bottom: 96px; }
 .dev-pick .find { max-width: 240px; }
 .menu .find { margin: 4px 8px 6px; width: calc(100% - 16px); }
 .rcom-pg { display: flex; justify-content: center; gap: 8px; padding: 8px 0; }
+.end-note { text-align: center; padding: 18px 16px 28px; }

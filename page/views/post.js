@@ -2,6 +2,7 @@
 import { html, useApp, useState, useRef, useEffect, useTool, useAreas, invalidate, gone, Icon, Avatar, Pop, Modal, Confirm, act, toast, go, postHref, profileHref, enc } from '../lib/ui.js';
 import { tokens, safeUrl, urlLabel, ago, stamp, count, at, canEdit, MAX_POST, ms, writtenBy } from '../lib/format.js';
 import { firstUrl } from '../lib/accounts.js';
+import { LRU } from '../lib/bounded.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote, fit } from './emoji.js';
 import { ShareButton } from './share.js';
 import { RelayCard, RelayButton } from './relay.js';
@@ -442,8 +443,9 @@ function MediaCard({ card, media, url, site, title, onRemove }) {
   </div>`;
 }
 
-// Composer previews: one `link_preview` per URL per page load.
-const PREVIEWS = new Map();
+// Composer previews: one `link_preview` per URL, the last PREVIEWS_MAX URLs for PREVIEW_TTL (then asked again).
+const PREVIEWS_MAX = 100, PREVIEW_TTL = 10 * 60e3;
+const PREVIEWS = new LRU(PREVIEWS_MAX, { ttl: PREVIEW_TTL });
 function useLinkPreview(text, on) {
   const { api } = useApp();
   const url = on ? firstUrl(text) : null;

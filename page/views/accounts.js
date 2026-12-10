@@ -213,5 +213,6 @@ export function Follows({ keyHex, dir }) {
     ${l.loading ? html`<${Loading}/>` : l.error && !l.rows.length ? html`<${Err} e=${l.error} retry=${l.reload}/>` : l.rows.length
       ? html`<${VList} items=${l.rows} keyOf=${(a) => a.key} estimate=${84} label=${dir === 'followers' ? 'Followers' : 'Following'} onEnd=${l.more} row=${(a) => html`<${Account} p=${a}/>`}/>`
       : html`<${Empty} ...${empty}/>`}
-    ${!l.loading && !l.done && l.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}`;
+    ${!l.loading && !l.done && l.rows.length > 0 && html`<div class="more-loader"><${Loading}/></div>`}
+    ${l.capped && html`<p class="muted sm pad end-note">That’s the first ${l.rows.length} accounts here.</p>`}`;
 }

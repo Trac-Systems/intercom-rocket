@@ -6,6 +6,7 @@ import { nameOf } from './post.js';
 import { EmojiButton, useInsert, useDropPaste, FileNote } from './emoji.js';
 import { ago, at, stamp, ms, canEditDm, canDeleteDm } from '../lib/format.js';
 import { groupNotes } from '../lib/group.js';
+import { LRU, chunks } from '../lib/bounded.js';
 import { relayNote, whenLabel } from '../lib/relay-format.js';
 import { joinRelay, useRelaySupport } from './relay-store.js';
 
@@ -44,13 +45,29 @@ function Note({ n, mine }) {
 /* ---------- Relay notifications (relay_invite, relay_reminder) ---------- */
 // relay_show results shared by rows (the list is virtual: rows mount and unmount while scrolling). Dropped when the
 // `relays` area changes, then re-read once per Relay.
-const relayRows = new Map();
+// Bounded: RELAY_ROWS results (a missing Relay is retried after a minute), RELAY_PARALLEL reads at once, and at most
+// RELAY_WAITING waiting (the oldest give way; their rows read again when they mount).
+const RELAY_ROWS = 200, RELAY_PARALLEL = 8, RELAY_WAITING = 32, GONE_TTL = 60e3;
+const relayRows = new LRU(RELAY_ROWS);
 const relayReads = new Map();
+const relayWait = [];
+let relayBusy = 0;
+function pumpRelays() {
+  while (relayBusy < RELAY_PARALLEL && relayWait.length) {
+    const job = relayWait.shift();
+    relayBusy++;
+    job.run().then(job.done, () => job.done(null)).finally(() => { relayBusy--; pumpRelays(); });
+  }
+}
 function readRelay(api, id) {
   if (!relayReads.has(id)) {
-    relayReads.set(id, api.tool('relay_show', { id }).then((d) => ({ relay: d.relay || null, gone: !d.relay }),
-      (e) => (e?.code === 'not_found' || e?.status === 404 ? { relay: null, gone: true } : null))
-      .then((v) => { relayReads.delete(id); if (v) relayRows.set(id, v); return v; }));
+    const p = new Promise((done) => {
+      relayWait.push({ id, done, run: () => api.tool('relay_show', { id }).then((d) => ({ relay: d.relay || null, gone: !d.relay }),
+        (e) => (e?.code === 'not_found' || e?.status === 404 ? { relay: null, gone: true } : null)) });
+      while (relayWait.length > RELAY_WAITING) { const old = relayWait.shift(); relayReads.delete(old.id); old.done(null); }
+    }).then((v) => { if (relayReads.get(id) === p) relayReads.delete(id); if (v) relayRows.set(id, v, v.gone ? GONE_TTL : 0); return v; });
+    relayReads.set(id, p);
+    pumpRelays();
   }
   return relayReads.get(id);
 }
@@ -109,10 +126,12 @@ export function Notifications() {
   const sent = useRef(new Set());
   const fresh = useRef(new Set());
   useEffect(() => {
+    // Both sets follow the rows kept (at most ROWS_MAX); read marks go out in requests of up to 100 ids.
+    if (sent.current.size > n.rows.length) { const keep = new Set(n.rows.map((x) => x.id)); for (const s of [sent.current, fresh.current]) for (const id of s) if (!keep.has(id)) s.delete(id); }
     const ids = n.rows.filter((x) => !x.read && !sent.current.has(x.id)).map((x) => x.id);
     if (!ids.length) return;
     for (const id of ids) { sent.current.add(id); fresh.current.add(id); }
-    api.tool('notifications_read', { ids }).catch(() => { for (const id of ids) sent.current.delete(id); });
+    for (const part of chunks(ids, 100)) api.tool('notifications_read', { ids: part }).catch(() => { for (const id of part) sent.current.delete(id); });
   }, [n.rows]);
   const rows = groupNotes(tab === 'mentions' ? n.rows.filter((x) => x.kind === 'mention' || x.kind === 'reply' || x.kind === 'quote') : n.rows)
     .map((g) => (g.read && g.items.some((x) => fresh.current.has(x.id)) ? { ...g, read: false } : g));

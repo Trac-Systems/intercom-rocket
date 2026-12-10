@@ -61,8 +61,8 @@ function ListIndex() {
     ${x.published && html`<span class="badge" tabindex="0" data-tip="Signed and shared on your channel">Published</span>`}</a>`;
   return html`<${Head} title="Lists" right=${html`<button class="btn ghost sm" onClick=${() => setEdit({})}><${Icon} n="plus"/>New list</button>`}/>
     ${l.loading ? html`<${Loading}/>` : l.error ? html`<${Err} e=${l.error} retry=${l.reload}/>` : items.length ? html`
-      ${both && html`<div class="find-row"><div class="seg sm" role="radiogroup" aria-label="Type">${[['feed', 'Timelines', feedAll.length], ['mute', 'Mute lists', muteAll.length]].map(([v, lb, n]) =>
-        html`<button role="radio" aria-checked=${k === v} class=${k === v ? 'on' : ''} onClick=${() => setKind(v)}>${lb} · ${n}</button>`)}</div></div>`}
+      ${both && html`<div class="find-row"><div class="seg sm" role="group" aria-label="Show">${[['feed', 'Timelines', feedAll.length], ['mute', 'Mute lists', muteAll.length]].map(([v, lb, n]) =>
+        html`<button type="button" aria-pressed=${String(k === v)} class=${k === v ? 'on' : ''} onClick=${() => setKind(v)}>${lb} · ${n}</button>`)}</div></div>`}
       ${feed.length > 0 && html`<h2 class="sect">Timelines</h2>${feed.map(row)}`}
       ${mute.length > 0 && html`<h2 class="sect">Mute lists <span class="info" tabindex="0" data-tip="Accounts on these lists are hidden from your views. Publish one so others can subscribe."><${Icon} n="info"/></span></h2>${mute.map(row)}`}
       ${pg.bar}`

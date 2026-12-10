@@ -5,17 +5,28 @@
  * Optimistic follow state. A click sets an override for the key at once; every button for that account reads it.
  * The override stays until the call settled and fresh server data agrees, or is dropped when the call fails.
  */
-export function createFollows() {
-  const over = new Map(); // key → { on, settled }
+export function createFollows({ max = 200, ttl = 10 * 60e3, now = Date.now } = {}) {
+  const over = new Map(); // key → { on, settled, at }
   const subs = new Set();
   const emit = () => { for (const s of subs) s(); };
+  // Bounded: at most `max` overrides (settled ones give way first), and a settled one no view confirmed within `ttl`
+  // is dropped: the server value shows again.
+  const live = (key) => { const o = over.get(key); if (o?.settled && now() - o.at > ttl) { over.delete(key); return undefined; } return o; };
+  const trim = () => {
+    while (over.size > max) {
+      let drop = null;
+      for (const [k, o] of over) if (o.settled) { drop = k; break; }
+      over.delete(drop ?? over.keys().next().value);
+    }
+  };
   return {
     /** Following, by the override if any, else the server value. */
-    get: (key, server) => (over.has(key) ? over.get(key).on : !!server),
+    get: (key, server) => { const o = live(key); return o ? o.on : !!server; },
     /** True while a change for the key is shown but the server has not confirmed it. */
-    has: (key) => over.has(key),
-    set(key, on) { over.set(key, { on, settled: false }); emit(); },
-    settle(key, on) { const o = over.get(key); if (o && o.on === on) o.settled = true; },
+    has: (key) => !!live(key),
+    set(key, on) { over.delete(key); over.set(key, { on, settled: false, at: now() }); trim(); emit(); },
+    settle(key, on) { const o = over.get(key); if (o && o.on === on) { o.settled = true; o.at = now(); } },
+    size: () => over.size,
     /** Fresh server data for the key: drop a settled override it agrees with. */
     seen(key, server) { const o = over.get(key); if (o?.settled && o.on === !!server) { over.delete(key); emit(); } },
     drop(key) { if (over.delete(key)) emit(); },

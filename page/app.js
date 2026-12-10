@@ -13,6 +13,7 @@ import { RelayPage } from './views/relay.js';
 import { RelayHost } from './views/relay-room.js';
 import { Replay } from './views/relay-replay.js';
 import { at } from './lib/format.js';
+import { BoundedSet, mergeProfiles } from './lib/bounded.js';
 import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
 import { rememberRoute, takeRoute, noRoute, PENDING_MS } from './lib/pending.js';
 
@@ -63,6 +64,8 @@ function useNav() {
   return { mode, toggle };
 }
 
+const PROFILES_MAX = 1000, LOOKUPS_SEEN = 1000, LOOKUPS_QUEUED = 200, ASKED_TTL = 5 * 60e3;
+
 function App({ me0 }) {
   const route = useRoute();
   const [me, setMe] = useState(me0);
@@ -81,7 +84,10 @@ function App({ me0 }) {
   // The directory lists only the newest cards. Anyone else shown on the page (an older author, a DM partner, a list
   // member) is loaded on first use: keys are gathered for a moment and read in batches of up to 50, one batch at a
   // time, each key once per page load. Unknown keys simply stay without a card.
-  const lookups = useRef({ queued: [], seen: new Set(), running: false, timer: 0 });
+  // Bounded: PROFILES_MAX cards kept (my own always), the last LOOKUPS_SEEN keys remembered as asked for ASKED_TTL (a
+  // miss, or a card evicted since, is asked again after that), at most LOOKUPS_QUEUED waiting (the oldest give way and
+  // are asked again when shown again).
+  const lookups = useRef({ queued: [], seen: new BoundedSet(LOOKUPS_SEEN, { ttl: ASKED_TTL }), running: false, timer: 0 });
   const pump = useCallback(() => {
     const l = lookups.current;
     if (l.running || !l.queued.length) return;
@@ -90,7 +96,7 @@ function App({ me0 }) {
     api.tool('directory', { keys })
       .then((d) => {
         const found = (d?.accounts || []).filter((p) => keys.includes(p.key));
-        if (found.length) setProfiles((old) => { const m = new Map(old); for (const p of found) m.set(p.key, { ...m.get(p.key), ...p }); return m; });
+        if (found.length) setProfiles((old) => mergeProfiles(old, found, me0?.key, PROFILES_MAX));
       }, () => {})
       .finally(() => { l.running = false; pump(); });
   }, []);
@@ -99,12 +105,13 @@ function App({ me0 }) {
     if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key) || l.seen.has(key)) return;
     l.seen.add(key);
     l.queued.push(key);
+    while (l.queued.length > LOOKUPS_QUEUED) l.seen.delete(l.queued.shift());
     clearTimeout(l.timer);
     l.timer = setTimeout(pump, 30);
   }, [pump]);
   useEffect(() => {
     if (!dir.data) return;
-    setProfiles((old) => { const m = new Map(old); for (const p of dir.data.accounts || []) m.set(p.key, { ...m.get(p.key), ...p }); return m; });
+    setProfiles((old) => mergeProfiles(old, dir.data.accounts || [], me0?.key, PROFILES_MAX));
   }, [dir.data]);
   useEffect(() => api.events((areas) => { invalidate(areas); if (areas.includes('profiles') || areas.includes('*')) reloadMe(); }, setLive), []);
   useEffect(() => {

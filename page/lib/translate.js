@@ -2,6 +2,8 @@
 // The browser's on-device translator when it has one (nothing leaves the computer), otherwise the owner's agent
 // through the `translate` tool (src/translations.js). Pure helpers work in Node for tests.
 
+import { LRU } from './bounded.js';
+
 export const userLang = (nav = globalThis.navigator) => String(nav?.languages?.[0] || nav?.language || 'en');
 export const baseLang = (lang) => String(lang || '').toLowerCase().split('-')[0];
 
@@ -96,7 +98,9 @@ export async function detectLang(text) {
   return lang;
 }
 
-const translators = new Map();
+// Bounded: translators for the last TRANSLATORS_MAX language pairs; an evicted one is released.
+const TRANSLATORS_MAX = 16;
+const translators = new LRU(TRANSLATORS_MAX, { onEvict: (made) => { Promise.resolve(made).then((t) => t?.destroy?.(), () => {}); } });
 /**
  * Translate on this computer, or null when the browser cannot (no translator, unknown source, pair unavailable, or no
  * answer in time). A first use may download the language pair; that keeps going for the next post if it takes longer.

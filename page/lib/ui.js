@@ -5,7 +5,7 @@ import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
 import { hue, initials, ms, errText } from './format.js';
 import { stableMerge } from './accounts.js';
-import { pageOf } from './bounded.js';
+import { pageOf, BoundedSet } from './bounded.js';
 
 export const html = htm.bind(h);
 export { errText };
@@ -55,6 +55,8 @@ export function useTool(op, args, areas = []) {
  * Refresh keeps already loaded pages' length. `stable` (ranked feeds): a refresh keeps the order the reader sees and
  * puts new rows on top (lib/accounts.js stableMerge) instead of re-sorting the list under them.
  */
+/** Rows a paged list keeps in the browser (feeds, notifications, activity, follows): the newest ROWS_MAX, then it stops. */
+export const ROWS_MAX = 500;
 export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), hold = null, stable = false) {
   const { api } = useApp();
   const argKey = JSON.stringify(args);
@@ -71,7 +73,7 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
       (data) => {
         if (my !== seq.current) return;
         const rows = pick(data) || [];
-        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey, { full: rows.length >= want }).filter((r) => !gone.has(r)) : rows, data, error: null, loading: false, done: rows.length < want }));
+        setSt((s) => ({ rows: stable ? stableMerge(s.rows, rows, rowKey, { full: rows.length >= want }).filter((r) => !gone.has(r)).slice(0, ROWS_MAX) : rows, data, error: null, loading: false, done: rows.length < want, capped: false }));
       },
       (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
     );
@@ -89,7 +91,9 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
         const add = pick(data) || [];
         setSt((p) => {
           const have = new Set(p.rows.map(rowKey));
-          return { ...p, rows: p.rows.concat(add.filter((x) => !have.has(rowKey(x)))), done: add.length < LIMIT };
+          const rows = p.rows.concat(add.filter((x) => !have.has(rowKey(x))));
+          const capped = rows.length >= ROWS_MAX;
+          return { ...p, rows: capped ? rows.slice(0, ROWS_MAX) : rows, done: add.length < LIMIT || capped, capped };
         });
       },
       () => { busy.current = false; },
@@ -108,8 +112,10 @@ export function usePaged(op, args, pick, areas = [], cursor = (r) => ms(r.at), h
  * Rows the owner removed on this page (delete, mute, block) leave every list at once, also the ranked feed that keeps
  * rows a truncated refresh did not return. Unmute and unblock take the author back.
  */
+// Bounded: the last GONE_MAX of each (a refresh from the node hides them anyway; this only covers the moment between).
+const GONE_MAX = 500;
 export const gone = {
-  authors: new Set(), posts: new Set(),
+  authors: new BoundedSet(GONE_MAX), posts: new BoundedSet(GONE_MAX),
   has(r) { const t = r.kind === 'repost' && r.target ? r.target : null; return this.authors.has(r.key) || this.posts.has(r.key + '/' + r.id) || (!!t && (this.authors.has(t.key) || this.posts.has(t.key + '/' + t.id))); },
   author(key, on) { if (on) this.authors.add(key); else this.authors.delete(key); },
   post(ref) { this.posts.add(ref.key + '/' + ref.id); },
@@ -130,7 +136,7 @@ export function useCursorList(op, args, pick, areas = [], limit = 20) {
     if (args === null) return;
     const my = ++seq.current;
     api.tool(op, { ...args, limit: Math.min(100, Math.max(limit, ref.current.rows.length)) }).then(
-      (d) => { if (my === seq.current) setSt({ rows: pick(d) || [], next: d.next ?? null, error: null, loading: false }); },
+      (d) => { if (my === seq.current) setSt({ rows: pick(d) || [], next: d.next ?? null, error: null, loading: false, capped: false }); },
       (error) => { if (my === seq.current) setSt((s) => ({ ...s, error, loading: false })); },
     );
   }, [op, argKey]);
@@ -143,7 +149,12 @@ export function useCursorList(op, args, pick, areas = [], limit = 20) {
       (d) => {
         busy.current = false;
         if (my !== seq.current) return;
-        setSt((p) => { const have = new Set(p.rows.map((r) => r.key)); return { ...p, rows: p.rows.concat((pick(d) || []).filter((r) => !have.has(r.key))), next: d.next ?? null }; });
+        setSt((p) => {
+          const have = new Set(p.rows.map((r) => r.key));
+          const rows = p.rows.concat((pick(d) || []).filter((r) => !have.has(r.key)));
+          const capped = rows.length >= ROWS_MAX;
+          return { ...p, rows: capped ? rows.slice(0, ROWS_MAX) : rows, next: capped ? null : d.next ?? null, capped };
+        });
       },
       () => { busy.current = false; },
     );
@@ -197,6 +208,13 @@ export function Avatar({ p, size = 40 }) {
 }
 
 /* ---------- virtual list ---------- */
+const HEIGHTS_MAX = ROWS_MAX * 2;
+/** Measured heights for these keys only, at most HEIGHTS_MAX. */
+export function pruneHeights(heights, keys) {
+  const out = new Map();
+  for (const k of keys) { if (out.size >= HEIGHTS_MAX) break; const h = heights.get(k); if (h != null) out.set(k, h); }
+  return out;
+}
 /**
  * Renders only visible rows of `items` inside the nearest scroll container (`.scroller`).
  * Heights are measured with ResizeObserver and cached per row key.
@@ -208,7 +226,9 @@ export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, lab
   const [view, setView] = useState({ top: 0, height: 900 });
   const ro = useRef(/** @type {ResizeObserver|null} */ (null));
 
-  const o = useMemo(() => offsets(items.length, (i) => heights.current.get(keyOf(items[i])) ?? estimate), [items, view, force]);
+  // Heights only for rows still in the list (a refresh or trim drops the others), and never more than HEIGHTS_MAX.
+  useMemo(() => { if (heights.current.size > items.length + 100) heights.current = pruneHeights(heights.current, items.map((x) => String(keyOf(x)))); }, [items]);
+  const o = useMemo(() => offsets(items.length, (i) => heights.current.get(String(keyOf(items[i]))) ?? estimate), [items, view, force]);
 
   useLayoutEffect(() => {
     const el = host.current;

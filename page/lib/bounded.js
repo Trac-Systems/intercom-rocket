@@ -104,3 +104,11 @@ export function pickDevices(list, q, current, cap, label) {
   const r = matches(named.filter((x) => x !== cur), q, cur ? cap - 1 : cap, (x) => x.l);
   return { rows: cur ? [cur, ...r.rows] : r.rows, more: r.more };
 }
+
+/** Profiles merged in, newest last; past `max` the least recently merged go (never `keep`, my own). */
+export function mergeProfiles(old, add, keep, max) {
+  const m = new Map(old);
+  for (const p of add) { const prev = m.get(p.key); m.delete(p.key); m.set(p.key, { ...prev, ...p }); }
+  for (const k of m.keys()) { if (m.size <= max) break; if (k !== keep) m.delete(k); }
+  return m;
+}
