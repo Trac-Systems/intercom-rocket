@@ -359,7 +359,10 @@ class RocketService extends EventEmitter {
       if (!unblock && result.changes) this.sql('DELETE FROM rocket_notifications WHERE key=?').run(key);
       return result;
     });
-    if (changes) this.changed('feed', 'profiles', 'directory', 'dm', 'notifications');
+    if (changes) {
+      this.relays.reactionVisibilityChanged(key);
+      this.changed('feed', 'profiles', 'directory', 'dm', 'notifications');
+    }
     return { blocked: !unblock, changed: !!changes };
   }
 
@@ -1063,6 +1066,7 @@ class RocketService extends EventEmitter {
       relay_react: (args) => this.relays.react(args),
       relay_reminder: (args) => this.relays.reminder(args),
       relay_comment: (args, caller) => this.relays.comment(args, caller),
+      relay_comment_react: (args, caller) => this.relays.commentReact(args, caller),
       relay_comments: (args, caller) => this.relays.comments(args, caller),
       relay_keep: (args) => this.relays.keep(args),
       relay_recordings: (args) => this.relays.recordList(args),

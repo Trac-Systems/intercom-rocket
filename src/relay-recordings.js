@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { position, readPage } from './pagination.js';
 import { RecordingNetwork, PIECE_BYTES } from './relay-record-network.js';
-import { active, readJson, serial, signValue, uint, verifyValue } from './relay-wire.js';
+import { active, readJson, serial, signValue, uint, validHostTip, verifyValue } from './relay-wire.js';
 import { FRAME_HEADER, MAX_CHUNK, MAX_CHUNK_ITEMS, MAX_FRAME, chunkEpoch, packChunk, packRecipe, restoreRecipe, unpackChunk } from './relay-record-format.js';
 import { digest, fields, key, requireThat } from './shared.js';
 
@@ -20,7 +20,7 @@ const MAX_RECIPES = 24;
 const MAX_RECENT_MEDIA = 32 * 1024 ** 2;
 const MAX_RECENT_FRAMES = 24000;
 const MEDIA_AGE = 48_000;
-const SETTINGS = { capBytes: DEFAULT_RECORD_CAP, echoCancellation: true, noiseSuppression: true, mic: '', camera: '' };
+const SETTINGS = { capBytes: DEFAULT_RECORD_CAP, echoCancellation: true, noiseSuppression: true, mic: '', camera: '', tip: null };
 
 const appendHash = (chain, entry) => digest(serial(['rocket-relay-record-chunk/1', chain, ...entry]));
 const signable = head => ['rocket-relay-record-head/1', head.relayId, head.seq, head.count, head.chainHash, head.final];
@@ -365,9 +365,11 @@ export class RelayRecordings {
       requireThat(set.capBytes === undefined || uint(set.capBytes, MAX_RECORD_CAP), 'invalid_argument', 'Invalid Relay storage cap');
       requireThat(set.capBytes === undefined || set.capBytes >= this.#reserved(), 'conflict',
         'Delete kept recordings before setting this storage cap');
+      requireThat(set.tip === undefined || set.tip === null || validHostTip(set.tip), 'invalid_argument',
+        'Enter a valid Trac mainnet address and choose a tip label');
       Object.assign(result, set);
       this.sql('INSERT INTO rocket_relay_settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(serial(result));
-      this.relays.service.changed('relays', 'settings');
+      this.relays.service.store.onCommit(() => this.relays.service.changed('relays', 'settings'));
     }
     return result;
   }
@@ -450,6 +452,12 @@ export class RelayRecordings {
       if (!this.#fits(row, size) && !this.#readChunk(id, index, hash, size)) return;
       const chunk = await this.#takeChunk(data, index, entry, true);
       if (!chunk || !this.#saveChunk(id, index, hash, chunk, false)) return;
+      const current = this.relays.row(id);
+      if (current && !current.removed) {
+        for (const { event, epoch } of unpackChunk(chunk, current, index) ?? []) {
+          if (event) this.relays.indexRecordedComment(current, event, epoch);
+        }
+      }
     }
     if (!this.#closed && this.#record(id)?.kept && !this.relays.row(id)?.removed && this.#head(id)?.seq === previous?.seq) {
       this.#storeHead(data, head);

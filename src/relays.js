@@ -11,7 +11,7 @@ import {
   MAX_BLOCKS, MAX_EPOCH, MAX_MEMBERS, MAX_PRESENCE, MAX_REQUESTS, MAX_TERMS, PUBLIC_TYPE, RELAY_PREFIX,
   RETENTION, ROOM_TYPE, active, audiences, b64, bytes, emojis, freshRevision, issueDelegation, kinds, makeId,
   mediaTypes, open, randomKey, readJson, ref, relayChannel, relaySubkey, requests, sameTerm, seal, serial,
-  terminal, uint, validMeta, validSnapshot,
+  terminal, uint, validHostTip, validMeta, validSnapshot,
 } from './relay-wire.js';
 
 export { RelayRoom, takeJoinToken } from './relay-room.js';
@@ -21,10 +21,11 @@ const MAX_AUTHOR = 24;
 const MAX_REMINDERS = 512;
 const MAX_WAITING_COMMANDS = 16;
 const CHANNEL_RETRY_MS = 1000;
+const HOST_TIP_PRESENCE_MS = 1000;
 const COMMENT_WAIT_MS = 6000;
 const COMMENT_WATCH_LIMIT = 2;
 const COMMENT_PENDING_LIMIT = 4;
-const COMMENT_PAYLOADS = ['comment', 'comment_page'];
+const COMMENT_PAYLOADS = ['comment', 'comment_page', 'comment_react', 'comment_reaction'];
 const COMMENT_FIRST_PAGE = [Number.MAX_SAFE_INTEGER, ''];
 // Room chat per person per minute (0.1.31 and older allowed 12, and still drop more).
 const COMMENT_RATE = 30;
@@ -94,6 +95,8 @@ export class Relays {
   #channelOps = new RelayChannelQueue();
   #pending = new Map();
   #commentWatch = new Map();
+  #lastCommentReaction = -1;
+  #commentReactionRate = { reactions: new Map() };
   #replay = 0;
   #lastReplay = new Map();
   #lastPrune = -Infinity;
@@ -187,6 +190,8 @@ export class Relays {
   #read(row) {
     if (!row) return null;
     const data = row.audience === 'private' ? localRead(row.body, this.storageKey, row.id) : readJson(row.body);
+    // Discard metadata from the interim tip implementation on load.
+    delete data?.meta?.hostTip;
     return data && { ...data, touched: row.touched };
   }
 
@@ -262,7 +267,7 @@ export class Relays {
     return [...room.presence.keys()].filter(member => !stage.has(member));
   }
 
-  view(data, room = this.roomFor(data.meta.id)) {
+  view(data, room = this.roomFor(data.meta.id), { includeTip = true } = {}) {
     const { meta } = data;
     const { id, title, kind, audience, startsAt, startedAt, endedAt, record, allowAgentComments, speakRequests, post } = meta;
     const state = this.#currentState(data, room);
@@ -270,6 +275,8 @@ export class Relays {
     const reminder = !!this.sql('SELECT 1 FROM rocket_relay_reminders WHERE relay=?').get(id);
     const role = room?.role(this.me) ?? (meta.root === this.me ? 'host' : 'none');
     const recording = record && this.recordings.view(data);
+    const hostTip = includeTip && room?.joined && active(state) && (room.isHost ? this.recordings.settings().tip :
+      room.receivedHostTip?.from === meta.root && room.receivedHostTip.tip);
     // People on stage carry their mute mark and whether their camera is sending (signed presence from their node).
     const mediaOf = member => (member === this.me ? room?.media : room?.presence.get(member)?.media);
     const onStage = member => ({ ...this.#person(member), muted: data.muted.includes(member),
@@ -283,7 +290,7 @@ export class Relays {
       ...(moderator && { requests: data.requests.map(member => this.#person(member)) }),
       listenersPreview: listeners.slice(0, 12).map(member => this.#person(member)), ...(startsAt && { startsAt }),
       ...(startedAt && { startedAt }), ...(endedAt && { endedAt }), record, allowAgentComments, speakRequests,
-      ...(post && { post }), pinned: data.pinned, reminder, reminderCount: 0,
+      ...(post && { post }), ...(hostTip && { hostTip }), pinned: data.pinned, reminder, reminderCount: 0,
       me: { key: this.me, role, requested: data.requests.includes(this.me), muted: data.muted.includes(this.me), camera: false,
         ...(role === 'listener' && room?.leftAsCohost && { backstage: true }),
         invited: meta.root === this.me || !!data.invitedMe || data.members.includes(this.me) || data.invited.includes(this.me),
@@ -298,7 +305,8 @@ export class Relays {
     const row = this.sql('SELECT id FROM rocket_relays WHERE post_key=? AND post_id=?').get(key, id);
     if (!row) return undefined;
     const data = this.row(row.id);
-    return data && !this.service.blocked(data.meta.root) ? this.view(data) : undefined;
+    return data && !this.service.blocked(data.meta.root) ?
+      this.view(data, this.roomFor(data.meta.id), { includeTip: false }) : undefined;
   }
 
   list({ scope, before, cursor, limit = 20 }) {
@@ -308,10 +316,11 @@ export class Relays {
       const data = this.room?.id === row.id ? this.room.data : this.#read(row);
       if (!data || data.removed && scope !== 'kept' || this.service.blocked(data.meta.origin) ||
           this.service.blocked(data.meta.root)) return null;
-      const state = this.#currentState(data, this.roomFor(row.id));
+      const room = this.roomFor(row.id);
+      const state = this.#currentState(data, room);
       if (scope === 'mine' ? data.meta.origin !== this.me && data.meta.root !== this.me && !data.invitedMe :
           scope === 'kept' ? !this.recordings.view(data).kept : scope === 'live' ? !active(state) : state !== scope) return null;
-      return this.view(data);
+      return this.view(data, room, { includeTip: false });
     }, ({ touched, id }) => ({ ts: touched, id }));
     return { relays, ...page };
   }
@@ -494,6 +503,7 @@ export class Relays {
     const now = this.now();
     if (now - (this.#lastReplay.get(author) ?? -Infinity) < 45_000) return;
     const rows = this.sql(`SELECT envelope FROM rocket_relays WHERE envelope IS NOT NULL
+      AND json_type(envelope,'$.message.meta.hostTip') IS NULL
       AND (json_extract(envelope,'$.from')=? OR id IN
         (SELECT relay FROM rocket_relay_recordings WHERE kept=1 AND count>0))
       ORDER BY touched DESC,id LIMIT 12 OFFSET ?`).all(this.me, this.#replay);
@@ -665,6 +675,7 @@ export class Relays {
       const priorRoot = room.rootKey();
       room.data = data;
       if (priorRoot !== meta.root) {
+        room.receivedHostTip = undefined;
         room.lostRootAt = undefined;
         room.lastRoot = this.now();
       }
@@ -697,7 +708,8 @@ export class Relays {
       throw error;
     }
     this.#presence(room, 'join');
-    if ((room.audience === 'private' || room.data.meta.post) && !room.isHost) { room.commentCursor = COMMENT_FIRST_PAGE; room.commentWants = 0; }
+    if (room.isHost) this.#sendHostTip(room);
+    this.#resetCommentHistory(room);
     this.#change();
     return room;
   }
@@ -753,12 +765,15 @@ export class Relays {
     room.awaitingEpoch = false;
     room.lastRoot = this.now();
     room.appliedRev = undefined;
-    if ((room.audience === 'private' || room.data.meta.post) && !room.isHost) { room.commentCursor = COMMENT_FIRST_PAGE; room.commentWants = 0; }
+    this.#resetCommentHistory(room);
     room.emit('epoch', room.epoch);
     room.emit('roles');
     this.#emit(room, 'state', { relayState: this.view(room.data, room) });
     this.#presence(room, 'join');
-    if (room.isHost) this.#broadcastState(room);
+    if (room.isHost) {
+      this.#broadcastState(room);
+      this.#sendHostTip(room);
+    }
   }
 
   join({ id }) {
@@ -864,6 +879,28 @@ export class Relays {
     this.#send(room, 'state', snapshot(room.data));
   }
 
+  #sendHostTip(room, tip = this.recordings.settings().tip) {
+    room.lastHostTipAt = this.now();
+    this.#send(room, 'host_tip', tip ?? { clear: true });
+  }
+
+  #receiveHostTip(room, body, from, ts) {
+    if (from !== room.rootKey() || !active(room.data.meta.state)) return;
+    const clear = fields(body, ['clear']) && body.clear === true;
+    if (!clear && !validHostTip(body)) return;
+    const prior = room.receivedHostTip;
+    if (prior?.from === from && ts < prior.ts) return;
+    const tip = clear ? null : body;
+    room.receivedHostTip = { from, ts, tip };
+    const previous = prior?.from === from ? prior.tip : null;
+    if (tip?.address !== previous?.address || tip?.label !== previous?.label) this.#tipChanged(room);
+  }
+
+  #tipChanged(room) {
+    this.#emit(room, 'state', { relayState: this.view(room.data, room) });
+    this.#change();
+  }
+
   #presence(room, action) {
     room.lastPresence = this.now();
     const presence = { action, ...(room.media !== undefined && { media: room.media }) };
@@ -930,15 +967,16 @@ export class Relays {
   }
 
   receiveControl(channel, envelope) {
-    if (this.#closed || !channel.startsWith(RELAY_PREFIX) || envelope.from === this.me || this.service.manuallyBlocked(envelope.from)) return;
+    if (this.#closed || !channel.startsWith(RELAY_PREFIX) || envelope.from === this.me) return;
+    const blocked = this.service.manuallyBlocked(envelope.from);
     const watch = this.#commentWatch.get(channel);
-    if (watch) this.#receiveCommentReceipt(watch, channel, envelope);
+    if (watch && !blocked) this.#receiveCommentReceipt(watch, channel, envelope);
     const room = this.room;
-    if (!room || !readyControl(room, channel) || this.#pendingControl >= 30 || this.#queued >= 30) return;
+    if (!room || blocked && !room.isHost || !readyControl(room, channel) || this.#pendingControl >= 30 || this.#queued >= 30) return;
     this.#pendingControl++;
     this.#run(async () => {
       if (!readyControl(room, channel)) return;
-      await this.#control(room, channel, envelope);
+      await this.#control(room, channel, envelope, blocked);
     }).catch(this.log).finally(() => { this.#pendingControl--; });
   }
 
@@ -955,12 +993,12 @@ export class Relays {
     return packet;
   }
 
-  async #control(room, channel, { from, message, ts }) {
+  async #control(room, channel, { from, message, ts }, blocked) {
     const { data } = room;
     if (!memberLimit(data, from) && from !== room.rootKey()) return;
     const packet = this.#packet(room, channel, message);
     if (!fields(packet, ['type', 'body', 'to']) || packet.to !== undefined && packet.to !== this.me ||
-        data.blocked.includes(from)) return;
+        data.blocked.includes(from) || blocked && packet.type !== 'comment_react') return;
     const { type, body } = packet;
     if (mediaTypes.includes(type)) {
       const role = room.role(from);
@@ -972,6 +1010,7 @@ export class Relays {
     }
     if (!object(body)) return;
     if (type === 'state') return this.#receiveState(room, body, from);
+    if (type === 'host_tip') return this.#receiveHostTip(room, body, from, ts);
     if (type === 'depart' && from === room.rootKey()) {
       room.lastRoot = this.now() - this.timing.missed;
       return this.#lost(room);
@@ -1008,6 +1047,9 @@ export class Relays {
           // A new connection can have missed the first state broadcast.
           room.lastState = Math.min(room.lastState ?? 0, this.now() - this.timing.presence);
         }
+        // One room-wide response serves any number of arrivals. A heartbeat retries a missed join.
+        if (room.isHost && room.presence.has(from) && this.now() - (room.lastHostTipAt ?? -Infinity) >= HOST_TIP_PRESENCE_MS)
+          this.#sendHostTip(room);
       }
       return;
     }
@@ -1027,12 +1069,14 @@ export class Relays {
     }
     if (room.audience === 'private' || data.meta.post) {
       if (type === 'comment') return this.#receiveComment(room, body, from);
+      if (type === 'comment_react' && room.isHost) return this.#receiveCommentReact(room, body, from);
+      if (type === 'comment_reaction' && from === room.rootKey()) return this.#receiveCommentReaction(room, body);
       if (type === 'comment_want' && room.isHost && room.presence.has(from) && this.#limit(room, 'thread/' + from, 4, 1000)) {
-        const page = this.thread.page(data, from, body.cursor);
+        const page = this.thread.page(data, from, body.cursor, body);
         if (page) this.#send(room, 'comment_page', page, from);
         return;
       }
-      if (type === 'comment_page' && from === room.rootKey() && room.commentCursor) {
+      if (type === 'comment_page' && from === room.rootKey()) {
         this.#receiveCommentPage(room, body);
         return;
       }
@@ -1086,6 +1130,10 @@ export class Relays {
     const data = { ...prior, ...body, touched: this.now() };
     room.data = data;
     room.appliedRev = meta.rev;
+    if (prior.meta.root !== meta.root) {
+      room.receivedHostTip = undefined;
+      this.#resetCommentHistory(room);
+    }
     this.#save(data);
     for (const [id, pending] of this.#pending) {
       if (pending.room === room && pending.epoch && pending.epoch <= room.epoch) this.#settle(id);
@@ -1381,9 +1429,9 @@ export class Relays {
   #offset(data, at) { return data.meta.startedAt ? Math.max(0, at - Date.parse(data.meta.startedAt)) : 0; }
 
   #publicComment(data, post) {
-    return { relay: data.meta.id, id: post.id, key: post.key, handle: post.handle, author: post.author, at: post.at,
+    return this.thread.present({ relay: data.meta.id, id: post.id, key: post.key, handle: post.handle, author: post.author, at: post.at,
       authorKind: post.authorKind, text: post.untrustedText, atMs: this.#offset(data, Date.parse(post.at)),
-      post: { key: post.key, id: post.id } };
+      post: { key: post.key, id: post.id } });
   }
 
   async comment({ id, text }, caller) {
@@ -1422,17 +1470,80 @@ export class Relays {
       requireThat(!room.awaitingEpoch && room.lostRootAt === undefined, 'conflict', 'The Relay is reconnecting');
       requireThat(this.#limit(room, 'comment/' + this.me, COMMENT_RATE, 60_000), 'rate_limited', 'Wait a moment before sending another comment');
       requireThat(this.#send(room, 'comment', wire), 'conflict', 'The Relay could not send the comment');
-    } else await this.#commentWhileViewing(data, wire);
+    } else await this.#sendWhileViewing(data, 'comment', wire, wire.id);
     return { comment: this.#storeComment(data, wire, this.me, room) };
   }
 
   #storeComment(data, wire, from, room, historic = false) {
     const { comment, stored } = this.thread.put(data, from, wire);
+    const presented = this.thread.present(comment);
     if (stored && room) {
-      if (!historic) this.recordings.event(data, { type: 'comment', comment });
-      this.#emit(room, 'comment', { comment });
+      if (!historic) {
+        this.recordings.event(data, { type: 'comment', comment });
+        this.recordings.event(data, { type: 'comment_signed', from, wire });
+      }
+      this.#emit(room, 'comment', { comment: presented });
     }
-    return comment;
+    return presented;
+  }
+
+  async commentReact({ id, key, comment, emoji, on }, caller) {
+    let data = this.#get(id);
+    const target = this.thread.target(data, key, comment);
+    const rules = data.meta.post && this.service.visibilityRules(this.service.callerId(caller));
+    requireThat(this.thread.readable(data, target, this.me) && this.thread.visible(data, target, key, comment, rules),
+      'not_found', 'Unknown Relay comment');
+    requireThat(this.#limit(this.#commentReactionRate, this.me, 4, 1000), 'rate_limited', 'Four Relay comment reactions per second');
+    const at = Math.max(this.now(), this.#lastCommentReaction + 1, this.thread.reactionTime(id, target, this.me, emoji) + 1);
+    this.#lastCommentReaction = at;
+    const wire = this.thread.authorReaction(data, { key, comment, emoji, on }, at);
+    let room = this.roomFor(id);
+    if (active(this.#currentState(data, room)) && data.meta.root !== this.me) {
+      requireThat(!room?.awaitingEpoch && room?.lostRootAt === undefined, 'conflict', 'The Relay is reconnecting');
+      await this.#sendWhileViewing(data, 'comment_react', wire, wire.signature);
+      data = this.#get(id);
+      room = this.roomFor(id);
+    }
+    const historic = wire.epoch !== data.meta.epoch;
+    const status = this.#storeCommentReaction(data, this.me, wire, room, historic);
+    requireThat(status === 'updated' || status === 'unchanged', status, 'The Relay could not store the comment reaction');
+    if (room?.isHost && !historic && status === 'updated') this.#send(room, 'comment_reaction', { from: this.me, wire });
+    return this.thread.reactionSummary(id, key, comment);
+  }
+
+  #storeCommentReaction(data, from, wire, room, historic = false) {
+    const status = this.thread.putReaction(data, from, wire, historic);
+    if (status === 'updated' && room) {
+      if (room.isHost && !historic) this.recordings.event(data, { type: 'comment_reaction', from, wire });
+      if (!historic && !this.service.blocked(from)) this.#emitCommentReaction(room, wire);
+    }
+    return status;
+  }
+
+  #emitCommentReaction(room, { key, comment }) {
+    if (!this.service.blocked(key)) this.#emit(room, 'comment_reaction', { key, comment,
+      ...this.thread.reactionSummary(room.id, key, comment) });
+  }
+
+  reactionVisibilityChanged(reactor) {
+    const room = this.room;
+    if (!room?.joined) return;
+    for (const ref of this.thread.reactedComments(room.id, reactor)) this.#emitCommentReaction(room, ref);
+  }
+
+  #receiveCommentReact(room, wire, from) {
+    const { data } = room;
+    if (!this.#limit(room, 'comment-react/' + from, 4, 1000) || !this.thread.validReaction(data, from, wire, false)) return;
+    const status = this.#storeCommentReaction(data, from, wire, room);
+    if (status === 'updated') this.#send(room, 'comment_reaction', { from, wire });
+    // Unknown replies may still be arriving through feed sync. The requester retries until the reply arrives.
+    if (status !== 'not_found') this.#send(room, 'comment_reaction_receipt', { id: wire.signature,
+      ...(['conflict', 'forbidden'].includes(status) && { error: status }) }, from);
+  }
+
+  #receiveCommentReaction(room, body) {
+    if (fields(body, ['from', 'wire']) && this.thread.validReaction(room.data, body.from, body.wire, false))
+      this.#storeCommentReaction(room.data, body.from, body.wire, room);
   }
 
   #receiveComment(room, body, from) {
@@ -1452,13 +1563,49 @@ export class Relays {
   }
 
   #receiveCommentPage(room, body) {
-    if (!this.thread.validPage(body) || body.next && body.next[0] > room.commentCursor[0]) return;
+    if (!this.thread.validPage(body)) return;
+    if (body.reactionCursor !== undefined) {
+      if (room.reactionCursor === undefined || room.commentCursor || serial(body.reactionCursor) !== serial(room.reactionCursor)) return;
+      const changed = new Map();
+      for (const [reactor, wire] of body.reactions) {
+        if (this.thread.validReaction(room.data, reactor, wire, true) &&
+            this.#storeCommentReaction(room.data, reactor, wire, room, true) === 'updated' && !this.service.blocked(reactor))
+          changed.set(wire.key + '/' + wire.comment, wire);
+      }
+      for (const wire of changed.values()) this.#emitCommentReaction(room, wire);
+      room.reactionCursor = body.nextReaction;
+      room.commentWants = 0;
+      return;
+    }
+    if (!room.commentCursor || body.next && body.next[0] > room.commentCursor[0]) return;
     for (const [author, wire] of body.comments) {
       if (!this.service.manuallyBlocked(author) && this.thread.valid(room.data, author, wire, true))
         this.#storeComment(room.data, wire, author, room, true);
     }
     room.commentCursor = body.next;
+    if (body.reactionHistory) room.reactionCursor = null;
     room.commentWants = 0;
+  }
+
+  #resetCommentHistory(room) {
+    if ((room.audience === 'private' || room.data.meta.post) && !room.isHost) {
+      room.commentCursor = COMMENT_FIRST_PAGE;
+      room.reactionCursor = undefined;
+      room.commentWants = 0;
+    }
+  }
+
+  indexRecordedComment(data, event, epoch) {
+    if (event.type === 'comment_signed' && event.wire.epoch === epoch) {
+      if (this.thread.valid(data, event.from, event.wire, true)) this.thread.put(data, event.from, event.wire);
+    } else if (event.type === 'comment' && event.proof?.epoch === epoch) {
+      const { id, key, text, at, authorKind } = event.comment;
+      const wire = { id, text, at, authorKind, ...event.proof };
+      if (this.thread.valid(data, key, wire, true)) this.thread.put(data, key, wire);
+    } else if (event.type === 'comment_reaction' && event.wire.epoch === epoch &&
+        this.thread.validReaction(data, event.from, event.wire, true)) {
+      this.thread.putReaction(data, event.from, event.wire, true);
+    }
   }
 
   /** A public comment announced in the room by its author. The signed reply post follows through feed sync and
@@ -1473,19 +1620,19 @@ export class Relays {
     if (this.#seenComment(room, from, body.id)) return;
     if (!this.#limit(room, 'comment/' + from, COMMENT_RATE, 60_000) || !this.#limit(room, 'comment/all', 64, 1000)) return;
     const at = Math.min(Date.parse(body.at), this.now());
-    this.#emit(room, 'comment', { comment: { relay: data.meta.id, id: body.id, ...this.#person(from),
+    this.#emit(room, 'comment', { comment: this.thread.present({ relay: data.meta.id, id: body.id, ...this.#person(from),
       ...(body.authorKind && { authorKind: body.authorKind }), at: iso(at), text: body.text,
-      atMs: this.#offset(data, at), post: { key: from, id: body.id } } });
+      atMs: this.#offset(data, at), post: { key: from, id: body.id } }) });
   }
 
-  async #commentWhileViewing(data, wire) {
+  async #sendWhileViewing(data, type, wire, id) {
     const channel = this.#channel(data);
     let watch = this.#commentWatch.get(channel);
     if (!watch) {
       requireThat(this.#commentWatch.size < COMMENT_WATCH_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
-      watch = { data, channel, audience: 'private', pending: new Map(), inFlight: 0 };
+      watch = { data, channel, audience: data.meta.audience, pending: new Map(), inFlight: 0 };
       this.#commentWatch.set(channel, watch);
-      watch.ready = this.#joinChannel(channel, data);
+      watch.ready = this.roomFor(data.meta.id)?.channel === channel ? true : this.#joinChannel(channel, data);
     }
     requireThat(watch.inFlight < COMMENT_PENDING_LIMIT, 'rate_limited', 'Too many Relay comments are in progress');
     watch.inFlight++;
@@ -1494,20 +1641,21 @@ export class Relays {
       watch.joined = true;
       requireThat(!this.#closed, 'conflict', 'Rocket is shutting down');
       const sent = await new Promise(resolve => {
-        const send = () => this.#send(watch, 'comment', wire);
+        const to = type === 'comment_react' ? watch.data.meta.root : undefined;
+        const send = () => this.#send(watch, type, wire, to);
         const finish = error => {
           clearTimeout(timer);
           clearInterval(retry);
-          watch.pending.delete(wire.id);
+          watch.pending.delete(id);
           resolve(error);
         };
         const timer = setTimeout(() => finish('conflict'), COMMENT_WAIT_MS);
         const retry = setInterval(send, 1000).unref();
-        watch.pending.set(wire.id, finish);
+        watch.pending.set(id, finish);
         send();
       });
-      requireThat(!sent, sent, sent === 'forbidden' ? 'Agent comments are disabled for this Relay' :
-        'The Relay host did not receive the comment');
+      requireThat(!sent, sent, type === 'comment_react' ? 'The Relay host did not accept the comment reaction' :
+        sent === 'forbidden' ? 'Agent comments are disabled for this Relay' : 'The Relay host did not receive the comment');
     } finally {
       if (--watch.inFlight === 0 && this.#commentWatch.get(channel) === watch) {
         this.#commentWatch.delete(channel);
@@ -1519,8 +1667,9 @@ export class Relays {
   #receiveCommentReceipt(watch, channel, { from, message }) {
     if (from !== watch.data.meta.root) return;
     const packet = this.#packet(watch, channel, message);
-    if (packet?.to !== this.me || packet.type !== 'comment_receipt' || !fields(packet.body, ['id', 'error'])) return;
-    watch.pending.get(packet.body.id)?.(packet.body.error === 'forbidden' ? 'forbidden' : undefined);
+    if (packet?.to !== this.me || !['comment_receipt', 'comment_reaction_receipt'].includes(packet.type) ||
+        !fields(packet.body, ['id', 'error'])) return;
+    watch.pending.get(packet.body.id)?.(['forbidden', 'conflict'].includes(packet.body.error) ? packet.body.error : undefined);
   }
 
   comments({ id, before, cursor, limit = 20 }, caller) {
@@ -1530,7 +1679,7 @@ export class Relays {
     const thread = this.thread;
     const chat = function* () {
       const inclusive = cursor?.source === 'reply' ? '<=' : '<';
-      for (const comment of thread.timeline(id, postPosition(before, cursor), inclusive)) {
+      for (const comment of thread.timeline(id, data.memberSince ?? 0, postPosition(before, cursor), inclusive)) {
         yield { comment, ...postCursor(comment), source: 'chat' };
       }
     };
@@ -1544,7 +1693,8 @@ export class Relays {
     const rows = post ? mergeOrdered(chat(), publicPosts(), (a, b) =>
       comparePosition(a, b) || Number(b.source === 'reply') - Number(a.source === 'reply')) : chat();
     const { items: comments, ...page } = readPage(rows, limit, row => {
-      if (row.comment) return !rules || !service.filtered({ key: row.key, untrustedText: row.comment.text }, rules) ? row.comment : null;
+      if (row.comment) return !rules || !service.filtered({ key: row.key, untrustedText: row.comment.text }, rules) ?
+        thread.present(row.comment) : null;
       const reply = service.getPost(row);
       return !service.filtered(reply, rules) && reply.untrustedText ? this.#publicComment(data, service.viewPost(reply)) : null;
     }, ({ ts, id, key, source }) => ({ ts, id, key, source }));
@@ -1566,11 +1716,13 @@ export class Relays {
       next.muted = without(next.muted, former);
       next.next = undefined;
       room.data = next;
+      room.receivedHostTip = undefined;
       room.lostRootAt = undefined;
       this.#forgetPresence(room, former);
       this.#successor(room);
       this.#save(next);
       this.#broadcastState(room);
+      this.#sendHostTip(room);
       if (room.audience === 'private') await this.#remove(room, former, false, true);
       this.#publish(room.data);
       room.emit('roles');
@@ -1604,11 +1756,14 @@ export class Relays {
       if (room.channelRetryAt && room.channelRetryAt <= now) await this.#moveChannel(room);
       if (!room.awaitingEpoch) {
         if (now - room.lastPresence >= this.timing.presence) this.#presence(room, 'heartbeat');
-        if (room.commentCursor && room.appliedRev && now - (room.lastCommentWant ?? -Infinity) >= 450) {
+        if ((room.commentCursor || room.reactionCursor !== undefined) && room.appliedRev && now - (room.lastCommentWant ?? -Infinity) >= 450) {
           room.lastCommentWant = now;
           // A host before 0.1.32 keeps no chat for public rooms: stop asking after a while.
-          if (room.data.meta.post && ++room.commentWants > 40) room.commentCursor = undefined;
-          else this.#send(room, 'comment_want', { cursor: room.commentCursor }, room.rootKey());
+          if (++room.commentWants > 40 && (!room.commentCursor || room.data.meta.post)) {
+            room.commentCursor = undefined;
+            room.reactionCursor = undefined;
+          } else this.#send(room, 'comment_want', room.commentCursor ? { cursor: room.commentCursor, reactionHistory: true } :
+            { reactionCursor: room.reactionCursor }, room.rootKey());
         }
         for (const [member, presence] of [...room.presence].sort(comparePresence)) {
           if (member === this.me || now - presence.at < this.timing.missed) continue;
@@ -1664,7 +1819,20 @@ export class Relays {
   }
 
   recordList(args) { return this.recordings.list(args); }
-  settings(args) { return this.recordings.settings(args); }
+  settings(args) {
+    if (args.set?.tip === undefined) return this.recordings.settings(args);
+    return this.#run(() => {
+      const room = this.room;
+      const previous = this.recordings.settings().tip;
+      const result = this.recordings.settings(args);
+      if (room?.joined && room.isHost && active(room.data.meta.state) &&
+          (result.tip?.address !== previous?.address || result.tip?.label !== previous?.label)) {
+        this.#sendHostTip(room, result.tip);
+        this.#tipChanged(room);
+      }
+      return result;
+    });
+  }
   #recordData(id) {
     const data = this.row(id);
     if (data?.removed && this.recordings.retained(id)) return data;
