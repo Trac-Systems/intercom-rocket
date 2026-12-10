@@ -172,6 +172,8 @@ test('a full eight-comment page keeps all signed states within public and encryp
   for (let index = 0; index < 8; index++) {
     const wire = thread.author(data, '𐀀'.repeat(500), 'owner');
     wire.id = String(index).repeat(192);
+    // Older than the 256 later chats below, however long signing takes on a slow machine.
+    wire.at = new Date(now - 10_000 + index).toISOString();
     wire.signature = signValue(host.extension.relays.wallet,
       ['rocket-relay-comment/1', id, host.publicKey, wire.epoch, wire.id, wire.at, wire.authorKind, wire.text]);
     thread.put(data, host.publicKey, wire);
