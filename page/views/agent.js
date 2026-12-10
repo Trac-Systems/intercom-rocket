@@ -1,7 +1,7 @@
 // Agent activity and settings (owner controls, feed tuning, profile, display).
 import { handleOf } from '../lib/names.js';
 import { EditProfileInline } from './profile-edit.js';
-import { html, useApp, useState, useEffect, useTool, usePaged, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, usePaged, usePage, Find, VList, Icon, Avatar, Loading, Err, Empty, Switch, act, toast, enc, postHref, profileHref } from '../lib/ui.js';
 import { Head } from './feeds.js';
 import { PostingNudge, PostingSettings } from './posting.js';
 import { RelaySettings } from './relay-replay.js';
@@ -94,9 +94,24 @@ function Owner() {
   return html`
     <${PostingSettings}/>
     <h2 class="sect">Agents</h2>
-    ${Object.keys(agents).length ? Object.entries(agents).map(([name, r]) => card('agents', name, r)) : html`<p class="muted pad">No agents yet.</p>`}
+    <${Cards} map=${agents} kind="agents" card=${card} none="No agents yet."/>
     <h2 class="sect">Apps <span class="info" tabindex="0" data-tip="Other local apps that act through Rocket"><${Icon} n="info"/></span></h2>
-    ${Object.keys(apps).length ? Object.entries(apps).map(([name, r]) => card('apps', name, r)) : html`<p class="muted pad">No apps yet.</p>`}`;
+    <${Cards} map=${apps} kind="apps" card=${card} none="No apps yet."/>`;
+}
+
+// Bounded: at most CARDS_PAGE permission cards at once (each holds a Where picker); a search finds the others by name.
+const CARDS_PAGE = 10;
+function Cards({ map, kind, card, none }) {
+  const [q, setQ] = useState('');
+  const all = Object.entries(map);
+  const t = q.trim().toLowerCase();
+  const hit = t ? all.filter(([name]) => name.toLowerCase().includes(t)) : all;
+  const pg = usePage(hit, CARDS_PAGE, t);
+  if (!all.length) return html`<p class="muted pad">${none}</p>`;
+  return html`${all.length > CARDS_PAGE && html`<div class="find-row"><${Find} value=${q} set=${setQ} label=${'Search ' + kind} placeholder=${'Search ' + kind + ' by name'}/></div>`}
+    ${pg.rows.map(([name, r]) => card(kind, name, r))}
+    ${!hit.length && html`<p class="muted pad">No ${kind === 'agents' ? 'agent' : 'app'} matches.</p>`}
+    ${pg.bar}`;
 }
 
 // Where posts and replies may go: everywhere, or only inside chosen communities (for example Kempt's community).
@@ -110,10 +125,13 @@ function Where({ r, label, onSave }) {
   const [q, setQ] = useState('');
   useEffect(() => setOnly(chosen.length > 0 || only), [chosen.length]);
   const named = useTool('communities', chosen.length ? { ids: chosen, limit: WHERE_MAX } : null, ['communities']);
-  const found = useTool('communities', only ? { joined: true, limit: WHERE_MATCHES, ...(q.trim() && { query: q.trim() }) } : null, ['communities']);
+  // The tool has no exclude: ask for 8 more than are chosen (at most 28), drop the chosen ones, keep 8.
+  const found = useTool('communities', only ? { joined: true, limit: WHERE_MATCHES + chosen.length, ...(q.trim() && { query: q.trim() }) } : null, ['communities']);
   if (!(r.posting || r.replies)) return null;
   const nameOf = (id) => (named.data?.items || []).find((x) => x.id === id)?.untrustedName || 'Community ' + id.slice(0, 8) + '…';
-  const options = (found.data?.items || []).filter((x) => !chosen.includes(x.id));
+  const eligible = (found.data?.items || []).filter((x) => !chosen.includes(x.id));
+  const options = eligible.slice(0, WHERE_MATCHES);
+  const moreFound = !!found.data?.more || eligible.length > WHERE_MATCHES;
   const add = (id) => { setQ(''); onSave([...chosen, id]); };
   const everywhere = () => { setOnly(false); if (chosen.length) onSave([]); };
   return html`<div class="setrow where"><b tabindex="0" data-tip="With communities picked, posts, replies, likes and reposts work only inside them">Where</b>
@@ -128,7 +146,7 @@ function Where({ r, label, onSave }) {
       ${chosen.length < WHERE_MAX ? html`<div class="where-add">
         <input type="search" class="sm" placeholder="Add a community you joined" aria-label=${label + ' add community'} value=${q} maxlength="80" onInput=${(e) => setQ(e.target.value)}/>
         ${options.length ? html`<div class="where-found">${options.map((x) => html`<button type="button" class="btn ghost sm" key=${x.id} onClick=${() => add(x.id)}>${x.untrustedName}</button>`)}
-          ${found.data?.more ? html`<span class="muted sm">Type to narrow down</span>` : null}</div>`
+          ${moreFound ? html`<span class="muted sm">Type to narrow down</span>` : null}</div>`
           : html`<span class="muted sm">${found.loading ? '' : q.trim() ? 'No joined community matches' : 'No other joined communities'}</span>`}</div>`
         : html`<span class="muted sm">${WHERE_MAX} communities is the most</span>`}`}
     </div></div>`;
@@ -144,6 +162,8 @@ function Cap({ label, tip, value, onSave }) {
 }
 
 /* feed tuning */
+const WORDS_PAGE = 25; // muted word chips at once (the node keeps up to 500)
+const OWN_LISTS_PAGE = 20;
 const WEIGHTS = [
   ['reply', 'Replies', 5], ['quote', 'Quotes', 5], ['share', 'Shares', 2.118], ['repost', 'Reposts', 1], ['like', 'Likes', 0.708],
   ['click', 'Opens', 0.274], ['link', 'Link clicks', 0.2], ['dwell', 'Dwell', 0.05], ['report', 'Reports', -234],
@@ -157,6 +177,9 @@ function FeedSettings() {
   const [word, setWord] = useState('');
   useEffect(() => { if (r.data) setW(r.data.weights); }, [r.data]);
   const words = k.data?.keywords || [];
+  const [wq, setWq] = useState('');
+  const wt = wq.trim().toLowerCase();
+  const shownWords = usePage(wt ? words.filter((x) => x.toLowerCase().includes(wt)) : words, WORDS_PAGE, wt);
   const dirty = w && r.data && WEIGHTS.some(([n]) => w[n] !== r.data.weights[n]);
   return html`
     <h2 class="sect">Muted words</h2>
@@ -166,8 +189,11 @@ function FeedSettings() {
         <input id="mw" class="grow" placeholder="Word, #tag or $ticker" value=${word} maxlength="60" onInput=${(e) => setWord(e.target.value)}/>
         <button class="btn light" disabled=${!word.trim()}>Mute</button>
       </form>
-      ${words.length > 0 && html`<div class="chips">${words.map((x) => html`<span class="chip" key=${x}>${x}<button class="x" aria-label=${'Unmute ' + x}
+      ${words.length > WORDS_PAGE && html`<div class="find-row"><${Find} value=${wq} set=${setWq} label="Search muted words" placeholder=${'Search ' + words.length + ' muted words'}/></div>`}
+      ${shownWords.rows.length > 0 && html`<div class="chips">${shownWords.rows.map((x) => html`<span class="chip" key=${x}>${x}<button class="x" aria-label=${'Unmute ' + x}
         onClick=${() => act(() => api.tool('keyword_mutes', { remove: [x] })).then(k.reload)}><${Icon} n="x"/></button></span>`)}</div>`}
+      ${wt && !shownWords.rows.length && html`<p class="muted sm">No muted word matches.</p>`}
+      ${shownWords.bar}
     </section>
     <${MuteLists}/>
     <${TrustSeeds} r=${r}/>
@@ -192,12 +218,14 @@ function MuteLists() {
   const mine = useTool('lists', { limit: 100 }, ['lists']);
   const rows = subs.data?.lists || [];
   const own = (mine.data?.items || []).filter((l) => l.purpose === 'mute');
+  const ownPage = usePage(own, OWN_LISTS_PAGE);
   return html`<h2 class="sect">Mute lists <span class="info" tabindex="0" data-tip="Accounts on these lists are hidden from your views"><${Icon} n="info"/></span>
       <span class="grow"></span><a class="btn ghost sm" href="#/lists">Lists</a></h2>
     <section class="card">
       ${subs.loading ? html`<${Loading}/>` : subs.error ? html`<${Err} e=${subs.error} retry=${subs.reload}/>`
         : rows.length || own.length ? html`
-          ${own.map((l) => html`<a class="setrow lrow" key=${'o' + l.id} href=${'#/lists/' + enc(l.id)}><div><b>${l.untrustedName}</b><div class="muted sm">Yours · ${l.members.length} ${l.members.length === 1 ? 'account' : 'accounts'}</div></div><${Icon} n="back" cls="fwd"/></a>`)}
+          ${ownPage.rows.map((l) => html`<a class="setrow lrow" key=${'o' + l.id} href=${'#/lists/' + enc(l.id)}><div><b>${l.untrustedName}</b><div class="muted sm">Yours · ${l.members.length} ${l.members.length === 1 ? 'account' : 'accounts'}</div></div><${Icon} n="back" cls="fwd"/></a>`)}
+          ${ownPage.bar}
           ${rows.filter((x) => x.key !== me?.key).map((x) => html`<${SubRow} key=${x.key + x.id} x=${x} by=${profiles.get(x.key)} onDone=${subs.reload}/>`)}`
         : html`<p class="muted sm">Subscribe to a mute list from someone's profile.</p>`}
     </section>`;

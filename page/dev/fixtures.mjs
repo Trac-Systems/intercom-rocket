@@ -390,9 +390,24 @@ export function createWorld({ now = Date.now(), seed = 7 } = {}) {
     v2.card = { url: 'https://clips.example/v/dht-night', ...CARDS['https://clips.example/v/dht-night'] };
   }
 
+  // ROCKET_DEV_MANY=1 (more): long lists everywhere, to check every view stays bounded (lists, rules, words, people).
+  let posting = null;
+  if (process.env.ROCKET_DEV_MANY === '1') {
+    // Seen but not joined, listed before the 60 extra joined ones (newer), as the node orders them.
+    for (let i = 0; i < 120; i++) communities.splice(5 + i, 0, { id: key('community:other:' + i), key: key('noor'), untrustedName: 'Open circle ' + (i + 1), untrustedDescription: 'A community this node saw but did not join.', moderators: [], joined: false });
+    for (let i = 0; i < 40; i++) owner.agents['agent-' + String(i + 1).padStart(2, '0')] = { posting: i % 2 === 0, replies: false, follows: false, dm: false, postsPerHour: 4, dmsPerHour: 0 };
+    for (let i = 0; i < 30; i++) owner.apps['app-' + String(i + 1).padStart(2, '0')] = { posting: false, replies: false, follows: false, dm: false, postsPerHour: 4, dmsPerHour: 0 };
+    keywords = [...keywords, ...Array.from({ length: 498 }, (_, i) => 'word' + String(i + 1).padStart(3, '0'))];
+    const big = Array.from({ length: 200 }, (_, i) => i < accounts.length ? accounts[i].key : key('member:' + i));
+    lists.push({ id: 'l-big', key: me.key, untrustedName: 'Two hundred accounts', members: big, published: false, purpose: 'feed' });
+    for (let i = 0; i < 50; i++) lists.push({ id: 'l-m' + i, key: me.key, untrustedName: (i % 2 ? 'Mute set ' : 'Timeline ') + (i + 1), members: big.slice(0, i % 7), published: false, purpose: i % 2 ? 'mute' : 'feed' });
+    posting = { state: 'set', interests: ['relays', 'trust graphs'], tone: '', language: '', avoid: [], neverMention: Array.from({ length: 50 }, (_, i) => 'secret' + (i + 1)),
+      schedule: { from: '09:00', to: '21:00', perDay: 4, minGapMinutes: 120, days: [0, 1, 2, 3, 4, 5, 6], timeZone: 'UTC' }, queuedPost: null };
+  }
+
   // Stable ids for tests and screenshots.
   const ids = { dm: (handle) => key('dm:' + handle), group: key('dm:group:relay-on-call'), myGroup: key('dm:group:page-crew'), oldGroup: key('dm:group:validator-watch'), community: (i) => key('community:' + i) };
-  return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso, notes, muteSubs, root, feedback: [],
+  return { now, me, ids, key, avatars, accounts, byKey, following, followers, muted, blocked, bookmarks, liked, reposted, posts, lists, communities, notifications, conversations, messages, activity, owner, iso, notes, muteSubs, root, feedback: [], posting,
     graph, readers, cardImages, CARDS, pic,
     get trustSeeds() { return trustSeeds; }, set trustSeeds(v) { trustSeeds = v; },
     get keywords() { return keywords; }, set keywords(v) { keywords = v; }, get weights() { return weights; }, set weights(v) { weights = v; }, mk };

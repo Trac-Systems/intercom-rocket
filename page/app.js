@@ -123,7 +123,8 @@ function App({ me0 }) {
   const notes = useTool('notifications', { limit: 1, unread: true }, ['notifications']);
   const dms = useTool('dm_conversations', { limit: 100 }, ['dm']);
   // Closed communities: their posts offer no replies anywhere in the page.
-  const comms = useTool('communities', { limit: 100 }, ['communities']);
+  // Only joined communities' posts reach the page's views; the node allows 20 joined.
+  const comms = useTool('communities', { joined: true, limit: 20 }, ['communities']);
   const closed = useMemo(() => new Set((comms.data?.items || []).filter((c) => c.closed).map((c) => c.id)), [comms.data]);
   // Badges clear like X: Notifications marks what it shows as read, so its badge is 0 while it is open; an open
   // conversation is being read, so its unread messages leave the Messages badge at once.

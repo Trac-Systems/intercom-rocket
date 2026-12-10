@@ -243,6 +243,9 @@ function GroupInfo({ conv, onClose }) {
   const addPeople = async () => {
     const names = handleList(add);
     if (!names.length) return;
+    // Bounded before any lookup: no more names than the group has free seats (at most five).
+    const seats = MAX_GROUP - conv.members.length;
+    if (names.length > seats) { toast(seats > 0 ? 'Room for ' + seats + (seats === 1 ? ' more person' : ' more people') : 'A group has up to ' + MAX_GROUP + ' people'); return; }
     const keys = await resolveKeys(api, names);
     if (!keys) return;
     const fresh = keys.filter((k) => !conv.members.includes(k));

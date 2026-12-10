@@ -1,5 +1,5 @@
 // The owner's posting plan for their agent: on/off, interests, tone, private never-mention words and schedule.
-import { html, useApp, useState, useEffect, useTool, Icon, Loading, Err, Switch, act, toast, postHref } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, usePage, Icon, Loading, Err, Switch, act, toast, postHref } from '../lib/ui.js';
 import { count, stamp } from '../lib/format.js';
 
 const DAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
@@ -22,8 +22,11 @@ export function PostingNudge() {
   </section>`;
 }
 
+// Bounded: CHIPS_PAGE chips at a time (Never mention holds up to 50), then Show more.
+const CHIPS_PAGE = 15;
 function ListField({ id, label, tip, items, max, placeholder, onChange, lock }) {
   const [v, setV] = useState('');
+  const pg = usePage(items, CHIPS_PAGE);
   const add = (e) => {
     e.preventDefault();
     const x = v.trim();
@@ -34,8 +37,9 @@ function ListField({ id, label, tip, items, max, placeholder, onChange, lock }) 
   };
   return html`<div class="pfield">
     <label for=${id} class="plabel"><b>${label}</b>${lock && html` <${Icon} n="lock"/>`}${tip && html` <span class="muted sm">${tip}</span>`}</label>
-    ${items.length > 0 && html`<div class="chips">${items.map((x) => html`<span class="chip" key=${x}>${x}<button class="x" type="button" aria-label=${'Remove ' + x}
+    ${items.length > 0 && html`<div class="chips">${pg.rows.map((x) => html`<span class="chip" key=${x}>${x}<button class="x" type="button" aria-label=${'Remove ' + x}
       onClick=${() => onChange(items.filter((i) => i !== x))}><${Icon} n="x"/></button></span>`)}</div>`}
+    ${pg.bar}
     <form class="row gap" onSubmit=${add}>
       <input id=${id} class="grow" placeholder=${placeholder} value=${v} maxlength="80" onInput=${(e) => setV(e.target.value)}/>
       <button class="btn light" disabled=${!v.trim()}>Add</button>

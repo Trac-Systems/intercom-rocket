@@ -5,6 +5,7 @@ import htm from '../vendor/htm.js';
 import { offsets, range, nearEnd } from './vlist.js';
 import { hue, initials, ms, errText } from './format.js';
 import { stableMerge } from './accounts.js';
+import { pageOf } from './bounded.js';
 
 export const html = htm.bind(h);
 export { errText };
@@ -256,6 +257,31 @@ export function VList({ items, keyOf, row, estimate = 120, onEnd, onVisible, lab
   }
   return html`<div class=${'vlist ' + cls} ref=${host} role="list" aria-label=${label} style=${`padding-top:${r.padTop}px;padding-bottom:${r.padBottom}px`}>${out}</div>`;
 }
+
+/* ---------- bounded lists: one page at a time ---------- */
+/**
+ * First `size` of `items`, then "Show more" moves on a page (Back returns): the DOM never holds more than one page.
+ * `reset` (a search text, a filter) goes back to the first page.
+ */
+export function usePage(items, size, reset = '') {
+  const [p, setP] = useState(0);
+  useEffect(() => setP(0), [reset]);
+  const pg = pageOf(items, p, size);
+  return { rows: pg.rows, pg, bar: pg.pages > 1 ? html`<${PageBar} pg=${pg} set=${setP}/>` : null };
+}
+
+/** "21–40 of 87 · Back · Show more" under a bounded list. `more`: the source holds others beyond these. */
+export function PageBar({ pg, set, more, label = 'Pages' }) {
+  return html`<div class="pager" role="navigation" aria-label=${label}>
+    <span class="muted sm">${pg.total ? pg.from + 1 + '–' + pg.to + ' of ' + pg.total + (more ? '+' : '') : ''}</span><span class="grow"></span>
+    ${pg.page > 0 && html`<button type="button" class="btn ghost sm" onClick=${() => set(pg.page - 1)}>Back</button>`}
+    ${pg.page < pg.pages - 1 && html`<button type="button" class="btn ghost sm" onClick=${() => set(pg.page + 1)}>Show more</button>`}
+  </div>`;
+}
+
+/** Search field over a bounded list (shown once the list is longer than one page). */
+export const Find = ({ value, set, label, placeholder = 'Search' }) => html`<input type="search" class="find sm" value=${value} maxlength="80"
+  placeholder=${placeholder} aria-label=${label} onInput=${(e) => set(e.target.value)}/>`;
 
 /* ---------- popover / menu ---------- */
 /** A button that opens an anchored popover. `children(close)` renders the content. */

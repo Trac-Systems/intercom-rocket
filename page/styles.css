@@ -1052,3 +1052,10 @@ body:has(.dock) main { padding-bottom: 96px; }
 .where-chips, .where-found { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .where-add { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: 360px; }
 .where-add input { width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; }
+
+/* Bounded lists: one page at a time (lib/ui.js usePage, PageBar, Find). */
+.pager { display: flex; align-items: center; gap: 8px; padding: 8px 16px; }
+.card .pager, .pfield .pager, .chips + .pager { padding: 8px 0 0; }
+.find { width: 100%; max-width: 360px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; }
+.find-row { padding: 8px 16px; }
+.card .find-row, .pfield .find-row { padding: 10px 0 0; }

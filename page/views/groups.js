@@ -1,12 +1,13 @@
 // Lists and communities.
 import { handleOf, nameOf } from '../lib/names.js';
-import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Confirm, Switch, act, toast, go, enc } from '../lib/ui.js';
+import { html, useApp, useState, useEffect, useTool, usePage, PageBar, Find, Icon, Avatar, Loading, Err, Empty, Modal, Confirm, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
 import { Composer, ClosedBar } from './post.js';
 import { Account } from './people.js';
 import { at, shortKey, ago, stamp } from '../lib/format.js';
 import { ShareButton } from './share.js';
 import { createFollows, stillRunning } from '../lib/accounts.js';
+import { pageOf, tokens } from '../lib/bounded.js';
 
 /** Joined communities as shown: a click flips every Join button at once (like Follow); the node call runs behind. */
 const joins = createFollows();
@@ -40,18 +41,31 @@ export function Lists({ parts, query }) {
 
 const members = (n) => n + (n === 1 ? ' account' : ' accounts');
 
+const LISTS_PAGE = 20, MEMBERS_PAGE = 25;
+const LIST_MAX = { published: 20, private: 200 };
+
+// Bounded: one index with a type filter, LISTS_PAGE rows at a time (the node keeps up to 100 lists).
 function ListIndex() {
   const l = useTool('lists', { limit: 100 }, ['lists']);
   const [edit, setEdit] = useState(null);
+  const [kind, setKind] = useState('feed');
   const items = l.data?.items || [];
-  const feed = items.filter((x) => x.purpose !== 'mute'), mute = items.filter((x) => x.purpose === 'mute');
+  const feedAll = items.filter((x) => x.purpose !== 'mute'), muteAll = items.filter((x) => x.purpose === 'mute');
+  // Both kinds: a Timelines / Mute lists switch; one kind: its list only.
+  const both = feedAll.length > 0 && muteAll.length > 0;
+  const k = both ? kind : feedAll.length ? 'feed' : 'mute';
+  const pg = usePage(k === 'feed' ? feedAll : muteAll, LISTS_PAGE, k);
+  const feed = k === 'feed' ? pg.rows : [], mute = k === 'mute' ? pg.rows : [];
   const row = (x) => html`<a class="rowlink" key=${x.id} href=${'#/lists/' + enc(x.id)}><span class="tile"><${Icon} n=${x.purpose === 'mute' ? 'mute' : 'list'}/></span>
     <div class="grow"><b>${x.untrustedName}</b><div class="muted sm">${members(x.members.length)}</div></div>
     ${x.published && html`<span class="badge" tabindex="0" data-tip="Signed and shared on your channel">Published</span>`}</a>`;
   return html`<${Head} title="Lists" right=${html`<button class="btn ghost sm" onClick=${() => setEdit({})}><${Icon} n="plus"/>New list</button>`}/>
     ${l.loading ? html`<${Loading}/>` : l.error ? html`<${Err} e=${l.error} retry=${l.reload}/>` : items.length ? html`
+      ${both && html`<div class="find-row"><div class="seg sm" role="radiogroup" aria-label="Type">${[['feed', 'Timelines', feedAll.length], ['mute', 'Mute lists', muteAll.length]].map(([v, lb, n]) =>
+        html`<button role="radio" aria-checked=${k === v} class=${k === v ? 'on' : ''} onClick=${() => setKind(v)}>${lb} · ${n}</button>`)}</div></div>`}
       ${feed.length > 0 && html`<h2 class="sect">Timelines</h2>${feed.map(row)}`}
-      ${mute.length > 0 && html`<h2 class="sect">Mute lists <span class="info" tabindex="0" data-tip="Accounts on these lists are hidden from your views. Publish one so others can subscribe."><${Icon} n="info"/></span></h2>${mute.map(row)}`}`
+      ${mute.length > 0 && html`<h2 class="sect">Mute lists <span class="info" tabindex="0" data-tip="Accounts on these lists are hidden from your views. Publish one so others can subscribe."><${Icon} n="info"/></span></h2>${mute.map(row)}`}
+      ${pg.bar}`
       : html`<${Empty} title="No lists yet" sub="Group accounts into a timeline, or into a mute list others can subscribe to."/>`}
     ${edit && html`<${ListEdit} list=${edit} onClose=${() => setEdit(null)}/>`}`;
 }
@@ -64,7 +78,12 @@ function ListEdit({ list, onClose }) {
   const [add, setAdd] = useState('');
   const save = async () => {
     let next = list.members || [];
-    for (const h of add.split(/[\s,]+/).map((x) => x.replace(/^@/, '')).filter(Boolean)) {
+    // Bounded before any lookup: no more handles than the list still has room for (20 published, 200 private).
+    const max = pub ? LIST_MAX.published : LIST_MAX.private;
+    const room = Math.max(0, max - next.length);
+    const t = tokens(add, room);
+    if (t.over) { toast(room ? 'Add up to ' + room + ' more accounts' + (pub ? ' (published lists hold ' + max + ')' : '') : (pub ? 'Published lists' : 'Lists') + ' hold up to ' + max + ' accounts'); return; }
+    for (const h of t.list) {
       const r = await api.tool('profile', /^[0-9a-f]{64}$/.test(h) ? { key: h } : { handle: h }).catch(() => null);
       if (!r?.profile) { toast('No account @' + h + ' seen yet'); return; }
       if (!next.includes(r.profile.key)) next = [...next, r.profile.key];
@@ -102,10 +121,18 @@ function ListView({ id, by }) {
   const mute = x?.purpose === 'mute';
   const [tab, setTab] = useState('posts');
   const [edit, setEdit] = useState(false);
+  const [mq, setMq] = useState('');
+  const [mp, setMp] = useState(0);
   const shown = mute ? 'members' : tab;
   const dir = useTool('directory', { limit: 100 }, ['directory']);
   const known = new Map((dir.data?.accounts || []).map((a) => [a.key, a]));
-  const accts = (x?.members || []).map((k) => known.get(k) || profiles.get(k) || { key: k, unknown: true });
+  // Bounded: MEMBERS_PAGE account rows at a time (a private list holds up to 200), with a search over names and keys.
+  const mt = mq.trim().replace(/^@/, '').toLowerCase();
+  const card = (k) => known.get(k) || profiles.get(k) || { key: k, unknown: true };
+  const hit = (x?.members || []).filter((k) => { if (!mt) return true; const a = card(k); return k.startsWith(mt) || (a.handle || '').toLowerCase().includes(mt) || (a.untrustedName || '').toLowerCase().includes(mt); });
+  useEffect(() => setMp(0), [mt]);
+  const mpg = pageOf(hit, mp, MEMBERS_PAGE);
+  const accts = mpg.rows.map(card);
   const by_ = theirs ? profiles.get(by) || known.get(by) : null;
   const sub = x ? (mute ? 'Mute list · ' : '') + members(x.members.length) + (theirs ? ' · ' + at(by_?.handle, by) : '') : '';
   if (l.loading) return html`<${Head} title="List" back/><${Loading}/>`;
@@ -115,11 +142,14 @@ function ListView({ id, by }) {
         ${theirs ? (mute && html`<${MuteListButton} l=${x}/>`) : html`<button class="btn ghost sm" onClick=${() => setEdit(true)}>Edit</button>`}</div>`}
       tabs=${!mute && html`<div class="tabs" role="tablist" aria-label="List">${[['posts', 'Posts'], ['members', 'Accounts']].map(([k, lb]) =>
         html`<button role="tab" aria-selected=${tab === k} class=${tab === k ? 'on' : ''} onClick=${() => setTab(k)}>${lb}</button>`)}</div>`}/>
+    ${shown === 'members' && x.members.length > MEMBERS_PAGE && html`<div class="find-row"><${Find} value=${mq} set=${setMq} label="Search accounts on this list" placeholder="Search accounts on this list"/></div>`}
     ${shown === 'posts' ? html`<${Feed} args=${theirs ? { scope: 'list', id, key: by } : { scope: 'list', id }} empty=${{ title: 'No posts from this list yet' }}/>`
-      : accts.length ? accts.map((a) => html`<div class="row member" key=${a.key}>${a.unknown
+      : accts.length ? html`${accts.map((a) => html`<div class="row member" key=${a.key}>${a.unknown
           ? html`<div class="acct compact"><${Avatar} p=${a} size=${40}/><div class="acct-m"><span class="mono muted" tabindex="0" data-tip="Not seen by your node yet">${shortKey(a.key)}</span></div></div>`
           : html`<${Account} p=${a} compact/>`}
-          ${!theirs && html`<button class="iconbtn" aria-label=${'Remove ' + handleOf(a, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)
+          ${!theirs && html`<button class="iconbtn" aria-label=${'Remove ' + handleOf(a, a.key)} data-tip="Remove" onClick=${() => act(() => api.tool('list_set', { id, members: x.members.filter((k) => k !== a.key) }), 'Removed')}><${Icon} n="x"/></button>`}</div>`)}
+        ${mpg.pages > 1 && html`<${PageBar} pg=${mpg} set=${setMp} label="Account pages"/>`}`
+      : mt ? html`<${Empty} title="No account matches"/>`
       : html`<${Empty} title="No accounts yet" sub=${theirs ? '' : 'Add accounts with Edit.'}/>`}
     ${edit && html`<${ListEdit} list=${x} onClose=${() => setEdit(false)}/>`}`;
 }
@@ -129,17 +159,39 @@ export function Communities({ parts }) {
   return parts[1] ? html`<${CommunityView} id=${parts[1]}/>` : html`<${CommunityIndex}/>`;
 }
 
+// Joined: the node allows 20, read with the `joined` filter (never pushed out by newer catalog entries).
+// Discover: DISCOVER_PAGE rows at a time with a name search. The tool has no "not joined" filter or offset, so a page
+// asks for its end plus JOINED_MAX (every joined one could be among them) and drops the joined; past DISCOVER_DEEP rows
+// the search narrows it down.
+const JOINED_MAX = 20, DISCOVER_PAGE = 20, DISCOVER_DEEP = 80;
 function CommunityIndex() {
-  const c = useTool('communities', { limit: 100 }, ['communities']);
+  const j = useTool('communities', { joined: true, limit: JOINED_MAX }, ['communities']);
+  const [q, setQ] = useState('');
+  const [page, setPage] = useState(0);
+  const t = q.trim();
+  useEffect(() => setPage(0), [t]);
+  const end = Math.min(DISCOVER_DEEP, (page + 1) * DISCOVER_PAGE);
+  const d = useTool('communities', { limit: end + JOINED_MAX + 1, ...(t && { query: t }) }, ['communities']);
   const [make, setMake] = useState(false);
-  const items = c.data?.items || [];
-  const joined = items.filter((x) => x.joined), other = items.filter((x) => !x.joined);
+  const joined = j.data?.items || [];
+  const other = (d.data?.items || []).filter((x) => !x.joined);
+  // A next page exists when more unjoined ones came back than this page ends at; past DISCOVER_DEEP, search instead.
+  const next = end < DISCOVER_DEEP && other.length > end;
+  const deeper = other.length > end || !!d.data?.more;
+  const pg = pageOf(other.slice(0, end), page, DISCOVER_PAGE);
+  const bar = { ...pg, pages: pg.page + (next ? 2 : 1) };
   const row = (x) => html`<${CommunityRow} key=${x.id} c=${x}/>`;
+  const first = j.loading || (d.loading && !d.data && !t && !page);
   return html`<${Head} title="Communities" right=${html`<button class="btn ghost sm" onClick=${() => setMake(true)}><${Icon} n="plus"/>Create</button>`}/>
-    ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : html`
+    ${first ? html`<${Loading}/>` : j.error || d.error ? html`<${Err} e=${j.error || d.error} retry=${() => { j.reload(); d.reload(); }}/>` : html`
       ${joined.length > 0 && html`<h2 class="sect">Joined</h2>${joined.map(row)}`}
-      ${other.length > 0 && html`<h2 class="sect">Discover</h2>${other.map(row)}`}
-      ${!items.length && html`<${Empty} title="No communities yet"/>`}`}
+      ${(other.length > 0 || t || page > 0) && html`<h2 class="sect">Discover</h2>
+        <div class="find-row"><${Find} value=${q} set=${setQ} label="Search communities" placeholder="Search communities by name"/></div>
+        ${d.loading && !d.data ? html`<${Loading}/>` : pg.rows.map(row)}
+        ${t && !other.length && !d.loading && html`<p class="muted pad">No community matches.</p>`}
+        ${bar.pages > 1 && html`<${PageBar} pg=${bar} set=${setPage} more=${deeper} label="Discover pages"/>`}
+        ${deeper && !next && html`<p class="muted sm pad">${t ? 'More match: type more of the name.' : 'Search to find others.'}</p>`}`}
+      ${!joined.length && !other.length && !t && html`<${Empty} title="No communities yet"/>`}`}
     ${make && html`<${CommunityCreate} onClose=${() => setMake(false)}/>`}`;
 }
 
@@ -285,7 +337,7 @@ function CommunityCreate({ onClose, community }) {
 
 function CommunityView({ id }) {
   const { api, me, setMod } = useApp();
-  const c = useTool('communities', { limit: 100 }, ['communities']);
+  const c = useTool('communities', { ids: [id], limit: 1 }, ['communities']);
   const x = (c.data?.items || []).find((i) => i.id === id);
   const isMod = moderates(x, me?.key);
   const [editing, setEditing] = useState(false);
