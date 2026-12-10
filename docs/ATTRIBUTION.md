@@ -8,3 +8,11 @@ snapshot includes its own license and upstream revision metadata.
 
 The bundled SQLite FTS5 extension is public-domain SQLite code. It supplies the same
 search module on Node builds that omit FTS5. [SQLite component and build notes](../vendor/sqlite-fts5/README.md)
+
+The Relay reaction pictures in `page/assets/emoji/` are from Microsoft's
+[Fluent Emoji](https://github.com/microsoft/fluentui-emoji) (3D style, scaled down), MIT license
+(`page/assets/emoji/LICENSE-fluentui-emoji.txt`).
+
+`page/vendor/qr.js` is a trimmed ES-module port of Project Nayuki's
+[QR Code generator](https://www.nayuki.io/page/qr-code-generator-library), MIT license
+(`page/vendor/LICENSE-qrcodegen`).
