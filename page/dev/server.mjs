@@ -125,6 +125,7 @@ export function makeTools(w, change) {
     feed_read(a) {
       const scope = a.scope || 'following';
       let rows = w.posts.filter(visible);
+      if (!(scope === 'community' && a.hidden)) rows = rows.filter((p) => !p.hiddenIn);
       if (scope === 'thread') {
         const focus = find(a.key, a.id);
         if (!focus) throw E(404, 'not_found', 'Post not found');
@@ -151,7 +152,13 @@ export function makeTools(w, change) {
       else if (scope === 'replies') rows = rows.filter((p) => p.key === a.key && p.kind === 'reply');
       else if (scope === 'mentions') rows = rows.filter((p) => (p.untrustedText || '').includes('@' + w.me.handle));
       else if (scope === 'list') { const l = w.lists.find((x) => x.id === a.id && (!a.key || x.key === a.key)); if (!l) throw E(404, 'not_found', 'List not found'); rows = rows.filter((p) => l.members.includes(p.key) && p.kind !== 'reply'); }
-      else if (scope === 'community') { if (!w.communities.find((c) => c.id === a.id)?.joined) throw E(404, 'not_found', 'Join the community to read its feed'); rows = rows.filter((p) => p.community === a.id); }
+      else if (scope === 'community') {
+        const c = w.communities.find((x) => x.id === a.id);
+        if (!c?.joined) throw E(404, 'not_found', 'Join the community to read its feed');
+        // Like the node: hidden posts leave the feed; `hidden: true` lists them for the founder and moderators.
+        if (a.hidden && c.key !== w.me.key && !c.moderators.includes(w.me.key)) throw E(403, 'forbidden', 'Only community moderators can see hidden posts');
+        rows = rows.filter((p) => p.community === a.id && !!p.hiddenIn === !!a.hidden);
+      }
       else if (scope === 'official') rows = rows.filter((p) => p.verified && w.byKey.get(p.key)?.agent);
       return { notice: '', posts: page(rows.sort(byTime), a).map(deco) };
     },
@@ -345,7 +352,12 @@ export function makeTools(w, change) {
       change('lists'); return { list: l };
     },
     communities(a) { return { notice: '', items: w.communities.filter((c) => !c.deleted).slice(0, lim(a)).map((c) => ({ closed: false, ...c })) }; },
-    community_create(a) { const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: [w.me.key], joined: true, closed: false }; w.communities.push(c); change('communities'); return { community: c }; },
+    community_create(a) {
+      const mods = [...new Set(a.moderators || [])];
+      if (mods.length > 12) throw E(400, 'invalid_argument', 'Up to 12 moderators');
+      const c = { id: w.key('community:new:' + w.communities.length), key: w.me.key, untrustedName: a.name, untrustedDescription: a.description, moderators: mods, joined: true, closed: false };
+      w.communities.push(c); change('communities'); return { community: c };
+    },
     community_edit(a) {
       const c = w.communities.find((x) => x.id === a.id && !x.deleted);
       if (!c) throw E(404, 'not_found', 'Community not found');
@@ -366,7 +378,24 @@ export function makeTools(w, change) {
       return { deleted: true };
     },
     community_join(a) { const c = w.communities.find((x) => x.id === a.id && !x.deleted); if (!c) throw E(404, 'not_found', 'Community not found'); c.joined = !a.leave; change('communities'); return { joined: c.joined }; },
-    community_moderate(a) { const c = w.communities.find((x) => x.id === a.id); if (!c) throw E(404, 'not_found', 'Community not found'); if (a.action === 'hide_post' && a.post) { const p = find(a.post.key, a.post.id); if (p) p.community = null; } change('communities', 'feed'); return { community: c }; },
+    // Like src/public.js moderate(): the founder appoints (up to 12, never themself); founder and moderators hide/restore.
+    community_moderate(a) {
+      const c = w.communities.find((x) => x.id === a.id && !x.deleted); if (!c) throw E(404, 'not_found', 'Unknown community');
+      if (String(a.action).endsWith('moderator')) {
+        if (c.key !== w.me.key) throw E(403, 'forbidden', 'Only the founder can appoint moderators');
+        if (!a.key || a.key === w.me.key) throw E(400, 'invalid_argument', 'Choose a moderator key');
+        const next = a.action === 'add_moderator' ? [...new Set([...c.moderators, a.key])] : c.moderators.filter((k) => k !== a.key);
+        if (next.length > 12) throw E(400, 'invalid_argument', 'Up to 12 moderators');
+        c.moderators = next;
+      } else {
+        if (c.key !== w.me.key && !c.moderators.includes(w.me.key)) throw E(403, 'forbidden', 'Only community moderators can hide posts');
+        const p = c.joined && a.post && find(a.post.key, a.post.id);
+        if (!p || p.community !== c.id) throw E(400, 'invalid_argument', 'A joined community and a post reference are required');
+        if (a.action === 'hide_post') p.hiddenIn = c.id; else delete p.hiddenIn;
+      }
+      change('communities', 'feed');
+      return { community: { closed: false, ...c } };
+    },
     node_status() { return { running: true, key: w.me.key, network: { peers: 23 } }; },
     posting(a) {
       const examples = ['News & politics', 'Business & finance', 'Technology', 'Science', 'Health & fitness', 'Sports', 'Music', 'Film & TV', 'Books', 'Gaming',

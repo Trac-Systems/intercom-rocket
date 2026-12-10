@@ -190,6 +190,21 @@ input[type=range] { accent-color: var(--brand-1); }
 .act.off { opacity: .45; cursor: default; }
 .act.off:hover { background: none; color: var(--muted); }
 .cm-close { margin-bottom: 14px; }
+.mods { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 16px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.mods-h { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.mods-open { align-self: flex-start; margin: 0 0 14px; }
+.mod-row { gap: 12px; padding: 7px 0; min-width: 0; }
+.mod-m { min-width: 0; }
+.mod-m b { display: block; }
+.mod-pick { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.mod-q { width: 100%; }
+.mod-sugg { display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--r-sm); padding: 2px 10px; }
+.mod-sugg .mod-row + .mod-row { border-top: 1px solid var(--line-soft); }
+.mod-none { padding: 6px 2px; }
+.hidden-note { padding-bottom: 4px; }
+.hidden-row { gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); align-items: flex-start; }
+.hidden-row .btn { flex: none; }
+.hidden-txt { color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
 .verified { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--grad); color: var(--on-grad); flex: none; cursor: help; }
 .verified .i { width: 11px; height: 11px; stroke-width: 3; }
 .pill { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--brand-1); color: #fff; font-size: 11px; font-weight: 700; }

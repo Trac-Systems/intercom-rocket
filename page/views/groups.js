@@ -1,10 +1,10 @@
 // Lists and communities.
-import { handleOf } from '../lib/names.js';
+import { handleOf, nameOf } from '../lib/names.js';
 import { html, useApp, useState, useEffect, useTool, Icon, Avatar, Loading, Err, Empty, Modal, Confirm, Switch, act, toast, go, enc } from '../lib/ui.js';
 import { Head, Feed } from './feeds.js';
 import { Composer, ClosedBar } from './post.js';
 import { Account } from './people.js';
-import { at, shortKey } from '../lib/format.js';
+import { at, shortKey, ago, stamp } from '../lib/format.js';
 import { ShareButton } from './share.js';
 import { createFollows, stillRunning } from '../lib/accounts.js';
 
@@ -147,8 +147,105 @@ function CommunityRow({ c }) {
   const { api } = useApp();
   return html`<a class="rowlink" href=${'#/communities/' + enc(c.id)}><span class="tile grad"><${Icon} n="users"/></span>
     <div class="grow"><div class="row gap-s"><b class="clamp">${c.untrustedName}</b>${c.closed && html`<${ClosedBadge}/>`}</div>${c.untrustedDescription && html`<div class="muted sm clamp">${c.untrustedDescription}</div>`}
-      <div class="muted sm">${c.moderators.length} ${c.moderators.length === 1 ? 'moderator' : 'moderators'}</div></div>
+      <div class="muted sm">${modCount(c)}</div></div>
     <${JoinButton} c=${c}/></a>`;
+}
+
+/* ---------- moderators: the founder appoints up to 12 (src/public.js moderate), founder and moderators hide posts ---------- */
+const MAX_MODS = 12;
+const isKey = (q) => /^[0-9a-f]{64}$/.test(q);
+/** The founder is a moderator too: the node lets them hide and restore posts, though `moderators` never lists them. */
+export const moderates = (c, meKey) => !!c && !!meKey && (c.key === meKey || c.moderators.includes(meKey));
+const modCount = (c) => c.moderators.length + (c.moderators.length === 1 ? ' moderator' : ' moderators');
+
+/** Cards for a few keys: what the page already knows, else the node's directory. */
+function useCards(keys) {
+  const { profiles } = useApp();
+  const missing = keys.filter((k) => !profiles.get(k));
+  const d = useTool('directory', missing.length ? { keys: missing.slice(0, 50) } : null, ['directory']);
+  const got = new Map((d.data?.accounts || []).map((a) => [a.key, a]));
+  return (k) => profiles.get(k) || got.get(k) || { key: k, unknown: true };
+}
+
+function ModRow({ p, founder, onRemove }) {
+  return html`<div class="row mod-row" data-key=${p.key}>
+    <${Avatar} p=${p} size=${36}/>
+    <div class="grow mod-m"><b class="clamp">${p.unknown ? shortKey(p.key) : nameOf(p)}</b>
+      <div class="muted sm"><span class="mono" tabindex="0" data-tip=${p.key}>${shortKey(p.key)}</span>${!p.unknown && p.handle ? ' · @' + p.handle : ''}</div></div>
+    ${founder ? html`<span class="badge">Founder</span>`
+      : onRemove && html`<button class="btn ghost sm danger-t" aria-label=${'Remove ' + (p.handle ? '@' + p.handle : shortKey(p.key)) + ' as moderator'} onClick=${onRemove}>Remove</button>`}
+  </div>`;
+}
+
+/** Pick a person: people I follow first, then the directory; a pasted 64-hex key works for anyone. */
+function ModPicker({ taken, onPick }) {
+  const { me } = useApp();
+  const [q, setQ] = useState('');
+  const t = q.trim().replace(/^@/, '').toLowerCase();
+  const fol = useTool('follows', me?.key ? { key: me.key, direction: 'following', limit: 100 } : null, ['profiles']);
+  const dir = useTool('directory', t.length >= 2 && !isKey(t) ? { q: t, limit: 8 } : null, ['directory']);
+  const match = (a) => !t || (a.handle || '').toLowerCase().includes(t) || (a.untrustedName || '').toLowerCase().includes(t);
+  const seen = new Set([...taken, me?.key]);
+  const out = [];
+  const push = (a, why) => { if (a?.key && !seen.has(a.key)) { seen.add(a.key); out.push({ ...a, why }); } };
+  if (isKey(t)) push({ key: t, unknown: true }, 'Pasted key');
+  for (const a of (fol.data?.accounts || []).filter(match)) push(a, 'You follow');
+  if (t.length >= 2) for (const a of dir.data?.accounts || []) push(a, '');
+  const list = out.slice(0, 6);
+  return html`<div class="mod-pick">
+    <input class="mod-q" value=${q} placeholder="Search people you follow, or paste a key" aria-label="Find a moderator"
+      onInput=${(e) => setQ(e.target.value)}/>
+    ${list.length ? html`<div class="mod-sugg" role="listbox" aria-label="People">${list.map((a) => html`<div class="row mod-row" key=${a.key}>
+        <${Avatar} p=${a} size=${32}/>
+        <div class="grow mod-m"><b class="clamp">${a.unknown ? shortKey(a.key) : nameOf(a)}</b><div class="muted sm">${a.unknown ? 'Not seen by your node yet' : handleOf(a, a.key)}${a.why ? ' · ' + a.why : ''}</div></div>
+        <button class="btn light sm" onClick=${() => { onPick(a.key); setQ(''); }}>Add</button></div>`)}</div>`
+      : t && html`<div class="muted sm mod-none">No one found. Paste their public key to add anyone.</div>`}
+  </div>`;
+}
+
+/** Founder's moderator list in the edit dialog: changes go out at once (each is a signed community update). */
+function ModeratorsEdit({ c }) {
+  const { api, me } = useApp();
+  const card = useCards([c.key, ...c.moderators]);
+  const full = c.moderators.length >= MAX_MODS;
+  const set = (action, key) => act(() => api.tool('community_moderate', { id: c.id, key, action }), action === 'add_moderator' ? 'Moderator added' : 'Moderator removed');
+  return html`<section class="mods" aria-label="Moderators">
+    <div class="mods-h"><b>Moderators</b><span class="muted sm">${c.moderators.length} of ${MAX_MODS} · they can hide posts and restore them</span></div>
+    <${ModRow} p=${card(c.key)} founder/>
+    ${c.moderators.map((k) => html`<${ModRow} key=${k} p=${card(k)} onRemove=${c.key === me?.key ? () => set('remove_moderator', k) : null}/>`)}
+    ${c.key === me?.key && (full ? html`<div class="muted sm">A community has up to ${MAX_MODS} moderators.</div>`
+      : html`<${ModPicker} taken=${[c.key, ...c.moderators]} onPick=${(k) => set('add_moderator', k)}/>`)}
+  </section>`;
+}
+
+/** Create: moderators are optional and go out with the community itself. */
+function ModeratorsStep({ mods, setMods }) {
+  const { me } = useApp();
+  const [open, setOpen] = useState(mods.length > 0);
+  const card = useCards(mods);
+  if (!open) return html`<button class="btn ghost sm mods-open" onClick=${() => setOpen(true)}><${Icon} n="plus"/>Add moderators (optional)</button>`;
+  return html`<section class="mods" aria-label="Moderators">
+    <div class="mods-h"><b>Moderators</b><span class="muted sm">Optional · up to ${MAX_MODS} · they can hide posts and restore them</span></div>
+    ${mods.map((k) => html`<${ModRow} key=${k} p=${card(k)} onRemove=${() => setMods(mods.filter((x) => x !== k))}/>`)}
+    ${mods.length < MAX_MODS && html`<${ModPicker} taken=${[me?.key, ...mods]} onPick=${(k) => setMods([...mods, k])}/>`}
+  </section>`;
+}
+
+/** What moderators hid in this community, with Restore. Only founder and moderators can read it. */
+function HiddenPosts({ c }) {
+  const { api } = useApp();
+  const h = useTool('feed_read', { scope: 'community', id: c.id, hidden: true, limit: 50 }, ['feed']);
+  const rows = h.data?.posts || [];
+  if (h.loading) return html`<${Loading}/>`;
+  if (h.error) return html`<${Err} e=${h.error} retry=${h.reload}/>`;
+  if (!rows.length) return html`<${Empty} title="Nothing hidden" sub="Posts you or another moderator hide from this community show up here, so you can restore them."/>`;
+  return html`<p class="pad muted sm hidden-note">Hidden for everyone in ${c.untrustedName}. Only the founder and moderators see this list.</p>
+    ${rows.map((p) => html`<div class="row hidden-row" key=${p.key + '/' + p.id}>
+      <${Avatar} p=${p} size=${36}/>
+      <div class="grow mod-m"><div class="row gap-s"><b class="clamp">${nameOf(p)}</b><span class="muted sm" data-tip=${stamp(p.at)} tabindex="0">${ago(p.at)}</span></div>
+        <div class="hidden-txt clamp">${p.untrustedText || ''}</div></div>
+      <button class="btn light sm" onClick=${() => act(() => api.tool('community_moderate', { id: c.id, post: { key: p.key, id: p.id }, action: 'restore_post' }), 'Restored').then((r) => { if (r) h.reload(); })}>Restore</button>
+    </div>`)}`;
 }
 
 const CLOSED_TIP = 'Closed by the founder: posts stay readable, nobody can post or reply';
@@ -161,12 +258,14 @@ function CommunityCreate({ onClose, community }) {
   const [name, setName] = useState(community?.untrustedName ?? ''), [desc, setDesc] = useState(community?.untrustedDescription ?? '');
   const [closed, setClosed] = useState(!!community?.closed);
   const [ask, setAsk] = useState(false);
+  const [mods, setMods] = useState([]);
   const flip = !!community && closed !== !!community.closed;
   return html`<${Modal} title=${community ? 'Edit community' : 'Create community'} onClose=${onClose} cls="small">
     <label class="field"><span>Name</span><input value=${name} maxlength="80" onInput=${(e) => setName(e.target.value)}/></label>
     <label class="field"><span>Description</span><textarea rows="3" maxlength="160" value=${desc} onInput=${(e) => setDesc(e.target.value)}></textarea></label>
     ${community && html`<div class="setrow cm-close"><div><b>Closed</b><div class="muted sm">Posts stay readable. Nobody can post or reply until you reopen it.</div></div>
       <${Switch} on=${closed} label="Closed" onChange=${setClosed}/></div>`}
+    ${community ? html`<${ModeratorsEdit} c=${community}/>` : html`<${ModeratorsStep} mods=${mods} setMods=${setMods}/>`}
     <div class="row end gap">${community && html`<button class="btn ghost danger-t" onClick=${() => setAsk(true)}>Delete</button><span class="grow"></span>`}
     <button class="btn primary" disabled=${!name.trim()} onClick=${async () => {
       if (community) {
@@ -175,7 +274,7 @@ function CommunityCreate({ onClose, community }) {
         if (r) onClose();
         return;
       }
-      const r = await act(() => api.tool('community_create', { name, description: desc || undefined }), 'Community created');
+      const r = await act(() => api.tool('community_create', { name, description: desc || undefined, ...(mods.length && { moderators: mods }) }), 'Community created');
       if (r) { onClose(); go('communities/' + enc(r.community.id)); }
     }}>${community ? 'Save' : 'Create'}</button></div>
     ${ask && html`<${Confirm} title="Delete community?" body=${`“${community.untrustedName}” and its posts are removed for everyone on up-to-date nodes. This can’t be undone.`} action="Delete" danger
@@ -188,14 +287,18 @@ function CommunityView({ id }) {
   const { api, me, setMod } = useApp();
   const c = useTool('communities', { limit: 100 }, ['communities']);
   const x = (c.data?.items || []).find((i) => i.id === id);
-  const isMod = !!x && x.moderators.includes(me?.key);
+  const isMod = moderates(x, me?.key);
   const [editing, setEditing] = useState(false);
+  const [tab, setTab] = useState('posts');
+  const shown = isMod && x?.joined ? tab : 'posts';
   // A community that disappears while open (deleted by its founder) sends the reader back to the list.
   const [seen, setSeen] = useState(false);
   useEffect(() => { if (x) setSeen(true); else if (seen && c.data) go('communities'); }, [!!x, !!c.data]);
   // Post menus offer "Hide from community" while a community I moderate is open.
   useEffect(() => { setMod(isMod ? id : null); return () => setMod(null); }, [isMod, id]);
-  return html`<${Head} title=${x ? html`${x.untrustedName}${x.closed && html`<${ClosedBadge}/>`}` : 'Community'} sub=${x ? x.moderators.length + (x.moderators.length === 1 ? ' moderator' : ' moderators') : ''} back
+  return html`<${Head} title=${x ? html`${x.untrustedName}${x.closed && html`<${ClosedBadge}/>`}` : 'Community'} sub=${x ? modCount(x) + (isMod ? (x.key === me?.key ? ' · you founded it' : ' · you moderate') : '') : ''} back
+      tabs=${isMod && x?.joined && html`<div class="tabs" role="tablist" aria-label="Community">${[['posts', 'Posts'], ['hidden', 'Hidden posts']].map(([k, lb]) =>
+        html`<button role="tab" aria-selected=${shown === k} class=${shown === k ? 'on' : ''} onClick=${() => setTab(k)}>${lb}</button>`)}</div>`}
       right=${x && html`<div class="row gap-s">
         <${ShareButton} kind="community" item=${x} cls="iconbtn"/>
         ${x.key === me?.key && html`<button class="btn sm ghost" onClick=${() => setEditing(true)}>Edit</button>`}
@@ -203,6 +306,7 @@ function CommunityView({ id }) {
     ${editing && x && html`<${CommunityCreate} community=${x} onClose=${() => setEditing(false)}/>`}
     ${x?.untrustedDescription && html`<p class="pad muted">${x.untrustedDescription}</p>`}
     ${c.loading ? html`<${Loading}/>` : c.error ? html`<${Err} e=${c.error} retry=${c.reload}/>` : !x ? html`<${Empty} title="Community not found"/>`
+      : x.joined && shown === 'hidden' ? html`<${HiddenPosts} c=${x}/>`
       : x.joined ? html`${x.closed ? html`<${ClosedBar}/>` : html`<${Composer} inline community=${id}/>`}<${Feed} args=${{ scope: 'community', id }} empty=${{ title: 'No posts yet', sub: 'Start the conversation.' }}/>`
       : html`<${Empty} title="Join to read and post"/>`}`;
 }

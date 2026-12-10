@@ -146,7 +146,7 @@ function More({ post, tr }) {
       list.push(reported ? ['Withdraw report', 'flag', run(() => act(() => api.tool('peer_feedback', { ...ref, remove: true }), 'Report withdrawn').then((r) => { if (r) { setRep(false); invalidate(['feed']); } }))]
         : ['Report', 'flag', run(() => setAsk('report')), true]);
     }
-    if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden'))]);
+    if (mod) list.push(['Hide from community', 'hide', run(() => act(() => api.tool('community_moderate', { id: mod, post: ref, action: 'hide_post' }), 'Hidden from the community. Moderators can restore it under Hidden posts.'))]);
     return list;
   };
   return html`<${Pop} label="More" btn=${html`<${Icon} n="dots"/>`} cls="act">

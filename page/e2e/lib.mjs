@@ -20,7 +20,7 @@ export const SHELL = process.env.ROCKET_HEADLESS_SHELL ||
 export async function setup({ port = 0 } = {}) {
   if (!existsSync(SHELL)) throw new Error('chrome-headless-shell not found: ' + SHELL);
   const server = await startServer({ port });
-  const browser = await chromium.launch({ executablePath: SHELL });
+  const browser = await chromium.launch({ executablePath: SHELL, args: ['--mute-audio'] });
   const base = `http://127.0.0.1:${server.port}/`;
   return { server, browser, base, close: async () => { await browser.close(); await server.close(); } };
 }
