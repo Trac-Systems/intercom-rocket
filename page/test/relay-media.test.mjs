@@ -59,8 +59,9 @@ test('capture worklet downmixes and transfers a 20 ms packet', () => {
   }
   assert.equal(capture.messages.length, 1);
   assert.equal(capture.messages[0].samples.length, 960);
-  assert.equal(capture.messages[0].samples[0], 0.375);
-  assert.equal(capture.messages[0].samples.at(-1), 0.375);
+  // (0.5 + 0.25) / 2; the leveler may have moved its gain a little over the packet (it ramps from 1).
+  assert.ok(Math.abs(capture.messages[0].samples[0] - 0.375) < 1e-3);
+  assert.ok(Math.abs(capture.messages[0].samples.at(-1) / 0.375 - 1) < 0.1);
   for (let i = 0; i < 80; i++) {
     capture.process([[new Float32Array(128)]]);
     test.advance(128);
@@ -215,7 +216,9 @@ test('shared sound keeps its stereo, voices play on both sides, and only voices 
   for (let i = 0; i < 8; i++) capture.process([[new Float32Array(128).fill(0.5), new Float32Array(128).fill(-0.25)]]);
   const [packet] = capture.messages;
   assert.equal(packet.samples.length, 960);
-  assert.ok(packet.samples.every(sample => sample === 0.5) && packet.right.every(sample => sample === -0.25));
+  // Both channels kept, with one gain for both (shared sound starts 12 dB down while the leveler settles).
+  assert.ok(packet.samples.every((sample, i) => sample > 0 && Math.abs(packet.right[i] / sample + 0.5) < 1e-6));
+  assert.ok(Math.abs(packet.samples[0] / 0.5 - 10 ** (-12 / 20)) < 0.01, 'first sample 12 dB down');
 
   const mix = test.create('mix');
   // A listener: voices and shared sound share the 250 ms floor, so both play together here.
@@ -243,4 +246,72 @@ test('shared sound keeps its stereo, voices play on both sides, and only voices 
   }
   const levels = mix.messages.find(message => message.levels?.host > 0)?.levels;
   assert.ok(levels && !Object.hasOwn(levels, 'host#share'));
+});
+
+// Loudness leveling (12-10: a voice needed 100%+ while shared music needed 10-20% to sound equal).
+const rmsDb = values => { let p = 0; for (const v of values) p += v * v; return 10 * Math.log10(p / values.length); };
+function feed(test, node, seconds, make, channels = 1, from = 0) {
+  const out = [];
+  const frames = Math.round(seconds * 48_000 / 128);
+  for (let f = 0; f < frames; f++) {
+    const block = new Float32Array(128);
+    for (let i = 0; i < 128; i++) block[i] = make((from + f * 128 + i) / 48_000);
+    node.process([channels === 2 ? [block, block.slice()] : [block]]);
+    test.advance(128);
+    while (node.messages.length) { out.push(...node.messages.shift().samples); node.port.onmessage({ data: null }); }
+  }
+  return out;
+}
+const sine = (db, hz = 1000) => t => Math.SQRT2 * 10 ** (db / 20) * Math.sin(2 * Math.PI * hz * t);
+
+test('leveling brings a quiet voice and loud shared music to the same loudness', () => {
+  const test = worklets();
+  const voice = feed(test, test.create('capture'), 8, sine(-33));
+  const music = feed(test, test.create('capture-stereo'), 8, sine(-9, 440), 2);
+  const voiceEnd = rmsDb(voice.slice(-48_000)), musicEnd = rmsDb(music.slice(-48_000));
+  assert.ok(Math.abs(voiceEnd - musicEnd) < 1.5, `voice ${voiceEnd.toFixed(1)} dB vs music ${musicEnd.toFixed(1)} dB`);
+  assert.ok(Math.abs(voiceEnd + 24) < 1.5, 'both near -24 dB: ' + voiceEnd.toFixed(1));
+  // Shared sound never starts with a blast: its first 20 ms already go out 12 dB down.
+  assert.ok(rmsDb(music.slice(0, 960)) < -20, 'first packet ' + rmsDb(music.slice(0, 960)).toFixed(1));
+  // Settled within about 1.5 s, not tens of seconds.
+  assert.ok(Math.abs(rmsDb(music.slice(2 * 48_000, 3 * 48_000)) + 24) < 2, 'music settled after 2 s');
+});
+
+test('leveling holds its gain through pauses and moves slowly afterwards (no pumping)', () => {
+  const test = worklets();
+  const capture = test.create('capture');
+  feed(test, capture, 5, sine(-30));
+  const before = capture.leveler.gainDb;
+  feed(test, capture, 3, () => 0, 1, 5 * 48_000); // a pause: silence is not measured
+  assert.equal(capture.leveler.gainDb, before);
+  // A soft passage 6 dB down for 1 s moves the gain by at most ~2 dB.
+  feed(test, capture, 1, sine(-36), 1, 8 * 48_000);
+  assert.ok(capture.leveler.gainDb - before <= 2.1, 'gain rose ' + (capture.leveler.gainDb - before).toFixed(2) + ' dB');
+});
+
+test('leveling: the sender volume applies on top, ramps, and peaks never clip', () => {
+  const test = worklets();
+  const capture = test.create('capture');
+  feed(test, capture, 4, sine(-30));
+  const full = rmsDb(feed(test, capture, 1, sine(-30), 1, 4 * 48_000).slice(-9600));
+  capture.port.onmessage({ data: { volume: 0.1 } });
+  const low = feed(test, capture, 1, sine(-30), 1, 5 * 48_000);
+  assert.ok(Math.abs(rmsDb(low.slice(-9600)) - (full - 20)) < 1, 'volume 0.1 = 20 dB down');
+  // A hot square wave boosted by the leveler stays inside [-1, 1].
+  const loud = test.create('capture');
+  const peaks = feed(test, loud, 3, t => (Math.sin(2 * Math.PI * 200 * t) > 0 ? 0.99 : -0.99));
+  let peak = 0;
+  for (const v of peaks) peak = Math.max(peak, Math.abs(v));
+  assert.ok(peak <= 1 && peak > 0.8, 'peak ' + peak);
+});
+
+test('volume sliders follow loudness: 50% is about half as loud, 200% about twice', async () => {
+  const { sliderGain } = await import('../lib/relay-media.js');
+  const db = v => 20 * Math.log10(sliderGain(v));
+  assert.equal(sliderGain(0), 0);
+  assert.equal(sliderGain(1), 1);
+  assert.ok(Math.abs(db(0.5) + 10) < 0.1);
+  assert.ok(Math.abs(db(2) - 10) < 0.1);
+  assert.equal(sliderGain('x'), 0);
+  assert.equal(sliderGain(9), sliderGain(2));
 });

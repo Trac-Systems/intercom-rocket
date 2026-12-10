@@ -243,19 +243,31 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
     }
     return peak;
   }, { stream, ms, what });
+  // The sender's leveler settles on Chrome's fake source (a short beep each second, so it hears little sound per
+  // second): wait for a steady level before comparing volumes.
+  const steady = async stream => {
+    let last = await loudest(stream);
+    for (let i = 0; i < 12; i++) {
+      const next = await loudest(stream);
+      if (Math.abs(next - last) <= last * 0.1) return next;
+      last = next;
+    }
+    return last;
+  };
   const volumeSteps = async (part, stream) => {
     await delay(800);
-    const full = await loudest(stream);
-    await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 0.25 }), part);
+    const full = await steady(stream);
+    await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 0.5 }), part);
     await delay(800);
     const quarter = await loudest(stream);
     await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 0 }), part);
     await delay(800);
     const silent = await loudest(stream);
     await send.page.evaluate(part => window.relay.engine.setVolume({ [part]: 1 }), part);
-    t.diagnostic(`${part} loudness at the listener: 100% ${full.toFixed(3)}, 25% ${quarter.toFixed(3)}, 0% ${silent.toFixed(3)}`);
+    t.diagnostic(`${part} loudness at the listener: 100% ${full.toFixed(3)}, 50% ${quarter.toFixed(3)}, 0% ${silent.toFixed(3)}`);
     assert.ok(full > 0.01, part + ' is heard at 100%');
-    assert.ok(quarter < full * 0.5 && quarter > full * 0.1, part + ' at 25% is about a quarter as loud');
+    // Sliders follow loudness: 50% is about half as loud (-10 dB, amplitude x0.32).
+    assert.ok(quarter < full * 0.45 && quarter > full * 0.2, part + ' at 50% is about half as loud');
     assert.ok(silent < full * 0.05, part + ' at 0% is silent');
   };
   await volumeSteps('sound', host.room.me + '#share');
@@ -263,12 +275,12 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
   const listenSteps = async (part, stream) => {
     await delay(500);
     const full = await loudest(stream, 2500, 'heard');
-    await receive.page.evaluate(part => window.relay.engine.setListenVolume({ [part]: 0.25 }), part);
+    await receive.page.evaluate(part => window.relay.engine.setListenVolume({ [part]: 0.5 }), part);
     await delay(300);
     const [arrives, quarter] = await Promise.all([loudest(stream), loudest(stream, 2500, 'heard')]);
     await receive.page.evaluate(part => window.relay.engine.setListenVolume({ [part]: 1 }), part);
-    t.diagnostic(`listener ${part}: heard 100% ${full.toFixed(3)}, 25% ${quarter.toFixed(3)} (arrives ${arrives.toFixed(3)})`);
-    assert.ok(full > 0.01 && quarter < full * 0.4 && quarter > full * 0.1, part + ': the listener hears about a quarter');
+    t.diagnostic(`listener ${part}: heard 100% ${full.toFixed(3)}, 50% ${quarter.toFixed(3)} (arrives ${arrives.toFixed(3)})`);
+    assert.ok(full > 0.01 && quarter < full * 0.45 && quarter > full * 0.2, part + ': at 50% the listener hears about half as loud');
     assert.ok(arrives > full * 0.6, part + ': what arrives is unchanged');
   };
   await listenSteps('sound', host.room.me + '#share');
@@ -347,7 +359,7 @@ test('the host shares a screen with sound at 1080p, a listener cannot share, and
     player.play();
   }, { id: bus.id, host: host.room.me });
   await receive.page.waitForFunction(() => document.getElementById('screen').width === 1280, null, { timeout: 20_000 });
-  await receive.page.waitForFunction(() => window.relay.player.ended, null, { timeout: 60_000 }); // plays in real time
+  await receive.page.waitForFunction(() => window.relay.player.ended, null, { timeout: 180_000 }); // plays in real time (the volume steps wait for a steady level)
   assert.deepEqual(await receive.page.evaluate(() => window.relay.player.errors), []);
   for (const client of [send, receive]) {
     assert.deepEqual(client.errors, []);

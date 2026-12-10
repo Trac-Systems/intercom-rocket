@@ -1,14 +1,106 @@
 const MAX_STREAMS = 16;
 const PACKET_SAMPLES = 960; // 20 ms at 48 kHz
 
+/**
+ * Loudness leveling for what a speaker sends. A mic and shared sound (a video, music, a game) arrive at very different
+ * loudness: finished music is often 10-20 dB louder than a voice. Each outgoing sound is moved slowly toward the same
+ * loudness before the encoder, then this person's own "everyone hears" volume is applied on top.
+ * Per 20 ms packet: a 150 Hz high-pass detector (bass weighs less, as heard), silence and quiet tails ignored, a 3 s
+ * average (0.4 s while it first settles), and a gain that moves at most a few dB per second, so nothing pumps.
+ */
+const LEVEL_TARGET_DB = -24; // RMS after the detector's high-pass, about -24 LUFS for speech and most music
+const LEVEL_GATE_DB = -50; // packets below this are silence: the gain holds
+const LEVEL_RELATIVE_DB = 20; // packets this far below the running loudness (pauses, fades) do not pull it down
+const LEVEL_SETTLE_S = 1.5; // the first 1.5 s of sound settle fast
+const SOFT_KNEE = 0.89; // about -1 dBFS: peaks above it are rounded off instead of clipping in the encoder
+const dbOf = power => 10 * Math.log10(power);
+
+class Leveler {
+  constructor({ minDb, maxDb, startDb }) {
+    this.minDb = minDb;
+    this.maxDb = maxDb;
+    this.gainDb = startDb;
+    this.gain = 10 ** (startDb / 20);
+    this.loudness = null; // running mean square (power), null until sound arrives
+    this.heard = 0; // seconds of gated sound so far
+    this.hp = 0;
+    this.last = 0;
+    this.volume = 1;
+    this.appliedVolume = 1;
+    const rc = 1 / (2 * Math.PI * 150);
+    this.alpha = rc / (rc + 1 / sampleRate);
+  }
+
+  /** The detector input for one sample (mono): returns the high-passed value. */
+  detect(x) {
+    this.hp = this.alpha * (this.hp + x - this.last);
+    this.last = x;
+    return this.hp;
+  }
+
+  /** After a packet: its high-passed mean square and length in samples. Returns [gainFrom, gainTo] (linear, volume included). */
+  update(power, samples) {
+    const seconds = samples / sampleRate;
+    const from = this.gain * this.appliedVolume;
+    const db = power > 0 ? dbOf(power) : -Infinity;
+    if (db > LEVEL_GATE_DB && (this.loudness === null || db > dbOf(this.loudness) - LEVEL_RELATIVE_DB)) {
+      const settling = this.heard < LEVEL_SETTLE_S;
+      const tau = settling ? 0.4 : 3;
+      const k = 1 - Math.exp(-seconds / tau);
+      this.loudness = this.loudness === null ? power : this.loudness + k * (power - this.loudness);
+      this.heard += seconds;
+      const want = Math.min(this.maxDb, Math.max(this.minDb, LEVEL_TARGET_DB - dbOf(this.loudness)));
+      // Down faster than up: a sudden loud part is tamed within a second, a quiet one comes up gently.
+      const rate = settling ? 30 : want < this.gainDb ? 6 : 2;
+      const step = rate * seconds;
+      this.gainDb += Math.max(-step, Math.min(step, want - this.gainDb));
+      this.gain = 10 ** (this.gainDb / 20);
+    }
+    this.appliedVolume = this.volume;
+    return [from, this.gain * this.appliedVolume];
+  }
+}
+
+/** Rounds off peaks above the knee (rare: only boosted voices or hot shared sound) so the encoder never clips. */
+function soft(x) {
+  const a = x < 0 ? -x : x;
+  if (a <= SOFT_KNEE) return x;
+  const over = (a - SOFT_KNEE) / (1 - SOFT_KNEE);
+  const y = SOFT_KNEE + (1 - SOFT_KNEE) * Math.tanh(over);
+  return x < 0 ? -y : y;
+}
+
+/** Applies the leveler to one finished packet (one or two channels), in place, with a ramp from the last gain. */
+function levelPacket(leveler, channels) {
+  const [first, second] = channels;
+  const n = first.length;
+  let power = 0;
+  for (let i = 0; i < n; i++) {
+    const v = leveler.detect(second ? (first[i] + second[i]) / 2 : first[i]);
+    power += v * v;
+  }
+  const [from, to] = leveler.update(power / n, n);
+  for (const channel of channels) {
+    for (let i = 0; i < n; i++) channel[i] = soft(channel[i] * (from + (to - from) * (i + 1) / n));
+  }
+}
+
+/** Port messages to a capture node: null = a credit (one packet consumed); { volume } = this person's volume (gain). */
+function captureMessage(node, data) {
+  if (data && typeof data.volume === 'number') node.leveler.volume = data.volume;
+  else node.credits = Math.min(8, node.credits + 1);
+}
+
 class RelayCapture extends AudioWorkletProcessor {
   packet = new Float32Array(PACKET_SAMPLES);
   offset = 0;
   credits = 8;
+  // A voice: up to 12 dB louder or quieter (the browser's own gain control already does most of it).
+  leveler = new Leveler({ minDb: -12, maxDb: 12, startDb: 0 });
 
   constructor() {
     super();
-    this.port.onmessage = () => { this.credits = Math.min(8, this.credits + 1); };
+    this.port.onmessage = event => captureMessage(this, event?.data);
   }
 
   process([channels]) {
@@ -20,6 +112,7 @@ class RelayCapture extends AudioWorkletProcessor {
       if (this.offset === PACKET_SAMPLES) {
         if (this.credits > 0) {
           this.credits--;
+          levelPacket(this.leveler, [this.packet]);
           this.port.postMessage({ samples: this.packet, at: currentTime - (PACKET_SAMPLES - i) / sampleRate },
             [this.packet.buffer]);
           this.packet = new Float32Array(PACKET_SAMPLES);
@@ -37,10 +130,12 @@ class RelayCaptureStereo extends AudioWorkletProcessor {
   right = new Float32Array(PACKET_SAMPLES);
   offset = 0;
   credits = 8;
+  // Shared sound: mostly brought down (finished music is loud); starts 12 dB down so the first moments never blast.
+  leveler = new Leveler({ minDb: -24, maxDb: 6, startDb: -12 });
 
   constructor() {
     super();
-    this.port.onmessage = () => { this.credits = Math.min(8, this.credits + 1); };
+    this.port.onmessage = event => captureMessage(this, event?.data);
   }
 
   process([channels]) {
@@ -52,6 +147,7 @@ class RelayCaptureStereo extends AudioWorkletProcessor {
       if (this.offset === PACKET_SAMPLES) {
         if (this.credits > 0) {
           this.credits--;
+          levelPacket(this.leveler, [this.left, this.right]);
           this.port.postMessage({ samples: this.left, right: this.right, at: currentTime - (PACKET_SAMPLES - i) / sampleRate },
             [this.left.buffer, this.right.buffer]);
           this.left = new Float32Array(PACKET_SAMPLES);

@@ -150,10 +150,10 @@ class Playback {
 
   constructor(events) { this.events = events; }
 
-  /** What this listener hears: { voices, sound }, 0..2 each. */
+  /** What this listener hears: { voices, sound } slider values 0..2 each, sent to the mix as gains (sliderGain). */
   setVolume(volume) {
-    this.listenVolume = volume;
-    this.mix?.port.postMessage({ volume });
+    this.listenVolume = { voices: sliderGain(volume?.voices ?? 1), sound: sliderGain(volume?.sound ?? 1) };
+    this.mix?.port.postMessage({ volume: this.listenVolume });
   }
 
   start() {
@@ -404,11 +404,20 @@ class Playback {
   }
 }
 
-/** Volume 0..2 (1 = as captured): a gain before the encoder, so everyone hears the change. Ramps to avoid clicks. */
-function volumeGain(ctx, volume) {
-  const gain = ctx.createGain();
-  gain.gain.value = volume;
-  return { node: gain, set(v) { gain.gain.setTargetAtTime(v, ctx.currentTime, 0.03); } };
+/**
+ * A volume slider value 0..2 as a gain that sounds right: loudness is heard on a log scale, so 50% is about half as
+ * loud (-10 dB) and 200% about twice as loud (+10 dB), instead of a linear 50% that only takes 6 dB off.
+ */
+export function sliderGain(value) {
+  const v = Number(value);
+  return Number.isFinite(v) && v > 0 ? Math.min(2, v) ** (10 / 6) : 0;
+}
+
+/** This person's volume 0..2 for what everyone hears: applied inside the capture node after leveling (ramped per packet). */
+function captureVolume(capture, volume) {
+  const set = v => capture.port.postMessage({ volume: sliderGain(v) });
+  set(volume);
+  return set;
 }
 
 function closeCodec(codec) { if (codec && codec.state !== 'closed') codec.close(); }
@@ -430,7 +439,7 @@ async function microphone(playback, stream, send, fail, volume = 1) {
   encoder.configure(opts);
   const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture', { outputChannelCount: [1] });
   const source = playback.ctx.createMediaStreamSource(stream);
-  const gain = volumeGain(playback.ctx, volume);
+  const volumeTo = captureVolume(capture, volume);
   let origin = clock() - playback.ctx.currentTime * 1000;
   let drifted = 0;
   capture.port.onmessage = ({ data: { samples, at } }) => {
@@ -452,9 +461,9 @@ async function microphone(playback, stream, send, fail, volume = 1) {
     captured.push(data.timestamp);
     try { encoder.encode(data); } finally { data.close(); }
   };
-  source.connect(gain.node).connect(capture).connect(playback.ctx.destination);
-  return { close() { capture.port.close(); source.disconnect(); gain.node.disconnect(); capture.disconnect(); closeCodec(encoder); },
-    volume: gain.set };
+  source.connect(capture).connect(playback.ctx.destination);
+  return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); },
+    volume: volumeTo };
 }
 
 /** Shared sound (a tab, the screen or a sound input): stereo Opus, 128 kbps, no voice processing. */
@@ -473,7 +482,7 @@ async function sharedSound(playback, stream, send, fail, volume = 1) {
   const capture = new AudioWorkletNode(playback.ctx, 'rocket-relay-capture-stereo', { channelCount: 2, channelCountMode: 'explicit',
     outputChannelCount: [1] });
   const source = playback.ctx.createMediaStreamSource(stream);
-  const gain = volumeGain(playback.ctx, volume);
+  const volumeTo = captureVolume(capture, volume);
   const origin = clock() - playback.ctx.currentTime * 1000;
   let paused = false;
   capture.port.onmessage = ({ data: { samples, right, at } }) => {
@@ -488,9 +497,9 @@ async function sharedSound(playback, stream, send, fail, volume = 1) {
     captured.push(data.timestamp);
     try { encoder.encode(data); } finally { data.close(); }
   };
-  source.connect(gain.node).connect(capture).connect(playback.ctx.destination);
-  return { close() { capture.port.close(); source.disconnect(); gain.node.disconnect(); capture.disconnect(); closeCodec(encoder); }, requestKey() {},
-    volume: gain.set,
+  source.connect(capture).connect(playback.ctx.destination);
+  return { close() { capture.port.close(); source.disconnect(); capture.disconnect(); closeCodec(encoder); }, requestKey() {},
+    volume: volumeTo,
     /** Muted: nothing is sent, the share keeps running. */
     pause(on) { paused = !!on; } };
 }
