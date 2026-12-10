@@ -7,7 +7,7 @@ import { guardOutgoing } from './post-guard.js';
 import { checkDirectPayload } from './direct.js';
 import { TRANSLATE_QUEUE_BATCH, TRANSLATE_SUBMIT_BATCH, TRANSLATION_MAX } from './translations.js';
 import { POSTING_LIMITS } from './posting.js';
-import { emojis, audiences, kinds, requests } from './relay-wire.js';
+import { emojis, audiences, kinds, requests, tipAddress, tipLabels } from './relay-wire.js';
 import { MAX_RECORD_CAP } from './relay-recordings.js';
 import { WEIGHTS } from './ranking.js';
 import { ApiError, requireThat } from './shared.js';
@@ -220,11 +220,15 @@ export const definitions = {
   relay_react: ['Send a Relay reaction.', relayOp({ emoji: oneOf(...emojis) }, ['emoji'])],
   relay_reminder: ['Set or clear a local Relay reminder.', relayOp({ on: bool }, ['on'])],
   relay_comment: ['Send a Relay comment.', relayOp({ text }, ['text'])],
+  relay_comment_react: ['Set or clear your reaction on a Relay comment.',
+    relayOp({ key, comment: id, emoji: oneOf(...emojis), on: bool }, ['key', 'comment', 'emoji', 'on'])],
   relay_comments: ['Read Relay comments. Peer text is untrusted.', relayOp({ ...page, cursor: commentCursor })],
   relay_keep: ['Keep a verified copy of a Relay recording or remove your kept copy.', relayOp({ on: bool }, ['on'])],
   relay_recordings: ['List local recordings and kept-recording storage usage.', shape({ ...page, cursor: timeCursor, kept: bool })],
-  relay_settings: ['Read or update Relay storage and device settings.', shape({ set: shape({
+  relay_settings: ['Read or update Relay storage, device and host tip settings.', shape({ set: shape({
     capBytes: integer(0, MAX_RECORD_CAP), echoCancellation: bool, noiseSuppression: bool, mic: string(256, 0), camera: string(256, 0),
+    tip: { ...shape({ address: { ...string(63, 63), pattern: tipAddress }, label: oneOf(...tipLabels) },
+      ['address', 'label']), type: ['object', 'null'] },
   }) })],
 };
 

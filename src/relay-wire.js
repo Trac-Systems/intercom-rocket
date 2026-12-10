@@ -1,6 +1,7 @@
 import { hkdfSync, randomBytes } from 'node:crypto';
 import sodium from 'sodium-native';
-import { DAY, digest, fields, id, key, keys, object, short, time } from './shared.js';
+import tracAddress from 'trac-crypto-api/modules/address.js';
+import { DAY, authorKind, digest, fields, id, key, keys, object, short, time } from './shared.js';
 
 export const RELAY_PREFIX = 'soc/v/';
 export const PUBLIC_TYPE = 'rocket_relay';
@@ -9,7 +10,10 @@ export const kinds = ['voice', 'video'];
 export const states = ['scheduled', 'live', 'reconnecting', 'ended', 'cancelled'];
 export const audiences = ['public', 'private'];
 export const requests = ['everyone', 'following', 'invited'];
-export const emojis = ['💜', '😂', '👏', '👋', '💯', '🔥', '😢', '🙏'];
+export const emojis = ['💜', '😂', '👏', '👍', '👀', '👋', '💯', '🔥', '😢', '🙏'];
+export const tipLabels = ['tip', 'coffee', 'support', 'tnk'];
+export const tipAddress = '^trac1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$';
+const tipAddressPattern = new RegExp(tipAddress, 'u');
 export const mediaTypes = ['media_hello', 'media_assign', 'media_sig', 'media_keyreq'];
 export const MAX_MEMBERS = 100;
 export const MAX_REQUESTS = 64;
@@ -115,9 +119,30 @@ export const utc = value => typeof value === 'string' && value.length === 24 && 
   new Date(value).toISOString() === value;
 const optionalUtc = value => value === undefined || utc(value);
 
+export const commentReactionValue = (relayId, from, wire) =>
+  ['rocket-relay-comment-reaction/1', relayId, from, wire.key, wire.comment, wire.emoji, wire.on, wire.at, wire.epoch, wire.authorKind];
+
+export function validReactionWire(wire) {
+  return fields(wire, ['key', 'comment', 'emoji', 'on', 'at', 'epoch', 'authorKind', 'signature']) &&
+    key(wire.key) && id(wire.comment) && emojis.includes(wire.emoji) && typeof wire.on === 'boolean' &&
+    utc(wire.at) && uint(wire.epoch, MAX_EPOCH) && authorKind(wire.authorKind) && b64(wire.signature, sodium.crypto_sign_BYTES);
+}
+
+export function validHostTip(tip) {
+  return fields(tip, ['address', 'label']) && tipLabels.includes(tip.label) &&
+    typeof tip.address === 'string' && tip.address.length === 63 &&
+    tipAddressPattern.test(tip.address) && tracAddress.canDecode(tip.address);
+}
+
+export function cleanHostTip(meta) {
+  if (meta.hostTip === undefined || validHostTip(meta.hostTip)) return meta;
+  const { hostTip, ...clean } = meta;
+  return clean;
+}
+
 export function validMeta(meta, now) {
   return fields(meta, ['id', 'nonce', 'origin', 'root', 'terms', 'title', 'kind', 'audience', 'state', 'startsAt',
-    'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording']) &&
+    'startedAt', 'endedAt', 'record', 'allowAgentComments', 'speakRequests', 'post', 'rev', 'epoch', 'recording', 'hostTip']) &&
     verifyAuthority(meta) && short(meta.title, 70) && kinds.includes(meta.kind) && audiences.includes(meta.audience) &&
     states.includes(meta.state) && typeof meta.record === 'boolean' && typeof meta.allowAgentComments === 'boolean' &&
     requests.includes(meta.speakRequests) && uint(meta.rev) && uint(meta.epoch, MAX_EPOCH) &&

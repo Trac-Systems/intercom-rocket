@@ -11,7 +11,7 @@ import { issueJoinToken } from '../src/relay-room.js';
 import { packChunk, packRecipe, restoreRecipe, unpackChunk } from '../src/relay-record-format.js';
 import { digest } from '../src/shared.js';
 import { localUrl, parseRoute, shareUrl } from '../src/share-link.js';
-import { PUBLIC_TYPE, RELAY_PREFIX, ROOM_TYPE, makeId, relayChannel, relaySubkey } from '../src/relay-wire.js';
+import { PUBLIC_TYPE, RELAY_PREFIX, ROOM_TYPE, emojis, makeId, relayChannel, relaySubkey } from '../src/relay-wire.js';
 import { serve, TOKEN_FILES } from '../src/server.js';
 import { OWNER } from '../src/rocket.js';
 import { fixture, tool, until, wallet } from './fixture.js';
@@ -46,6 +46,7 @@ async function joinRoom(node, id) {
 
 const soon = (distance = 60_000) => new Date(Date.now() + distance).toISOString();
 test('Relay identifiers, policies and derivations distinguish public rooms and private epochs', () => {
+  assert.deepEqual(emojis, ['💜', '😂', '👏', '👍', '👀', '👋', '💯', '🔥', '😢', '🙏']);
   const origin = 'aa'.repeat(32);
   const nonce = Buffer.alloc(16, 7).toString('base64url');
   const id = makeId(origin, nonce);
@@ -201,12 +202,12 @@ test('three private-DHT nodes enforce authority, controls, media and ordered hos
   rb.setPresence({ capacity: 3 });
   await until(() => rc.presence.get(b.publicKey)?.media?.capacity === 3);
   assert.throws(() => rb.setPresence({ data: 'a'.repeat(512) }), { code: 'invalid_argument' });
-  let reaction;
-  rc.on('event', event => { if (event.type === 'reaction') reaction = event; });
-  await tool(b, 'relay_react', { id, emoji: '💜' });
-  await tool(b, 'relay_react', { id, emoji: '🔥' });
+  const reactions = new Set();
+  rc.on('event', event => { if (event.type === 'reaction' && event.key === b.publicKey) reactions.add(event.emoji); });
+  await tool(b, 'relay_react', { id, emoji: '👍' });
+  await tool(b, 'relay_react', { id, emoji: '👀' });
   await error(b, 'relay_react', { id, emoji: '🙏' }, 'rate_limited');
-  await until(() => reaction?.key === b.publicKey);
+  await until(() => reactions.has('👍') && reactions.has('👀'));
   await a.close();
   await until(() => rb.rootKey() === b.publicKey && rc.rootKey() === b.publicKey);
   assert.equal((await show(c, id)).host.key, b.publicKey);

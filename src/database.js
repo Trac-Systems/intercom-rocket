@@ -462,6 +462,26 @@ export const rocketMigrations = [{
       CREATE INDEX rocket_community_moderation_early ON rocket_community_moderation(community) WHERE early=1;
     `);
   },
+}, {
+  id: 'rocket-014',
+  up(db) {
+    db.exec(`
+      ALTER TABLE rocket_relay_comments ADD COLUMN reply INTEGER NOT NULL DEFAULT 0 CHECK(reply IN (0,1));
+      CREATE INDEX rocket_relay_comments_ref ON rocket_relay_comments(relay,id,ts DESC);
+      CREATE TABLE rocket_relay_comment_reactions (
+        relay TEXT NOT NULL, ts INTEGER NOT NULL, comment TEXT NOT NULL, reactor TEXT NOT NULL,
+        emoji INTEGER NOT NULL CHECK(emoji BETWEEN 0 AND 9), at INTEGER NOT NULL, epoch INTEGER NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(relay,ts,comment,reactor,emoji),
+        FOREIGN KEY(relay,ts,comment) REFERENCES rocket_relay_comments(relay,ts,id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX rocket_relay_comment_reactions_reactor ON rocket_relay_comment_reactions(relay,reactor,comment);
+      CREATE TRIGGER rocket_relay_reply_deleted AFTER DELETE ON posts WHEN OLD.t='reply' BEGIN
+        DELETE FROM rocket_relay_comments
+          WHERE relay=(SELECT id FROM rocket_relays WHERE post_key=OLD.parent_key AND post_id=OLD.parent_id)
+            AND ts=OLD.ts AND id=OLD.key || '/' || OLD.id AND reply=1;
+      END;
+    `);
+  },
 }];
 
 export function queries(db) {
