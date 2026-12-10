@@ -1,6 +1,5 @@
 import { hkdfSync, randomBytes } from 'node:crypto';
 import sodium from 'sodium-native';
-import tracAddress from 'trac-crypto-api/modules/address.js';
 import { DAY, authorKind, digest, fields, id, key, keys, object, short, time } from './shared.js';
 
 export const RELAY_PREFIX = 'soc/v/';
@@ -133,10 +132,39 @@ export function validReactionWire(wire) {
     utc(wire.at) && uint(wire.epoch, MAX_EPOCH) && authorKind(wire.authorKind) && b64(wire.signature, sodium.crypto_sign_BYTES);
 }
 
+// A Trac mainnet address: bech32m (BIP-350), HRP "trac", a 32-byte key. Checked here so Rocket does not import a
+// transitive package's internals.
+const BECH32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+function bech32Polymod(values) {
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= gen[i];
+  }
+  return chk >>> 0;
+}
+export function tracAddressOk(address) {
+  if (typeof address !== 'string' || !address.startsWith('trac1') || address !== address.toLowerCase()) return false;
+  const data = [...address.slice(5)].map(c => BECH32.indexOf(c));
+  if (data.length < 7 || data.some(v => v < 0)) return false;
+  const hrp = [...'trac'].map(c => c.charCodeAt(0));
+  const expanded = [...hrp.map(c => c >> 5), 0, ...hrp.map(c => c & 31), ...data];
+  if (bech32Polymod(expanded) !== 0x2bc830a3) return false;
+  // 5-bit groups to bytes: exactly 32 bytes, padding bits zero.
+  let acc = 0, bits = 0, bytes = 0;
+  for (const v of data.slice(0, -6)) {
+    acc = (acc << 5) | v; bits += 5;
+    while (bits >= 8) { bits -= 8; bytes++; acc &= (1 << bits) - 1; }
+  }
+  return bytes === 32 && bits < 5 && acc === 0;
+}
+
 export function validHostTip(tip) {
   return fields(tip, ['address', 'label']) && tipLabels.includes(tip.label) &&
     typeof tip.address === 'string' && tip.address.length === 63 &&
-    tipAddressPattern.test(tip.address) && tracAddress.canDecode(tip.address);
+    tipAddressPattern.test(tip.address) && tracAddressOk(tip.address);
 }
 
 export function validMeta(meta, now) {
