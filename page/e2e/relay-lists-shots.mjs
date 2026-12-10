@@ -66,6 +66,18 @@ const VIEWS = {
     await pg.waitForTimeout(300);
     return { rows: await pg.locator('.relay-people[open] .prow').count(), range: await pg.locator('.relay-people[open] .pager .muted').first().textContent().catch(() => '') };
   },
+  invite: async (pg, env) => {
+    await startOwn(pg, env);
+    await click(pg.getByRole('button', { name: 'People', exact: true }).first());
+    await pg.waitForSelector('.relay-people[open]');
+    await click(pg.locator('.relay-people[open]').getByRole('button', { name: 'Invite' }));
+    for (const h of HANDLES.slice(0, 16)) {
+      await pg.fill('#rs-inv', h);
+      await click(pg.locator('.inv-hits [role=option]').first());
+    }
+    await pg.waitForTimeout(200);
+    return { chips: await pg.locator('.inv-box .chip').count(), range: await pg.locator('.inv-box .pager .muted').first().textContent().catch(() => '') };
+  },
   'share-menu': async (pg, env) => {
     await fake(pg, { devices: 60 });
     await startOwn(pg, env);
