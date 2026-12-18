@@ -10,7 +10,8 @@ export class ApiError extends Error {
 /** Read `ticket` from a fragment like `#ticket=abc` or `#/route&ticket=abc`. */
 export function ticketFrom(hash) {
   const m = /(?:^#|[&?#])ticket=([^&]+)/.exec(hash || '');
-  return m ? decodeURIComponent(m[1]) : null;
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return null; }
 }
 
 /** The fragment without the ticket part (keeps a route if one was given). */
