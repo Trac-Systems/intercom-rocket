@@ -1,5 +1,6 @@
 import Hyperswarm from 'hyperswarm';
 import { checkBootstrap } from './bootstrap.js';
+import { homeRouterSwarmOptions } from './home-router.js';
 import BlindRelay from '../vendor/intercom-blind-relay/index.js';
 import { loadOrCreateSwarmKeyPair } from './keys.js';
 
@@ -18,13 +19,14 @@ export const MEDIA_RELAY_LIMITS = Object.freeze({
  * A blind relay without a Rocket node: no store, no channels. It keeps the data directory's Hyperswarm key, so
  * clients that list the relay key reach it unchanged, and forwards end-to-end encrypted links only.
  * @param {{dataDir: string, port?: number, limits?: object, bootstrap?: Array<string|{host: string, port: number}>,
- *   createSwarm?: (options: object) => Hyperswarm}} options
+ *   homeRouter?: boolean, createSwarm?: (options: object) => Hyperswarm}} options
  */
-export async function startRelayOnly({ dataDir, port, bootstrap, limits = MEDIA_RELAY_LIMITS,
+export async function startRelayOnly({ dataDir, port, bootstrap, limits = MEDIA_RELAY_LIMITS, homeRouter = false,
   createSwarm = options => new Hyperswarm(options) }) {
   checkBootstrap(bootstrap);
   const keyPair = loadOrCreateSwarmKeyPair(dataDir);
-  const swarm = createSwarm({ keyPair, ...(port !== undefined && { port }), ...(bootstrap && { bootstrap }) });
+  const options = { keyPair, ...(port !== undefined && { port }), ...(bootstrap && { bootstrap }) };
+  const swarm = createSwarm(homeRouterSwarmOptions(options, homeRouter));
   const relay = new BlindRelay({ swarm }, { ...limits, serve: true, relays: [] });
   try {
     await relay.start();

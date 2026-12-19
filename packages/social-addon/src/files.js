@@ -51,7 +51,7 @@ export function readPrivate(file, maxBytes = 4096) {
   }
 }
 
-/** config.json in the data dir: { card?, topics?, follow?: string[] }. Missing = {}. */
+/** Local config.json. May include card, topics, follow and (for Rocket) homeRouter. Missing = {}. */
 export function readConfig(dataDir) {
   try {
     const value = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8'));

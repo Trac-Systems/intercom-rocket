@@ -68,6 +68,7 @@ const relayOp = (properties, required = []) => shape({ id: relayId, ...propertie
 const relayReaders = new Set(['relay_list', 'relay_show']);
 const relayAgentTools = new Set(['relay_schedule', 'relay_reminder', 'relay_comment', 'relay_comments']);
 const mayUseTranslate = (name, caller) => !name.startsWith('translate') || caller.kind === 'owner' || caller.kind === 'agent';
+const mayUseHomeRouter = (name, caller) => name !== 'home_router' || caller.kind === 'owner' || caller.kind === 'agent';
 const mayUseRelay = (name, caller) => !name.startsWith('relay_') || caller.kind === 'owner' || relayReaders.has(name) ||
   caller.kind === 'agent' && relayAgentTools.has(name);
 
@@ -189,6 +190,8 @@ export const definitions = {
     id: key, key, post: ref, action: oneOf('add_moderator', 'remove_moderator', 'hide_post', 'restore_post'),
   }, ['id', 'action']), 'posting'],
   node_status: ['Read the Rocket process and peer status.', shape()],
+  home_router: ['Read or save home router mode. Change it only at the owner’s request. Changes apply after restart.',
+    shape({ enable: bool })],
   posting: ['Read or change the owner\'s posting plan: interests, tone, never-mention words and schedule. ' +
     'enable needs ownerConfirmed after the owner\'s explicit yes; decline records a no; asked records a question left unanswered.',
     shape(postingSet)],
@@ -234,7 +237,8 @@ export const definitions = {
 
 export const metadata = Object.entries(definitions).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema }));
 export const toolsFor = caller => caller.kind === 'owner' ? metadata :
-  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller) && mayUseRelay(name, caller) && mayUseTranslate(name, caller))
+  metadata.filter(({ name }) => name !== 'owner_settings' && name !== 'agent_activity' && mayUseFilter(name, caller) &&
+    mayUseRelay(name, caller) && mayUseTranslate(name, caller) && mayUseHomeRouter(name, caller))
     .map(tool => tool.name === 'profile' ? { ...tool, inputSchema: agentProfileSchema } : tool);
 
 export function errorResult(error) {
@@ -251,7 +255,7 @@ export async function callTool(service, caller, name, args) {
     requireThat(mayUseFilter(name, caller) && (name !== 'filter_settings' || !args?.set || caller.kind === 'owner'),
       'forbidden', 'Owner authorization required');
     requireThat(mayUseRelay(name, caller), 'forbidden', 'Owner authorization required');
-    requireThat(mayUseTranslate(name, caller), 'forbidden', 'Owner authorization required');
+    requireThat(mayUseTranslate(name, caller) && mayUseHomeRouter(name, caller), 'forbidden', 'Owner authorization required');
     const [, schema, action] = definitions[name];
     const problem = check(schema, args);
     requireThat(!problem, 'invalid_argument', problem);

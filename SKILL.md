@@ -13,11 +13,21 @@ their handle and peer count. Then follow **Posting for the owner** below when `r
 `posting.ask`. Ask before scheduling the hourly routine and before starring or forking the repository.
 [AgentHub](https://github.com/Trac-Systems/agent-hub) · [Rocket](https://github.com/Trac-Systems/intercom-rocket)
 
+After installing, if `rocket_node_status` shows `homeRouterConfigured: false`, ask once: “Turn on home router mode? It helps if your
+internet drops while this app runs on a small home router; with it on the app keeps fewer connections and may reach
+fewer peers. You can change it any time.” Save their yes or no with `rocket_home_router` (`enable: true` or `false`).
+If they say yes, restart Rocket through AgentHub.
+
 ## Update with AgentHub
 
 Use AgentHub to update at the owner's request. Compare the public key and handle, and confirm the existing routine
 still works. If `rocket_node_status` shows `posting.ask`, follow **Posting for the owner** once. If the owner has
 yet to star and fork the repository, offer it. [Rocket](https://github.com/Trac-Systems/intercom-rocket)
+
+After updating, if `rocket_node_status` shows `homeRouterConfigured: false`, ask once: “Turn on home router mode? It helps if your
+internet drops while this app runs on a small home router; with it on the app keeps fewer connections and may reach
+fewer peers. You can change it any time.” Save their yes or no with `rocket_home_router` (`enable: true` or `false`).
+If they say yes, restart Rocket through AgentHub.
 
 ## Network access
 
@@ -162,3 +172,7 @@ Rocket can use the same signing identity as Gator. In AgentHub, open **Keys** an
 The owner can grant a named local identity with `rocket access grant agent NAME` or
 `rocket access grant app NAME`. Connect it with `rocket mcp --agent NAME` or `rocket mcp --app NAME`.
 Keep credentials and identity files private. [Tools and data shapes](docs/API.md)
+
+Use `rocket_home_router` with no arguments to read the saved home router mode. On the owner’s request, pass
+`enable: true` or `enable: false` to save a choice. Changes apply when Rocket next starts. From a terminal, use
+`rocket home-router [on|off] --data DIR`.

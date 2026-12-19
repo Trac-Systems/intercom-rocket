@@ -59,6 +59,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
   };
   try {
     if (lock) cleanup.push(acquireLock(dataDir, { app }));
+    const homeRouter = product === 'rocket' && readConfig(dataDir).homeRouter === true;
     let mode = 'custom';
     let wallet = identityWallet;
     if (!transport && bridge) {
@@ -82,7 +83,8 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       if (claim?.warning) log('warn', claim.warning);
       // The Windows seen store checks the directory and lock identities before reclaiming a stale writer.
       if (lock && process.platform !== 'win32') rmSync(join(dataDir, 'seen', '.writer.lock'), { recursive: true, force: true });
-      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, swarmKeyPair: claim?.keyPair, blindRelay, port: swarmPort });
+      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, swarmKeyPair: claim?.keyPair, blindRelay,
+        port: swarmPort, homeRouter });
       cleanup.push(() => transport.close());
     }
     if (mode === 'custom' && identityLock && transport.swarmPublicKey) {
@@ -156,10 +158,11 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
     const tools = createTools({ social, product, agentPosting, ownEcho, saveCard, editProfile });
     const status = () => {
       const elsewhere = social.identityElsewhere(DAY);
-      const { identity } = readConfig(dataDir);
+      const { identity, homeRouter: savedHomeRouter } = readConfig(dataDir);
       return {
         running: true, publicKey: social.publicKey, product, mode, agentPosting, peers: transport.peerCount?.() ?? 0,
         channels: transport.channels().length, agentFiles: join(dataDir, 'agent', 'social'), dataDir, pid: process.pid,
+        ...(product === 'rocket' && { homeRouter, homeRouterConfigured: typeof savedHomeRouter === 'boolean' }),
         ...(identity?.importedAt && { imported: { at: identity.importedAt, ...(identity.from && { from: identity.from }) } }),
         ...(elsewhere && {
           elsewhere: { lastSeen: new Date(elsewhere.lastSeen).toISOString(), channel: elsewhere.channel },

@@ -7,6 +7,7 @@ import { RELAYS } from '@gator/bundle/src/relays.js';
 import { checkBootstrap } from '../packages/net/src/bootstrap.js';
 import { relayKeys } from '../packages/net/vendor/intercom-blind-relay/config.js';
 import { startAddon } from '../packages/social-addon/src/addon.js';
+import { homeRouterSetting } from './home-router.js';
 import { account, post as gatorPost } from '../packages/social-addon/src/tools.js';
 import { shareInfo } from './share-link.js';
 import { ENVELOPE_ALLOWANCE } from '../packages/social/src/avatar.js';
@@ -74,6 +75,7 @@ class RocketService extends EventEmitter {
       const base = status();
       return { running: true, key: this.me, mode: base.mode, network: {
         peers: base.peers, channels: base.channels, relay: transport.relayStats?.() ?? null },
+        homeRouter: base.homeRouter, homeRouterConfigured: base.homeRouterConfigured,
         filtering: this.filters.status(), posting: this.posting.status(), translations: this.translations.status(),
         ...(base.elsewhere && { elsewhere: base.elsewhere }) };
     };
@@ -1044,6 +1046,11 @@ class RocketService extends EventEmitter {
       community_edit: args => local.editCommunity(args),
       community_delete: args => local.deleteCommunity(args),
       node_status: () => this.status(),
+      home_router: ({ enable }) => {
+        const result = homeRouterSetting(this.dataDir, enable);
+        if (enable !== undefined) this.changed('status');
+        return result;
+      },
       owner_settings: (args, caller) => this.ownerSettings(args, caller),
       agent_activity: (args, caller) => this.agentActivity.read(args, caller),
       relay_list: (args) => this.relays.list(args),

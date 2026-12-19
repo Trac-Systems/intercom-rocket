@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -136,4 +136,73 @@ test('HTTP bearer, AgentHub tickets, SSE and MCP all reach the same handlers', {
   assert.match(down.stderr, /^rocket status: unavailable: .+/m);
   assert.equal((await post('session/end', {}, requests)).status, 200);
   assert.equal((await fetch(base + '/api/v1/status', { headers: requests })).status, 401);
+});
+
+const routerMode = homeRouter => ({ homeRouter, appliesAfterRestart: true });
+
+test('home-router CLI reads and saves the stopped node’s local config', async t => {
+  const dataDir = mkdtempSync(join(process.env.ROCKET_TEST_DIR ?? tmpdir(), 'rocket-router-cli-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const file = join(dataDir, 'config.json');
+  const mode = (...args) => cli('home-router', ...args, '--data', dataDir);
+  assert.deepEqual(await mode(), routerMode(false));
+  assert.equal(existsSync(file), false);
+
+  const legacy = { follow: ['test-profile'], topics: [] };
+  const config = () => JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify(legacy), { mode: 0o600 });
+  assert.deepEqual(await mode(), routerMode(false));
+  assert.deepEqual(config(), legacy);
+  assert.deepEqual(await mode('off'), routerMode(false));
+  assert.deepEqual(config(), { ...legacy, homeRouter: false });
+  assert.deepEqual(await mode('on'), routerMode(true));
+  assert.deepEqual(await mode(), routerMode(true));
+  assert.deepEqual(config(), { ...legacy, homeRouter: true });
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+  const [command, argv] = bin(['home-router', 'maybe', '--data', dataDir]);
+  await assert.rejects(exec(command, argv), /Use rocket home-router/);
+  assert.deepEqual(await cli('status', '--data', dataDir), { running: false, homeRouter: true, homeRouterConfigured: true });
+});
+
+test('AgentHub can save a home router choice and the Rocket swarm applies it after restart', { timeout: 45000 }, async t => {
+  const env = await fixture(t, { dhtPort: 59895, name: 'rocket-router' });
+  const node = await env.node('router');
+  const dataDir = node.extension.dataDir;
+  const http = await serve(node.extension, { port: 0, dataDir });
+  t.after(() => http.close());
+
+  const invoke = async (args, hub = true) => {
+    const [reply] = await mcp(['--data', dataDir, ...(hub ? ['--for', 'agent-hub'] : [])], [
+      { method: 'tools/call', params: { name: hub ? 'home_router' : 'rocket_home_router', arguments: args } },
+    ]);
+    return JSON.parse(reply.result.content[0].text);
+  };
+  const status = () => client(dataDir)('GET', 'status');
+  assert.equal((await status()).homeRouterConfigured, false);
+  assert.equal((await status()).homeRouter, false);
+  assert.equal(node.transport.swarm.maxPeers, 64);
+  assert.deepEqual(await invoke({}, false), { ok: true, data: routerMode(false) });
+  assert.equal((await invoke({ enable: 'on' })).error.code, 'invalid_argument');
+  assert.equal((await status()).homeRouterConfigured, false);
+  assert.deepEqual(await invoke({ enable: false }), { ok: true, data: routerMode(false) });
+  assert.equal((await status()).homeRouterConfigured, true);
+  assert.deepEqual(await invoke({ enable: true }), { ok: true, data: routerMode(true) });
+  assert.deepEqual(await cli('home-router', '--data', dataDir), routerMode(true));
+  assert.equal((await status()).homeRouter, false);
+  assert.equal(node.transport.swarm.maxPeers, 64);
+
+  await http.close();
+  await node.close();
+  const restarted = await env.node('router');
+  assert.equal(restarted.publicKey, node.publicKey);
+  assert.equal(restarted.extension.status().homeRouterConfigured, true);
+  assert.equal(restarted.extension.status().homeRouter, true);
+  assert.equal(restarted.transport.swarm.maxPeers, 32);
+  assert.equal(restarted.transport.swarm.maxParallel, 3);
+
+  const secondHttp = await serve(restarted.extension, { port: 0, dataDir });
+  t.after(() => secondHttp.close());
+  assert.deepEqual(await cli('home-router', 'off', '--data', dataDir), routerMode(false));
+  assert.deepEqual(await invoke({}), { ok: true, data: routerMode(false) });
+  assert.equal(restarted.transport.swarm.maxPeers, 32);
 });

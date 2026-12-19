@@ -1,17 +1,18 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve, win32 } from 'node:path';
+import { resolve, win32 } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
 import { MAX_BOOTSTRAP, splitOptions } from '../packages/net/src/bootstrap.js';
 import { MAX_RELAY_KEYS } from '../packages/net/vendor/intercom-blind-relay/config.js';
 import { readKeyInfo } from '../packages/net/src/keys.js';
+import { acquireLock, createDataDir, readConfig } from '../packages/social-addon/src/files.js';
 import { importIdentity } from '../packages/social-addon/src/identity.js';
 import { serveMcp } from '../packages/social-addon/src/mcp.js';
 import { openFts5Database } from '../packages/store/src/fts5.js';
 import { startRocket } from './rocket.js';
 import { client } from './client.js';
+import { homeRouterSetting, rocketDataDir } from './home-router.js';
 import { serve } from './server.js';
 import { toolsFor } from './tools.js';
 import { UNTRUSTED, key } from './shared.js';
@@ -19,6 +20,7 @@ import { UNTRUSTED, key } from './shared.js';
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const help = `rocket start [--data DIR] [--port PORT]
 rocket stop | status | open | mcp | verify | version
+rocket home-router [on|off] [--data DIR]   changes apply after restart
 rocket relay [--data DIR] [--swarm-port PORT]   run only a blind relay (no node) sized for Relay audio and video
 rocket key info --data DIR --key signing|swarm [--file FILE] --json
 rocket key import --file GATOR_EXPORT [--replace]
@@ -64,7 +66,7 @@ export async function main(argv) {
     console.log(help);
     return;
   }
-  const dataDir = resolve(values.data ?? process.env.ROCKET_DATA ?? join(homedir(), '.intercom-rocket'));
+  const dataDir = rocketDataDir(values.data);
   const output = value => console.log(JSON.stringify(value));
   if (command === 'key' && rest.length === 1 && rest[0] === 'info') {
     if (values.for !== undefined) throw new Error('Use --data, --key, --file or --json with rocket key info');
@@ -72,15 +74,31 @@ export async function main(argv) {
   }
   if (values.key !== undefined) throw new Error('Use --key with rocket key info');
   switch (command) {
+    case 'home-router': {
+      if (rest.length > 1 || (rest.length && !['on', 'off'].includes(rest[0]))) {
+        throw new Error('Use rocket home-router [on|off] [--data DIR]');
+      }
+      if (!rest.length) return output(homeRouterSetting(dataDir));
+      const enable = rest[0] === 'on';
+      // The running node can save the choice alongside its other config writes.
+      try { return output(await client(dataDir, { kind: 'owner' })('POST', 'tools/home_router', { enable })); }
+      catch (error) { if (error.code !== 'unavailable') throw error; }
+      createDataDir(dataDir);
+      const release = acquireLock(dataDir, { app: 'Rocket' });
+      try { return output(homeRouterSetting(dataDir, enable)); }
+      finally { release(); }
+    }
     case 'relay': {
       // Relay-only: forwards end-to-end encrypted links for peers that cannot connect directly; runs until stopped.
       const { startRelayOnly } = await import('../packages/net/src/relay-only.js');
       const swarmPort = port(values['swarm-port']);
       const bootstrap = splitOptions(values.bootstrap, MAX_BOOTSTRAP, 'swarm bootstrap addresses');
-      const relay = await startRelayOnly({ dataDir, port: swarmPort, bootstrap });
+      const { homeRouter } = homeRouterSetting(dataDir);
+      const relay = await startRelayOnly({ dataDir, port: swarmPort, bootstrap, homeRouter });
       const bound = relay.port();
       console.log('Blind relay ' + relay.key + ' is serving on UDP port ' + bound +
-        (swarmPort !== undefined && bound !== swarmPort ? ' (asked for ' + swarmPort + ', which was taken)' : '') + '.');
+        (swarmPort !== undefined && bound !== swarmPort ? ' (asked for ' + swarmPort + ', which was taken)' : '') +
+        '. Home router mode is ' + (homeRouter ? 'on.' : 'off.'));
       const timer = setInterval(() => {
         const s = relay.stats();
         console.log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
@@ -139,7 +157,8 @@ export async function main(argv) {
           if (attempt < 2) { await new Promise(resolve => setTimeout(resolve, 1000)); continue; }
           const cause = error?.cause?.message ?? error?.cause;
           console.error('rocket status: ' + (error?.code ? error.code + ': ' : '') + (error?.message ?? error) + (cause ? ' (' + cause + ')' : ''));
-          output({ running: false });
+          const { homeRouter } = readConfig(dataDir);
+          output({ running: false, homeRouter: homeRouter === true, homeRouterConfigured: typeof homeRouter === 'boolean' });
           if (command === 'health') process.exitCode = 1;
           return;
         }
