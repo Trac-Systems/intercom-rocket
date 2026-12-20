@@ -10,6 +10,12 @@ test('ticket is read from the fragment and removed', () => {
   assert.equal(stripTicket('#/messages&ticket=abc'), '#/messages');
 });
 
+test('malformed percent escapes in the ticket fragment are ignored, not thrown', () => {
+  assert.equal(ticketFrom('#ticket=100%'), null);
+  assert.equal(ticketFrom('#ticket=%E0%A4%A'), null);
+  assert.equal(ticketFrom('#/messages&ticket=%zz'), null);
+});
+
 function fakeFetch(handler) {
   const calls = [];
   const f = async (url, init) => {
